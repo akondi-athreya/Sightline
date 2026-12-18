@@ -1,0 +1,972 @@
+{
+  "schema": "sightline.goldenh.manifest/v1",
+  "version": 1,
+  "tool_versions": {
+    "compare.py": "1.0.0",
+    "capture_reference.py": "1.0.0"
+  },
+  "notes": [
+    "Paths are relative to this file.",
+    "Every case renders the same fixed input at the pipeline's real output size (512x512) so a size change is a manifest change, not a silent re-crop.",
+    "A reference may only be regenerated when the change is intentional and the reason is recorded in that case's 'history'. See README.md.",
+    "Per-case criteria override 'default_criteria'. Only 'grain_medium' and 'look_portra_combined' relax them, and both do so because the passes involved are stochastic or accumulate rounding across stages."
+  ],
+  "default_criteria": {
+    "metric": "ciede2000",
+    "tolerance_delta_e": 2.0,
+    "min_fraction_within": 0.995,
+    "max_delta_e": 5.0
+  },
+  "paths": {
+    "inputs": "inputs",
+    "references": "references",
+    "sidecars": "sidecars",
+    "diffs": "diffs"
+  },
+  "cases": [
+    {
+      "id": "identity",
+      "description": "All stages neutral. The canary: if this fails, nothing below can be trusted.",
+      "why": "A pass-through render must be bit-identical or near it. This is the tightest case on purpose - it catches a broken encode, a colour-space mix-up, or a pass that leaks state between frames.",
+      "input": "inputs/sightline_chart_512.png",
+      "recipe": {
+        "pipeline": "sightline.render/v1",
+        "output": {
+          "format": "png",
+          "encoding": "srgb8"
+        },
+        "size": {
+          "width": 512,
+          "height": 512
+        },
+        "params": {
+          "exposure": {
+            "ev": 0.0
+          },
+          "contrast": {
+            "amount": 1.0,
+            "pivot": 0.18
+          },
+          "curve": {
+            "mode": "monotone_cubic",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ]
+          },
+          "lut": {
+            "id": null,
+            "strength": 0.0
+          },
+          "grain": {
+            "amount": 0.0,
+            "size": 1.0,
+            "seed": 1234
+          },
+          "halation": {
+            "strength": 0.0,
+            "threshold": 0.75,
+            "radius_px": 8,
+            "tint": [
+              1.0,
+              0.35,
+              0.15
+            ]
+          },
+          "vignette": {
+            "amount": 0.0,
+            "radius": 0.7,
+            "feather": 0.4
+          },
+          "fade": {
+            "lift": 0.0,
+            "gamma": 1.0
+          },
+          "hsl": {
+            "band": "red",
+            "hue_deg": 0.0,
+            "saturation": 0.0,
+            "luminance": 0.0
+          }
+        }
+      },
+      "reference": "references/identity.png",
+      "sidecar": "sidecars/identity.json",
+      "criteria": {
+        "tolerance_delta_e": 1.0,
+        "min_fraction_within": 0.999,
+        "max_delta_e": 2.0
+      },
+      "history": []
+    },
+    {
+      "id": "exposure_p1",
+      "description": "Exposure +1.0 EV.",
+      "why": "Guards the exposure shader's linear-light multiplication and its highlight clip. A regression here silently shifts every frame a stop.",
+      "input": "inputs/sightline_chart_512.png",
+      "recipe": {
+        "pipeline": "sightline.render/v1",
+        "output": {
+          "format": "png",
+          "encoding": "srgb8"
+        },
+        "size": {
+          "width": 512,
+          "height": 512
+        },
+        "params": {
+          "exposure": {
+            "ev": 1.0
+          },
+          "contrast": {
+            "amount": 1.0,
+            "pivot": 0.18
+          },
+          "curve": {
+            "mode": "monotone_cubic",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ]
+          },
+          "lut": {
+            "id": null,
+            "strength": 0.0
+          },
+          "grain": {
+            "amount": 0.0,
+            "size": 1.0,
+            "seed": 1234
+          },
+          "halation": {
+            "strength": 0.0,
+            "threshold": 0.75,
+            "radius_px": 8,
+            "tint": [
+              1.0,
+              0.35,
+              0.15
+            ]
+          },
+          "vignette": {
+            "amount": 0.0,
+            "radius": 0.7,
+            "feather": 0.4
+          },
+          "fade": {
+            "lift": 0.0,
+            "gamma": 1.0
+          },
+          "hsl": {
+            "band": "red",
+            "hue_deg": 0.0,
+            "saturation": 0.0,
+            "luminance": 0.0
+          }
+        }
+      },
+      "reference": "references/exposure_p1.png",
+      "sidecar": "sidecars/exposure_p1.json",
+      "criteria": {},
+      "history": []
+    },
+    {
+      "id": "exposure_m1",
+      "description": "Exposure -1.0 EV.",
+      "why": "The negative direction exercises shadow quantisation, where 8-bit sRGB has the least precision. A rounding change shows up here first.",
+      "input": "inputs/sightline_chart_512.png",
+      "recipe": {
+        "pipeline": "sightline.render/v1",
+        "output": {
+          "format": "png",
+          "encoding": "srgb8"
+        },
+        "size": {
+          "width": 512,
+          "height": 512
+        },
+        "params": {
+          "exposure": {
+            "ev": -1.0
+          },
+          "contrast": {
+            "amount": 1.0,
+            "pivot": 0.18
+          },
+          "curve": {
+            "mode": "monotone_cubic",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ]
+          },
+          "lut": {
+            "id": null,
+            "strength": 0.0
+          },
+          "grain": {
+            "amount": 0.0,
+            "size": 1.0,
+            "seed": 1234
+          },
+          "halation": {
+            "strength": 0.0,
+            "threshold": 0.75,
+            "radius_px": 8,
+            "tint": [
+              1.0,
+              0.35,
+              0.15
+            ]
+          },
+          "vignette": {
+            "amount": 0.0,
+            "radius": 0.7,
+            "feather": 0.4
+          },
+          "fade": {
+            "lift": 0.0,
+            "gamma": 1.0
+          },
+          "hsl": {
+            "band": "red",
+            "hue_deg": 0.0,
+            "saturation": 0.0,
+            "luminance": 0.0
+          }
+        }
+      },
+      "reference": "references/exposure_m1.png",
+      "sidecar": "sidecars/exposure_m1.json",
+      "criteria": {},
+      "history": []
+    },
+    {
+      "id": "contrast_p25",
+      "description": "Contrast 1.25 around the 0.18 mid-grey pivot.",
+      "why": "Guards the pivot arithmetic. A contrast pass with the wrong pivot looks fine on a grey ramp but crushes every skin tone.",
+      "input": "inputs/sightline_chart_512.png",
+      "recipe": {
+        "pipeline": "sightline.render/v1",
+        "output": {
+          "format": "png",
+          "encoding": "srgb8"
+        },
+        "size": {
+          "width": 512,
+          "height": 512
+        },
+        "params": {
+          "exposure": {
+            "ev": 0.0
+          },
+          "contrast": {
+            "amount": 1.25,
+            "pivot": 0.18
+          },
+          "curve": {
+            "mode": "monotone_cubic",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ]
+          },
+          "lut": {
+            "id": null,
+            "strength": 0.0
+          },
+          "grain": {
+            "amount": 0.0,
+            "size": 1.0,
+            "seed": 1234
+          },
+          "halation": {
+            "strength": 0.0,
+            "threshold": 0.75,
+            "radius_px": 8,
+            "tint": [
+              1.0,
+              0.35,
+              0.15
+            ]
+          },
+          "vignette": {
+            "amount": 0.0,
+            "radius": 0.7,
+            "feather": 0.4
+          },
+          "fade": {
+            "lift": 0.0,
+            "gamma": 1.0
+          },
+          "hsl": {
+            "band": "red",
+            "hue_deg": 0.0,
+            "saturation": 0.0,
+            "luminance": 0.0
+          }
+        }
+      },
+      "reference": "references/contrast_p25.png",
+      "sidecar": "sidecars/contrast_p25.json",
+      "criteria": {},
+      "history": []
+    },
+    {
+      "id": "lut_kodak_2383_full",
+      "description": "Kodak 2383 film-print LUT at 1.0 strength.",
+      "why": "A 3D LUT is baked data: a changed LUT file, a flipped channel order or a wrong tetrahedral interpolation all show up as a large, spatially uniform delta here and nowhere else.",
+      "input": "inputs/sightline_chart_512.png",
+      "recipe": {
+        "pipeline": "sightline.render/v1",
+        "output": {
+          "format": "png",
+          "encoding": "srgb8"
+        },
+        "size": {
+          "width": 512,
+          "height": 512
+        },
+        "params": {
+          "exposure": {
+            "ev": 0.0
+          },
+          "contrast": {
+            "amount": 1.0,
+            "pivot": 0.18
+          },
+          "curve": {
+            "mode": "monotone_cubic",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ]
+          },
+          "lut": {
+            "id": "kodak_2383",
+            "strength": 1.0
+          },
+          "grain": {
+            "amount": 0.0,
+            "size": 1.0,
+            "seed": 1234
+          },
+          "halation": {
+            "strength": 0.0,
+            "threshold": 0.75,
+            "radius_px": 8,
+            "tint": [
+              1.0,
+              0.35,
+              0.15
+            ]
+          },
+          "vignette": {
+            "amount": 0.0,
+            "radius": 0.7,
+            "feather": 0.4
+          },
+          "fade": {
+            "lift": 0.0,
+            "gamma": 1.0
+          },
+          "hsl": {
+            "band": "red",
+            "hue_deg": 0.0,
+            "saturation": 0.0,
+            "luminance": 0.0
+          }
+        }
+      },
+      "reference": "references/lut_kodak_2383_full.png",
+      "sidecar": "sidecars/lut_kodak_2383_full.json",
+      "criteria": {},
+      "history": []
+    },
+    {
+      "id": "grain_medium",
+      "description": "Film grain, amount 0.5, size 1.0, fixed seed 1234.",
+      "why": "Guards the noise generator and its seed. Grain is high-frequency and the most device-sensitive pass in the suite, so this case carries relaxed thresholds - see the manifest note.",
+      "input": "inputs/sightline_chart_512.png",
+      "recipe": {
+        "pipeline": "sightline.render/v1",
+        "output": {
+          "format": "png",
+          "encoding": "srgb8"
+        },
+        "size": {
+          "width": 512,
+          "height": 512
+        },
+        "params": {
+          "exposure": {
+            "ev": 0.0
+          },
+          "contrast": {
+            "amount": 1.0,
+            "pivot": 0.18
+          },
+          "curve": {
+            "mode": "monotone_cubic",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ]
+          },
+          "lut": {
+            "id": null,
+            "strength": 0.0
+          },
+          "grain": {
+            "amount": 0.5,
+            "size": 1.0,
+            "seed": 1234
+          },
+          "halation": {
+            "strength": 0.0,
+            "threshold": 0.75,
+            "radius_px": 8,
+            "tint": [
+              1.0,
+              0.35,
+              0.15
+            ]
+          },
+          "vignette": {
+            "amount": 0.0,
+            "radius": 0.7,
+            "feather": 0.4
+          },
+          "fade": {
+            "lift": 0.0,
+            "gamma": 1.0
+          },
+          "hsl": {
+            "band": "red",
+            "hue_deg": 0.0,
+            "saturation": 0.0,
+            "luminance": 0.0
+          }
+        }
+      },
+      "reference": "references/grain_medium.png",
+      "sidecar": "sidecars/grain_medium.json",
+      "criteria": {
+        "tolerance_delta_e": 2.5,
+        "min_fraction_within": 0.99,
+        "max_delta_e": 6.0
+      },
+      "history": []
+    },
+    {
+      "id": "halation_medium",
+      "description": "Halation, strength 0.6, threshold 0.75, radius 8 px, warm tint.",
+      "why": "A multi-tap blur plus threshold plus tint. Wrong kernel radius or a missed clamp shows as a halo in the wrong place, which the max-delta rule catches even when most pixels are unchanged.",
+      "input": "inputs/sightline_chart_512.png",
+      "recipe": {
+        "pipeline": "sightline.render/v1",
+        "output": {
+          "format": "png",
+          "encoding": "srgb8"
+        },
+        "size": {
+          "width": 512,
+          "height": 512
+        },
+        "params": {
+          "exposure": {
+            "ev": 0.0
+          },
+          "contrast": {
+            "amount": 1.0,
+            "pivot": 0.18
+          },
+          "curve": {
+            "mode": "monotone_cubic",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ]
+          },
+          "lut": {
+            "id": null,
+            "strength": 0.0
+          },
+          "grain": {
+            "amount": 0.0,
+            "size": 1.0,
+            "seed": 1234
+          },
+          "halation": {
+            "strength": 0.6,
+            "threshold": 0.75,
+            "radius_px": 8,
+            "tint": [
+              1.0,
+              0.35,
+              0.15
+            ]
+          },
+          "vignette": {
+            "amount": 0.0,
+            "radius": 0.7,
+            "feather": 0.4
+          },
+          "fade": {
+            "lift": 0.0,
+            "gamma": 1.0
+          },
+          "hsl": {
+            "band": "red",
+            "hue_deg": 0.0,
+            "saturation": 0.0,
+            "luminance": 0.0
+          }
+        }
+      },
+      "reference": "references/halation_medium.png",
+      "sidecar": "sidecars/halation_medium.json",
+      "criteria": {},
+      "history": []
+    },
+    {
+      "id": "vignette_medium",
+      "description": "Vignette, amount 0.5, radius 0.7, feather 0.4.",
+      "why": "Guards the radial falloff maths and its aspect-ratio handling. An unhandled non-square aspect shows as a delta crescent along one edge.",
+      "input": "inputs/sightline_chart_512.png",
+      "recipe": {
+        "pipeline": "sightline.render/v1",
+        "output": {
+          "format": "png",
+          "encoding": "srgb8"
+        },
+        "size": {
+          "width": 512,
+          "height": 512
+        },
+        "params": {
+          "exposure": {
+            "ev": 0.0
+          },
+          "contrast": {
+            "amount": 1.0,
+            "pivot": 0.18
+          },
+          "curve": {
+            "mode": "monotone_cubic",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ]
+          },
+          "lut": {
+            "id": null,
+            "strength": 0.0
+          },
+          "grain": {
+            "amount": 0.0,
+            "size": 1.0,
+            "seed": 1234
+          },
+          "halation": {
+            "strength": 0.0,
+            "threshold": 0.75,
+            "radius_px": 8,
+            "tint": [
+              1.0,
+              0.35,
+              0.15
+            ]
+          },
+          "vignette": {
+            "amount": 0.5,
+            "radius": 0.7,
+            "feather": 0.4
+          },
+          "fade": {
+            "lift": 0.0,
+            "gamma": 1.0
+          },
+          "hsl": {
+            "band": "red",
+            "hue_deg": 0.0,
+            "saturation": 0.0,
+            "luminance": 0.0
+          }
+        }
+      },
+      "reference": "references/vignette_medium.png",
+      "sidecar": "sidecars/vignette_medium.json",
+      "criteria": {},
+      "history": []
+    },
+    {
+      "id": "fade_lifted",
+      "description": "Fade: black lift 0.06, gamma 1.0.",
+      "why": "A lift is a small additive change in the darkest codes, exactly where an RGB metric is least reliable. This case is why the comparator is perceptual.",
+      "input": "inputs/sightline_chart_512.png",
+      "recipe": {
+        "pipeline": "sightline.render/v1",
+        "output": {
+          "format": "png",
+          "encoding": "srgb8"
+        },
+        "size": {
+          "width": 512,
+          "height": 512
+        },
+        "params": {
+          "exposure": {
+            "ev": 0.0
+          },
+          "contrast": {
+            "amount": 1.0,
+            "pivot": 0.18
+          },
+          "curve": {
+            "mode": "monotone_cubic",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ]
+          },
+          "lut": {
+            "id": null,
+            "strength": 0.0
+          },
+          "grain": {
+            "amount": 0.0,
+            "size": 1.0,
+            "seed": 1234
+          },
+          "halation": {
+            "strength": 0.0,
+            "threshold": 0.75,
+            "radius_px": 8,
+            "tint": [
+              1.0,
+              0.35,
+              0.15
+            ]
+          },
+          "vignette": {
+            "amount": 0.0,
+            "radius": 0.7,
+            "feather": 0.4
+          },
+          "fade": {
+            "lift": 0.06,
+            "gamma": 1.0
+          },
+          "hsl": {
+            "band": "red",
+            "hue_deg": 0.0,
+            "saturation": 0.0,
+            "luminance": 0.0
+          }
+        }
+      },
+      "reference": "references/fade_lifted.png",
+      "sidecar": "sidecars/fade_lifted.json",
+      "criteria": {},
+      "history": []
+    },
+    {
+      "id": "hsl_red_shift",
+      "description": "HSL band shift on reds: hue -12 deg, saturation +0.20, luminance +0.05.",
+      "why": "Guards the band mask and the hue rotation. A mask that is too wide bleeds into oranges and skin; the chart's red patch isolates that.",
+      "input": "inputs/sightline_chart_512.png",
+      "recipe": {
+        "pipeline": "sightline.render/v1",
+        "output": {
+          "format": "png",
+          "encoding": "srgb8"
+        },
+        "size": {
+          "width": 512,
+          "height": 512
+        },
+        "params": {
+          "exposure": {
+            "ev": 0.0
+          },
+          "contrast": {
+            "amount": 1.0,
+            "pivot": 0.18
+          },
+          "curve": {
+            "mode": "monotone_cubic",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ]
+          },
+          "lut": {
+            "id": null,
+            "strength": 0.0
+          },
+          "grain": {
+            "amount": 0.0,
+            "size": 1.0,
+            "seed": 1234
+          },
+          "halation": {
+            "strength": 0.0,
+            "threshold": 0.75,
+            "radius_px": 8,
+            "tint": [
+              1.0,
+              0.35,
+              0.15
+            ]
+          },
+          "vignette": {
+            "amount": 0.0,
+            "radius": 0.7,
+            "feather": 0.4
+          },
+          "fade": {
+            "lift": 0.0,
+            "gamma": 1.0
+          },
+          "hsl": {
+            "band": "red",
+            "hue_deg": -12.0,
+            "saturation": 0.2,
+            "luminance": 0.05
+          }
+        }
+      },
+      "reference": "references/hsl_red_shift.png",
+      "sidecar": "sidecars/hsl_red_shift.json",
+      "criteria": {},
+      "history": []
+    },
+    {
+      "id": "curve_s_curve",
+      "description": "Monotone cubic S-curve through (0,0) (0.25,0.18) (0.75,0.84) (1,1).",
+      "why": "Guards the curve evaluator, including its monotonicity guarantee. A cubic overshoot is invisible on a coarse ramp but ruins a gradient, so the chart includes a continuous ramp.",
+      "input": "inputs/sightline_chart_512.png",
+      "recipe": {
+        "pipeline": "sightline.render/v1",
+        "output": {
+          "format": "png",
+          "encoding": "srgb8"
+        },
+        "size": {
+          "width": 512,
+          "height": 512
+        },
+        "params": {
+          "exposure": {
+            "ev": 0.0
+          },
+          "contrast": {
+            "amount": 1.0,
+            "pivot": 0.18
+          },
+          "curve": {
+            "mode": "monotone_cubic",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.25,
+                0.18
+              ],
+              [
+                0.75,
+                0.84
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ]
+          },
+          "lut": {
+            "id": null,
+            "strength": 0.0
+          },
+          "grain": {
+            "amount": 0.0,
+            "size": 1.0,
+            "seed": 1234
+          },
+          "halation": {
+            "strength": 0.0,
+            "threshold": 0.75,
+            "radius_px": 8,
+            "tint": [
+              1.0,
+              0.35,
+              0.15
+            ]
+          },
+          "vignette": {
+            "amount": 0.0,
+            "radius": 0.7,
+            "feather": 0.4
+          },
+          "fade": {
+            "lift": 0.0,
+            "gamma": 1.0
+          },
+          "hsl": {
+            "band": "red",
+            "hue_deg": 0.0,
+            "saturation": 0.0,
+            "luminance": 0.0
+          }
+        }
+      },
+      "reference": "references/curve_s_curve.png",
+      "sidecar": "sidecars/curve_s_curve.json",
+      "criteria": {},
+      "history": []
+    },
+    {
+      "id": "look_portra_combined",
+      "description": "Combined portrait look: LUT 0.8, grain 0.3, halation 0.4, vignette 0.35, fade 0.04, exposure +0.15 EV.",
+      "why": "The integration case. Individual passes can each be correct while the chain is wrong - wrong pass order, a buffer reused without clearing, a double-applied gamma. Only a combined recipe catches that.",
+      "input": "inputs/sightline_chart_512.png",
+      "recipe": {
+        "pipeline": "sightline.render/v1",
+        "output": {
+          "format": "png",
+          "encoding": "srgb8"
+        },
+        "size": {
+          "width": 512,
+          "height": 512
+        },
+        "params": {
+          "exposure": {
+            "ev": 0.15
+          },
+          "contrast": {
+            "amount": 1.0,
+            "pivot": 0.18
+          },
+          "curve": {
+            "mode": "monotone_cubic",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ]
+          },
+          "lut": {
+            "id": "kodak_2383",
+            "strength": 0.8
+          },
+          "grain": {
+            "amount": 0.3,
+            "size": 1.0,
+            "seed": 1234
+          },
+          "halation": {
+            "strength": 0.4,
+            "threshold": 0.75,
+            "radius_px": 8,
+            "tint": [
+              1.0,
+              0.35,
+              0.15
+            ]
+          },
+          "vignette": {
+            "amount": 0.35,
+            "radius": 0.7,
+            "feather": 0.4
+          },
+          "fade": {
+            "lift": 0.04,
+            "gamma": 1.0
+          },
+          "hsl": {
+            "band": "red",
+            "hue_deg": 0.0,
+            "saturation": 0.0,
+            "luminance": 0.0
+          }
+        }
+      },
+      "reference": "references/look_portra_combined.png",
+      "sidecar": "sidecars/look_portra_combined.json",
+      "criteria": {
+        "tolerance_delta_e": 2.0,
+        "min_fraction_within": 0.995,
+        "max_delta_e": 5.5
+      },
+      "history": []
+    }
+  ]
+}

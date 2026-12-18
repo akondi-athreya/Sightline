@@ -293,7 +293,8 @@ class PoseManifestTest {
  */
 private object RealManifest {
 
-    val text: String by lazy { Files.readString(locate()) }
+    // Files.readString is Java 11+ and absent from Android's java.nio.file stub, so read bytes.
+    val text: String by lazy { Files.readAllBytes(locate()).toString(Charsets.UTF_8) }
 
     private fun locate(): Path {
         val override = System.getProperty("sightline.poseManifest")
