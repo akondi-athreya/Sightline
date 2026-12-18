@@ -6,6 +6,22 @@
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
+    <!--
+        Needed only by the legacy gallery publish (API 26-28), which writes a real file into the
+        public Pictures/Sightline directory and registers it through
+        MediaStore.Images.Media.DATA. From API 29 the app publishes by inserting its own MediaStore
+        row with RELATIVE_PATH, which needs no storage permission at all, so the grant is capped at
+        28 rather than left to apply to the whole install base.
+
+        No runtime-permission flow accompanies this: for this build the permission is granted at
+        install time on 26-28. If a device withholds it, the publish fails, the capture still
+        succeeds with the private original, and the UI says "saved to app only" (see
+        MediaStoreWriter and CaptureResult.Success.galleryUri).
+    -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
     <uses-feature android:name="android.hardware.camera" android:required="true" />
     <uses-feature android:name="android.hardware.camera.any" android:required="true" />
 

@@ -19,6 +19,7 @@ android {
 dependencies {
     implementation(project(":core-ui"))
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.exifinterface)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.camera.core)
     implementation(libs.camera.camera2)

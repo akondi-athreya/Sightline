@@ -1,0 +1,346 @@
+package app.sightline.camera.session
+
+import java.io.File
+import java.util.Locale
+import java.util.TimeZone
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The naming and path rules of a gallery publish, checked as pure logic.
+ *
+ * Why this file exists and why it has no Android on it: these rules are the part of the publish
+ * that a device cannot verify cheaply. A duplicate display name silently makes MediaStore append a
+ * suffix and hand back a URI whose file name differs from the one the app thinks it wrote; a `:` in
+ * a name makes the copy fail the moment the album is pulled onto an exFAT card or a Windows
+ * machine; a name formatted with the default locale renders its date in Devanagari digits on a
+ * Hindi phone. None of that needs a `ContentResolver` to catch, so all of it is a JVM test.
+ *
+ * The `IS_PENDING` rule is checked here too, because it is the same shape of decision - a function
+ * of the API level - and the consequence of getting it wrong is a permanently invisible photo.
+ *
+ * What is deliberately *not* here: the actual `ContentResolver.insert` / `IS_PENDING` /
+ * `EXIF` behaviour. That needs a device or a Robolectric `ContentResolver` and is out of scope for
+ * this test; [MediaStoreWriter] is documented with what must be verified on hardware.
+ */
+class MediaStoreNamingTest {
+
+    /** Restores the default locale, which one test changes to prove `Locale.ROOT` is used. */
+    private val originalDefault: Locale = Locale.getDefault()
+
+    @After
+    fun restoreDefaultLocale() {
+        Locale.setDefault(originalDefault)
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Display name: uniqueness
+    // -------------------------------------------------------------------------------------------
+
+    @Test
+    fun twoCapturesInTheSameMillisecondGetDifferentDisplayNames() {
+        val capturedAt = 1_797_585_330_412L
+
+        val first = MediaStoreNaming.buildDisplayName(capturedAt = capturedAt, sequence = 1)
+        val second = MediaStoreNaming.buildDisplayName(capturedAt = capturedAt, sequence = 2)
+
+        assertNotEquals(
+            "Two captures in the same millisecond must not propose the same name; the timestamp " +
+                "alone collides and MediaStore would silently rename the second one",
+            first,
+            second,
+        )
+    }
+
+    @Test
+    fun aBurstInOneMillisecondProducesOneThousandDistinctNames() {
+        val capturedAt = 1_797_585_330_412L
+
+        val names = (0 until 1_000).map { sequence ->
+            MediaStoreNaming.buildDisplayName(capturedAt = capturedAt, sequence = sequence)
+        }
+
+        assertEquals("Every name in the burst must be distinct", 1_000, names.toSet().size)
+    }
+
+    @Test
+    fun theNameIsReproducibleFromTheTimestampAndTheSequence() {
+        // 2026-12-18T09:15:30.412Z. Rendered in UTC so the name depends on nothing but the epoch
+        // value: no device zone, no default locale, no wall clock.
+        val capturedAt = 1_797_585_330_412L
+
+        val name = MediaStoreNaming.buildDisplayName(capturedAt = capturedAt, sequence = 7)
+
+        assertEquals("IMG_20261218_091530_412_0007.jpg", name)
+    }
+
+    @Test
+    fun aNegativeSequenceIsClampedRatherThanSigningTheName() {
+        val capturedAt = 1_797_585_330_412L
+
+        val name = MediaStoreNaming.buildDisplayName(capturedAt = capturedAt, sequence = -4)
+
+        assertEquals("IMG_20261218_091530_412_0000.jpg", name)
+        assertFalse("A clamped sequence must not leave a minus sign in the name", name.contains('-'))
+    }
+
+    @Test
+    fun aLargeSequenceStillProducesAUsableName() {
+        val name = MediaStoreNaming.buildDisplayName(capturedAt = 1_797_585_330_412L, sequence = 123_456)
+
+        assertEquals("IMG_20261218_091530_412_123456.jpg", name)
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Display name: filesystem safety
+    // -------------------------------------------------------------------------------------------
+
+    @Test
+    fun theDisplayNameIsFilesystemSafe() {
+        val capturedAt = 1_797_585_330_412L
+
+        for (sequence in listOf(0, 1, 42, 999)) {
+            val name = MediaStoreNaming.buildDisplayName(capturedAt = capturedAt, sequence = sequence)
+
+            assertFalse("No path separator in $name", name.contains('/'))
+            assertFalse("No backslash in $name", name.contains('\\'))
+            assertFalse("No colon in $name - it is illegal on FAT/exFAT and on Windows", name.contains(':'))
+            assertFalse("No spaces in $name", name.contains(' '))
+            assertTrue("No leading or trailing whitespace in $name", name == name.trim())
+            assertFalse("No '..' path traversal in $name", name.contains(".."))
+            assertFalse("No NUL in $name", name.contains('\u0000'))
+        }
+    }
+
+    @Test
+    fun theDisplayNameUsesOnlyASafeAsciiAlphabet() {
+        val name = MediaStoreNaming.buildDisplayName(capturedAt = 1_797_585_330_412L, sequence = 3)
+
+        // Letters, digits, underscore and the .jpg suffix. Nothing else survives every filesystem
+        // the album can end up on.
+        assertTrue(
+            "Unexpected characters in $name",
+            name.matches(Regex("[A-Za-z0-9_]+\\.[A-Za-z0-9]+")),
+        )
+    }
+
+    @Test
+    fun theDisplayNameCarriesAJpgSuffix() {
+        val name = MediaStoreNaming.buildDisplayName(capturedAt = 1_797_585_330_412L, sequence = 1)
+
+        assertTrue("The name must end in .jpg but was $name", name.endsWith(".jpg"))
+        assertEquals(
+            "Exactly one extension separator",
+            1,
+            name.count { it == '.' },
+        )
+        assertEquals(
+            "The suffix must be the shared constant",
+            MediaStoreNaming.JPEG_SUFFIX,
+            name.substringAfterLast('.', "").let { ".$it" },
+        )
+    }
+
+    @Test
+    fun theDisplayNameIsNotHiddenAndNotReserved() {
+        val name = MediaStoreNaming.buildDisplayName(capturedAt = 1_797_585_330_412L, sequence = 1)
+
+        assertFalse("A leading dot would make the file hidden", name.startsWith('.'))
+        assertTrue("The name should be identifiable as a Sightline capture", name.startsWith("IMG_"))
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Display name: locale independence
+    // -------------------------------------------------------------------------------------------
+
+    @Test
+    fun theDisplayNameUsesRootLocaleWhateverTheDeviceLocaleIs() {
+        val capturedAt = 1_797_585_330_412L
+        val expected = "IMG_20261218_091530_412_0001.jpg"
+
+        // A device set to Arabic (Egypt) renders Western digits as Eastern Arabic numerals if the
+        // formatter is built with the default locale. The name must not change.
+        Locale.setDefault(Locale("ar", "EG"))
+        val arabicDefault = MediaStoreNaming.buildDisplayName(capturedAt = capturedAt, sequence = 1)
+
+        Locale.setDefault(Locale("hi", "IN"))
+        val hindiDefault = MediaStoreNaming.buildDisplayName(capturedAt = capturedAt, sequence = 1)
+
+        Locale.setDefault(Locale.US)
+        val usDefault = MediaStoreNaming.buildDisplayName(capturedAt = capturedAt, sequence = 1)
+
+        assertEquals(expected, arabicDefault)
+        assertEquals(expected, hindiDefault)
+        assertEquals(expected, usDefault)
+    }
+
+    @Test
+    fun theDisplayNameFollowsTheTimeZoneItIsGivenAndDefaultsToUtc() {
+        val capturedAt = 1_797_585_330_412L
+
+        val utc = MediaStoreNaming.buildDisplayName(capturedAt = capturedAt, sequence = 1)
+        val kolkata = MediaStoreNaming.buildDisplayName(
+            capturedAt = capturedAt,
+            sequence = 1,
+            timeZone = TimeZone.getTimeZone("Asia/Kolkata"),
+        )
+
+        assertEquals("IMG_20261218_091530_412_0001.jpg", utc)
+        // 09:15:30.412Z is 14:45:30.412 in IST (+05:30).
+        assertEquals("IMG_20261218_144530_412_0001.jpg", kolkata)
+        assertNotEquals("The zone argument must actually be applied", utc, kolkata)
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Relative path
+    // -------------------------------------------------------------------------------------------
+
+    @Test
+    fun theRelativePathIsPicturesSightlineOnQAndAbove() {
+        for (apiLevel in listOf(29, 30, 31, 33, 34, 35, 36)) {
+            assertEquals(
+                "API $apiLevel must publish into the shared Pictures/Sightline album",
+                "Pictures/Sightline",
+                MediaStoreNaming.relativePathFor(apiLevel),
+            )
+        }
+    }
+
+    @Test
+    fun theRelativePathIsTheSameAlbumBelowQBecauseOnlyTheMechanismDiffers() {
+        // Below Q there is no RELATIVE_PATH; the album is reached through DATA built from the
+        // external storage root. The location is identical, so the string is identical and there is
+        // exactly one answer to "where does a Sightline photo live".
+        for (apiLevel in listOf(26, 27, 28)) {
+            assertEquals("Pictures/Sightline", MediaStoreNaming.relativePathFor(apiLevel))
+        }
+    }
+
+    @Test
+    fun theRelativePathHasNoLeadingTrailingOrDoubledSeparator() {
+        val path = MediaStoreNaming.relativePathFor(29)
+
+        assertFalse("A leading separator makes RELATIVE_PATH absolute and it is rejected", path.startsWith('/'))
+        assertFalse("A trailing separator makes RELATIVE_PATH a directory", path.endsWith('/'))
+        assertFalse("No doubled separator in $path", path.contains("//"))
+        assertEquals("Exactly two segments: volume root, then album", 2, path.split('/').size)
+    }
+
+    @Test
+    fun theRelativePathIsBuiltFromTheSharedDirectoryConstants() {
+        assertEquals(
+            "${MediaStoreNaming.PICTURES_DIRECTORY}/${MediaStoreNaming.ALBUM_DIRECTORY}",
+            MediaStoreNaming.RELATIVE_PATH,
+        )
+        assertEquals("Pictures", MediaStoreNaming.PICTURES_DIRECTORY)
+        assertEquals("Sightline", MediaStoreNaming.ALBUM_DIRECTORY)
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Legacy (pre-Q) path rules
+    // -------------------------------------------------------------------------------------------
+
+    @Test
+    fun theLegacyAlbumIsPicturesSightlineUnderTheExternalStorageRoot() {
+        val picturesRoot = File("/storage/emulated/0/Pictures")
+
+        val album = MediaStoreNaming.legacyAlbumDirectory(picturesRoot)
+
+        assertEquals("/storage/emulated/0/Pictures/Sightline", album.path)
+        assertEquals("Sightline", album.name)
+    }
+
+    @Test
+    fun theLegacyDataPathIsTheAlbumPlusTheSameDisplayName() {
+        val picturesRoot = File("/storage/emulated/0/Pictures")
+        val name = MediaStoreNaming.buildDisplayName(capturedAt = 1_797_585_330_412L, sequence = 2)
+
+        val data = MediaStoreNaming.legacyDataPath(picturesRoot, name)
+
+        assertEquals("/storage/emulated/0/Pictures/Sightline/$name", data)
+        assertTrue("The DATA column must end with the published name", data.endsWith(name))
+        assertFalse("DATA must not contain a doubled separator", data.contains("//"))
+        assertEquals(
+            "The DATA path must live inside the album RELATIVE_PATH names",
+            MediaStoreNaming.RELATIVE_PATH,
+            data.removePrefix("/storage/emulated/0/").substringBeforeLast('/'),
+        )
+    }
+
+    @Test
+    fun theLegacyDataPathDoesNotDoubleASeparatorOnTheRoot() {
+        // A pictures root given without a trailing separator is the normal case; a trailing one
+        // would otherwise produce "//" inside DATA, which some MediaStore implementations store
+        // verbatim and then fail to open.
+        val withSeparator = File("/storage/emulated/0/Pictures/")
+        val name = "IMG_20261218_091530_412_0001.jpg"
+
+        val data = MediaStoreNaming.legacyDataPath(withSeparator, name)
+
+        assertFalse("No doubled separator in $data", data.contains("//"))
+        assertTrue(data.endsWith("/Sightline/$name"))
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // IS_PENDING protocol rule
+    // -------------------------------------------------------------------------------------------
+
+    @Test
+    fun isPendingIsUsedOnlyFromQ() {
+        for (apiLevel in listOf(26, 27, 28)) {
+            assertFalse(
+                "API $apiLevel has no IS_PENDING column; setting it would fail the insert",
+                MediaStoreNaming.isPendingSupported(apiLevel),
+            )
+        }
+        for (apiLevel in listOf(29, 30, 31, 33, 34, 36)) {
+            assertTrue(
+                "API $apiLevel must insert with IS_PENDING = 1 so no half-written file is visible",
+                MediaStoreNaming.isPendingSupported(apiLevel),
+            )
+        }
+    }
+
+    @Test
+    fun isPendingStartsExactlyAtApi29() {
+        assertFalse(MediaStoreNaming.isPendingSupported(28))
+        assertTrue(MediaStoreNaming.isPendingSupported(29))
+        assertEquals(29, MediaStoreNaming.MIN_PENDING_API)
+    }
+
+    @Test
+    fun theLegacyWritePermissionIsNeededExactlyWhenIsPendingIsNotAvailable() {
+        for (apiLevel in listOf(26, 27, 28, 29, 30, 33, 36)) {
+            assertEquals(
+                "API $apiLevel: the two rules must be exact inverses, or a device either asks for " +
+                    "a permission it does not need or misses one it does",
+                !MediaStoreNaming.isPendingSupported(apiLevel),
+                MediaStoreNaming.needsLegacyWritePermission(apiLevel),
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // The two rules together: the same photo lands in the same album on every supported API level
+    // -------------------------------------------------------------------------------------------
+
+    @Test
+    fun everySupportedApiLevelResolvesToTheSameAlbumAndTheSameName() {
+        val picturesRoot = File("/storage/emulated/0/Pictures")
+        val capturedAt = 1_797_585_330_412L
+        val name = MediaStoreNaming.buildDisplayName(capturedAt = capturedAt, sequence = 1)
+
+        for (apiLevel in listOf(26, 28, 29, 34, 36)) {
+            assertEquals("Pictures/Sightline", MediaStoreNaming.relativePathFor(apiLevel))
+            assertTrue(
+                "API $apiLevel must place $name inside the album",
+                MediaStoreNaming.legacyDataPath(picturesRoot, name)
+                    .endsWith("/${MediaStoreNaming.relativePathFor(apiLevel)}/$name"),
+            )
+        }
+    }
+}

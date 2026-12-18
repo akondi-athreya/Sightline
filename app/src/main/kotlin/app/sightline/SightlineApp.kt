@@ -226,7 +226,15 @@ private fun boundImageCapture(): ImageCapture? = null
  * could not measure the file, so it is left out rather than shown as "0 x 0".
  */
 private fun savedMessage(success: CaptureResult.Success): String {
-    val name = success.uri.lastPathSegment?.substringAfterLast('/') ?: "the capture"
+    // Prefer the published gallery copy: the private master is invisible to the user, so naming
+    // it in a confirmation is technically true and practically a lie. If publishing failed we
+    // say so, because "saved" with no photo in the gallery is the bug the user already reported.
+    val name = success.galleryUri?.lastPathSegment?.substringAfterLast('/')
+        ?: success.uri.lastPathSegment?.substringAfterLast('/')
+        ?: "the capture"
+    if (success.galleryUri == null) {
+        return String.format(Locale.ROOT, "Saved to app only - %s (gallery publish failed)", name)
+    }
     val hasDimensions = success.width > 0 && success.height > 0
     return if (hasDimensions) {
         String.format(

@@ -9,6 +9,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -16,6 +17,8 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 
 /**
@@ -27,22 +30,33 @@ import kotlin.coroutines.resume
  * a stored use case means a capture started during a lens switch sees the new binding or fails
  * cleanly, rather than writing through a released use case.
  *
- * Two deliberate limits, both temporary:
- *  - Files are written to `filesDir/originals` only. Publishing to MediaStore so the shot appears
- *    in the gallery is a later phase. Until then the file is app-private, and [uriForFile] decides
+ * Two writes per capture, in this order, and the order is the whole design:
+ *  - **The private master first**, in `filesDir/originals`. The recipe model replays edits from
+ *    that original, so it has to survive the user deleting the gallery copy. "Non-destructive or it
+ *    doesn't count" is a project law, not a preference, so the master is written before anything
+ *    else is attempted and is never moved, renamed or deleted by publishing. [uriForFile] decides
  *    how it is addressed: the default is a `file://` URI, which is fine for this app's own use but
  *    throws `FileUriExposedException` the moment it is handed to another app. Pass a
- *    FileProvider-backed factory (`FileProvider.getUriForFile`) before any code shares a capture.
+ *    FileProvider-backed factory (`FileProvider.getUriForFile`) before any code shares the master
+ *    - share [CaptureResult.Success.galleryUri] instead.
+ *  - **Then a copy to the gallery**, through [GalleryPublisher] ([MediaStoreWriter] by default),
+ *    which is what makes the shot appear in `Pictures/Sightline`. This step can fail and the
+ *    capture is still a success: the result carries the master plus a null
+ *    [CaptureResult.Success.galleryUri], and the UI says "saved to app only". A publish failure
+ *    must never cost the user the photo.
  *
- * [uriForFile] is the second parameter, with a default, and the provider lambda stays last, so the
- * existing `CaptureController(context) { imageCapture }` call sites keep meaning what they meant.
- *  - [capture] never throws a capture failure. Every failure path, including bugs inside CameraX,
- *    comes back as [CaptureResult.Failure] so the viewfinder cannot be taken down by a failed
- *    shutter press. Cancellation is the one exception, and it propagates.
+ * [uriForFile] and [galleryPublisher] are parameters with defaults and the provider lambda stays
+ * last, so the existing `CaptureController(context) { imageCapture }` call sites keep meaning what
+ * they meant, and a test can substitute a publisher that throws.
+ *
+ * Separately: [capture] never throws a capture failure. Every failure path, including bugs inside
+ * CameraX, comes back as [CaptureResult.Failure] so the viewfinder cannot be taken down by a failed
+ * shutter press. Cancellation is the one exception, and it propagates.
  */
 class CaptureController(
     private val context: Context,
     private val uriForFile: (File) -> Uri = Uri::fromFile,
+    private val galleryPublisher: GalleryPublisher = MediaStoreWriter(context),
     private val imageCaptureProvider: () -> ImageCapture?,
 ) {
 
@@ -62,7 +76,10 @@ class CaptureController(
      * while the session is being rebound; it reports a failure instead of throwing in that case.
      * Cancellation of the calling coroutine is the only thing that propagates as an exception,
      * because swallowing it would break structured concurrency - and a cancelled capture deletes the
-     * JPEG it had begun writing, so cancellation cannot leave an orphan file behind.
+     * JPEG it had begun writing, so cancellation cannot leave an orphan file behind. The same holds
+     * on the publish side: a cancellation that lands while the gallery row exists deletes that row
+     * (see [publishToGallery]), because a pending row that is never un-pended is an invisible, empty
+     * entry in the user's gallery forever.
      */
     suspend fun capture(): CaptureResult = try {
         captureInternal()
@@ -127,13 +144,63 @@ class CaptureController(
             return CaptureResult.Failure("The captured JPEG could not be read back; the file was discarded.", null)
         }
 
+        // The master is on disk and readable. Publish a *copy* now; the master stays put whatever
+        // happens below, which is why a publish failure is reported as a field and not as a
+        // CaptureResult.Failure.
+        val gallery = publishToGallery(outputFile, capturedAt)
+
         val uri = outcome.uri ?: uriForFile(outputFile)
         return CaptureResult.Success(
             uri = uri,
             width = dimensions.first,
             height = dimensions.second,
             capturedAt = capturedAt,
+            galleryUri = gallery.uri,
+            galleryPublishFailure = gallery.failure,
         )
+    }
+
+    /**
+     * Publishes the private master as a copy in the shared gallery, returning where it landed or
+     * why it did not.
+     *
+     * Never throws for a publish failure: the photo already exists on disk, and turning a failed
+     * publish into a failed capture would delete a perfectly good JPEG because the gallery refused
+     * a copy of it. Cancellation still propagates.
+     *
+     * Cancellation: [GalleryPublisher.publish] reports the row it inserted through a callback
+     * before it streams any bytes, so the row is known here while the write is still in flight. The
+     * handler registered on this block's job deletes that row if the job completes cancelled -
+     * otherwise a cancelled capture would leave an `IS_PENDING` row that nothing ever un-pends. The
+     * private master is not touched by any of this.
+     */
+    private suspend fun publishToGallery(source: File, capturedAt: Long): PublishOutcome {
+        val insertedRow = AtomicReference<Uri?>(null)
+        return try {
+            val uri = withContext(Dispatchers.IO) {
+                // Attached to the IO block's own job: that job completes only after the blocking
+                // publish has returned or thrown, so the row is either finished (flag cleared, a
+                // real gallery photo) or already deleted by the publisher's own failure handling.
+                // A cancelled completion is the one case where nobody else will clean up.
+                coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause is CancellationException) {
+                        insertedRow.get()?.let { row ->
+                            Log.w(TAG, "Capture cancelled while publishing; removing the gallery row $row")
+                            galleryPublisher.abandon(row)
+                        }
+                    }
+                }
+                galleryPublisher.publish(source, capturedAt) { row -> insertedRow.set(row) }
+            }
+            PublishOutcome(uri = uri, failure = null)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            // Logged rather than surfaced: the caller's message is "saved to app only", and the
+            // cause belongs in the log, not in a toast a user cannot act on.
+            Log.w(TAG, "The capture was saved privately but could not be published to the gallery", throwable)
+            PublishOutcome(uri = null, failure = throwable)
+        }
     }
 
     /**
@@ -262,6 +329,12 @@ class CaptureController(
     private data class SaveOutcome(
         val uri: Uri?,
         val error: Throwable?,
+    )
+
+    /** Where the gallery copy went, or why it did not. Never both. */
+    private data class PublishOutcome(
+        val uri: Uri?,
+        val failure: Throwable?,
     )
 
     private companion object {
