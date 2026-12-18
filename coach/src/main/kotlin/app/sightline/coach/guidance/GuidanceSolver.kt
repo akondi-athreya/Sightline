@@ -6,20 +6,32 @@ import kotlin.math.abs
  * Turns a stream of [GuidanceFrame]s into ONE stabilised [GuidanceVerb].
  *
  * This is the product wedge: the user points the camera, and the app says one
- * decisive thing until it is fixed. Three properties matter more than raw
+ * decisive thing until it is fixed. Four properties matter more than raw
  * accuracy, and each one is bought with an explicit rule:
  *
- * 1. **Decisive, never jittery.** The subject box is smoothed with an
+ * 1. **Only measured, never guessed.** A frame is validated BEFORE anything is
+ *    smoothed or computed. A subject box the detector no longer really has, a
+ *    target box the solver cannot measure against, or any non-finite scalar
+ *    makes the whole frame unusable: no measurement is taken from it, all
+ *    history is dropped, and [GuidanceVerb.SUBJECT_LOST] is emitted so the UI
+ *    can ask the user to re-aim. Nothing that is not a number is ever
+ *    published.
+ * 2. **Decisive, never jittery.** The subject box is smoothed with an
  *    exponential moving average (alpha 0.35) before any decision is taken, and
- *    a new verb has to hold for 250 ms before it is shown. A single
- *    noisy detector frame therefore cannot flip the instruction.
- * 2. **Never lies.** Nothing is emitted that the geometry does not support, and
- *    the only verb allowed to arrive late is a new correction: the very first
- *    instruction of a session is emitted immediately, because there is no
- *    earlier instruction to protect and staying silent would look broken.
- * 3. **Deterministic.** All time comes from the injected [clock]; this class
- *    never calls `System.currentTimeMillis()` itself, so tests drive it with a
- *    fake clock.
+ *    a new correction verb has to hold for 250 ms before it is shown. A single
+ *    noisy detector frame therefore cannot flip the instruction. The window is
+ *    applied to the correction verbs; [GuidanceVerb.ALIGNED] has its own
+ *    frame-count hysteresis instead, and the paths that bypass the window
+ *    entirely (first frame of a session, entering and leaving the aligned
+ *    latch, a lost subject) are listed under "Persistence exceptions" below.
+ * 3. **Consistent.** The verb and the deltas published with it always come from
+ *    the same frame, even while a verb is held for its window. See the
+ *    invariant on [GuidanceState].
+ * 4. **Deterministic.** All time comes from the injected [clock]; this class
+ *    never reads the wall clock itself, so tests drive it with a fake clock.
+ *    Readings are forced monotonic (see [monotonicNowMs]) because the
+ *    persistence gate is a difference of two timestamps and a clock that stands
+ *    still or steps backwards would otherwise stall it.
  *
  * The solver is stateful and not thread safe. Create one per capture session
  * and call [reset] when the session ends or the target changes.
@@ -40,6 +52,17 @@ import kotlin.math.abs
  * 8. otherwise [GuidanceVerb.HOLD_STILL], promoted to [GuidanceVerb.ALIGNED]
  *    after five consecutive correct frames, and dropped after three bad ones.
  *
+ * Rule 0, before all of the above: an unusable frame is
+ * [GuidanceVerb.SUBJECT_LOST].
+ *
+ * ## Persistence exceptions (where the 250 ms window does not apply)
+ *
+ * The window protects an instruction that is already on screen. There is
+ * nothing to protect in these four cases, so the solver speaks immediately:
+ * the first verb of a session, entering [GuidanceVerb.ALIGNED], leaving it
+ * (the latch is already held by its own frame counts), and a lost subject
+ * (there is no measurement worth delaying, and history is dropped anyway).
+ *
  * ## Direction convention (the sign question)
  *
  * Moving the phone RIGHT makes the subject drift LEFT in the frame, because the
@@ -48,19 +71,18 @@ import kotlin.math.abs
  *
  * `deltaCx = target.cx - subject.cx`. A subject to the LEFT of its target gives
  * a POSITIVE `deltaCx`, and the subject must travel RIGHT inside the frame to
- * reach the target. The emitted verb names the direction of that travel, i.e.
- * the direction the framing has to shift, so `deltaCx > 0` emits
- * [GuidanceVerb.MOVE_RIGHT]. Vertically the same rule applies: a subject ABOVE
- * its target gives a positive `deltaCy` and emits [GuidanceVerb.MOVE_DOWN],
- * because the subject has to move down in frame.
+ * reach the target. The emitted verb names the direction of that SUBJECT
+ * TRAVEL, so `deltaCx > 0` emits [GuidanceVerb.MOVE_RIGHT]. Vertically the same
+ * rule applies: a subject ABOVE its target gives a positive `deltaCy` and emits
+ * [GuidanceVerb.MOVE_DOWN], because the subject has to move down in frame.
  *
  * The physical action behind [GuidanceVerb.MOVE_RIGHT] is therefore "pan the
  * phone LEFT", and behind [GuidanceVerb.MOVE_DOWN] it is "tilt the phone UP".
- * That translation belongs to the UI layer, which renders the arrow as a
- * framing shift, not as a phone movement. The solver emits one vocabulary
- * (framing/subject travel) consistently for both axes so a renderer never has
- * to remember an inversion; it is documented here because the inversion is the
- * single easiest thing to get backwards.
+ * The solver does not emit phone motion, because one vocabulary on both axes
+ * means a renderer never has to remember an inversion; the translation belongs
+ * to the UI layer (see the warning on [GuidanceVerb]). A UI that draws the verb
+ * as phone motion drives the error up monotonically, which is why the
+ * distinction is written down twice, here and on the enum.
  *
  * @param zoomAvailable whether the current capture session can actually change
  *   focal length. When it cannot, the solver never asks for a zoom it cannot
@@ -75,8 +97,14 @@ class GuidanceSolver(
     /** Smoothed subject box, or null before the first frame / after [reset]. */
     private var smoothed: NormRect? = null
 
-    /** Last verb actually emitted, or null when nothing has been emitted yet. */
-    private var lastEmitted: GuidanceVerb? = null
+    /**
+     * The last state actually emitted, or null before the first frame.
+     *
+     * WHY the whole state and not just the verb: a held verb has to republish
+     * the measurements of the frame it came from (see the invariant on
+     * [GuidanceState]), so the snapshot is kept whole.
+     */
+    private var lastState: GuidanceState? = null
 
     /** Candidate verb waiting out its persistence window, if any. */
     private var pendingVerb: GuidanceVerb? = null
@@ -94,10 +122,31 @@ class GuidanceSolver(
     private var aligned: Boolean = false
 
     /**
+     * True once [GuidanceVerb.HOLD_STILL] has been shown since the last
+     * correction.
+     *
+     * WHY: entering [GuidanceVerb.ALIGNED] straight from a correction skipped
+     * the "steady" state completely, so the user saw an arrow telling them to
+     * move until the instant the badge claimed the shot was already perfect,
+     * with no frame in between saying "that is it, hold there". The latch now
+     * requires that the solver has said HOLD_STILL at least once on the way in,
+     * which costs one preview tick and removes the unexplained jump.
+     */
+    private var holdStillShown: Boolean = false
+
+    /**
+     * Last timestamp returned by [monotonicNowMs], or null before the first
+     * frame / after [reset].
+     */
+    private var lastNowMs: Long? = null
+
+    /**
      * The current smoothed subject box, or null before the first frame.
      *
-     * Exposed for diagnostics and overlays: this is the rectangle the decisions
-     * are actually made from, not the raw detector output.
+     * Exposed for diagnostics and overlays: this is the LIVE rectangle the
+     * decisions are made from, not the raw detector output. It is deliberately
+     * not the same thing as [GuidanceState.smoothedSubject], which describes
+     * the frame the emitted verb came from and can therefore be older.
      */
     val smoothedSubject: NormRect?
         get() = smoothed
@@ -105,41 +154,31 @@ class GuidanceSolver(
     /**
      * Feeds one frame and returns the stabilised instruction for it.
      *
-     * Safe to call for every preview frame; a degenerate subject box does not
-     * throw and does not corrupt the history.
+     * Safe to call for every preview frame; a degenerate, non-finite or
+     * out-of-range subject box does not throw and does not corrupt the history.
      */
     fun next(frame: GuidanceFrame): GuidanceState {
-        val nowMs = clock()
+        val nowMs = monotonicNowMs()
 
-        // Smoothing happens before any decision, so no rule ever sees the raw
-        // detector box. The first frame seeds the average outright; there is
-        // nothing to average against yet.
+        // VALIDATION COMES BEFORE SMOOTHING. This ordering is the whole fix for
+        // the lost-subject blocker: an exponential average of a previous good
+        // box and a zero-area box is itself a perfectly valid rectangle, so
+        // validating the average could never see that the subject was gone. The
+        // raw box is the only place the loss is visible.
+        if (!frame.isUsable()) {
+            return dropHistoryAndReportLost(frame.subject)
+        }
+
+        // The first frame seeds the average outright; there is nothing to
+        // average against yet. Both operands are valid here, and an EMA with
+        // alpha in (0, 1] of two valid boxes is valid, so no second guard is
+        // needed downstream.
         val previous = smoothed
         val blended = if (previous == null) {
             frame.subject
         } else {
             previous.lerpTowards(frame.subject, EMA_ALPHA)
         }
-
-        // A degenerate box has no centre and no height, so no honest ratio or
-        // delta can be computed from it. Drop the smoothing history instead of
-        // averaging a later good frame against a zero-area ghost, and report a
-        // neutral state rather than dividing by zero.
-        if (!blended.isValid()) {
-            smoothed = null
-            pendingVerb = null
-            alignedStreak = 0
-            badStreak = 0
-            aligned = false
-            return emit(
-                verb = GuidanceVerb.HOLD_STILL,
-                subject = blended,
-                deltaCx = 0f,
-                deltaCy = 0f,
-                scaleRatio = NEUTRAL_SCALE_RATIO
-            )
-        }
-
         smoothed = blended
 
         val deltaCx = frame.target.cx - blended.cx
@@ -160,11 +199,18 @@ class GuidanceSolver(
         }
 
         if (aligned) {
+            if (badStreak == 0) {
+                // Still good: refresh the measurements, the verb has not moved.
+                return emit(GuidanceVerb.ALIGNED, blended, deltaCx, deltaCy, scaleRatio)
+            }
             // Asymmetric hysteresis: it takes ALIGNED_ENTER_FRAMES good frames
             // to earn "aligned" but only ALIGNED_EXIT_FRAMES bad ones to lose
-            // it, so the badge does not flicker at the edge of tolerance.
+            // it, so the badge does not flicker at the edge of tolerance. While
+            // the latch tolerates a bad frame or two it republishes the snapshot
+            // of the last good frame, so the deltas never say "far off" next to
+            // a verb that says "aligned".
             if (badStreak < ALIGNED_EXIT_FRAMES) {
-                return emit(GuidanceVerb.ALIGNED, blended, deltaCx, deltaCy, scaleRatio)
+                return holdOver(GuidanceVerb.ALIGNED, blended, deltaCx, deltaCy, scaleRatio)
             }
             // Leaving the aligned state is decisive: the correction is shown on
             // the same frame the latch drops, because continuing to display
@@ -176,8 +222,10 @@ class GuidanceSolver(
 
         // ALIGNED has its own explicit frame-count hysteresis, so it is not also
         // held behind the millisecond persistence gate; that gate exists to damp
-        // the chattering correction verbs.
-        if (alignedStreak >= ALIGNED_ENTER_FRAMES) {
+        // the chattering correction verbs. It does, however, have to be preceded
+        // by at least one HOLD_STILL (see [holdStillShown]); until then the
+        // frame falls through to the gate as the steady state.
+        if (alignedStreak >= ALIGNED_ENTER_FRAMES && holdStillShown) {
             aligned = true
             pendingVerb = null
             return emit(GuidanceVerb.ALIGNED, blended, deltaCx, deltaCy, scaleRatio)
@@ -187,29 +235,116 @@ class GuidanceSolver(
     }
 
     /**
-     * Forgets every piece of history: the smoothing average, the emitted verb,
-     * the pending candidate and both alignment streaks.
+     * Forgets every piece of history: the smoothing average, the emitted state,
+     * the pending candidate, both alignment streaks and the clock reference.
      *
      * WHY: the target box changes when the user picks a different composition,
      * and leftover smoothing from the previous shot would drag the new
-     * instruction in the wrong direction for a few frames.
+     * instruction in the wrong direction for a few frames. The clock reference
+     * is dropped too, because a new session must be free to start from any
+     * timestamp without being clamped forward to the previous session's last
+     * reading.
      */
     fun reset() {
         smoothed = null
-        lastEmitted = null
+        lastState = null
         pendingVerb = null
         pendingSinceMs = 0L
         alignedStreak = 0
         badStreak = 0
         aligned = false
+        holdStillShown = false
+        lastNowMs = null
     }
+
+    /**
+     * Returns [nowMs] forced to be strictly greater than the previous reading.
+     *
+     * WHY the solver cannot trust the clock it is given: the persistence gate is
+     * a subtraction of two readings, so it needs time to move forward. The
+     * default source is a wall clock, and Android's wall clock is adjusted by
+     * the network, by the user and by timezone changes, so it can stand still
+     * or step backwards. A frozen reading left the pending candidate waiting
+     * forever, and a backwards step made the elapsed time negative and froze
+     * whatever verb was already on screen for the whole duration of the jump.
+     *
+     * A repeated reading therefore counts as one millisecond later, and a
+     * reading earlier than the last one is treated as the same kind of stall
+     * (clamped forward, never accepted). The effect is that time as the solver
+     * sees it never runs backwards, so the worst case of a broken clock is a
+     * slow gate (one virtual millisecond per frame) instead of a permanently
+     * stuck instruction.
+     */
+    private fun monotonicNowMs(): Long {
+        val raw = clock()
+        val previous = lastNowMs
+        val now = if (previous == null || raw > previous) raw else previous + 1L
+        lastNowMs = now
+        return now
+    }
+
+    /**
+     * Drops all history and reports [GuidanceVerb.SUBJECT_LOST].
+     *
+     * WHY history is cleared rather than kept: the average, the pending verb and
+     * both streaks all describe a subject that is no longer in frame. Keeping
+     * them would average the next real detection against a ghost box and drag
+     * the first correction after recovery in a direction the user has already
+     * left behind.
+     */
+    private fun dropHistoryAndReportLost(rawSubject: NormRect): GuidanceState {
+        smoothed = null
+        pendingVerb = null
+        pendingSinceMs = 0L
+        alignedStreak = 0
+        badStreak = 0
+        aligned = false
+        return emit(
+            verb = GuidanceVerb.SUBJECT_LOST,
+            subject = publishableSubject(rawSubject),
+            deltaCx = 0f,
+            deltaCy = 0f,
+            scaleRatio = NEUTRAL_SCALE_RATIO
+        )
+    }
+
+    /**
+     * The rectangle to publish for a frame whose subject box was rejected.
+     *
+     * A merely degenerate box is published as it arrived, because it is finite
+     * and tells the caller the truth. A box with a `NaN` or infinite corner is
+     * replaced by a zero-area placeholder: it carries no information either way,
+     * and a non-finite rectangle would poison any consumer that builds a matrix
+     * or a layout from it.
+     */
+    private fun publishableSubject(rawSubject: NormRect): NormRect =
+        if (rawSubject.hasFiniteCorners()) rawSubject else NO_SUBJECT_PLACEHOLDER
+
+    /**
+     * True when the frame carries a measurement the solver is willing to use.
+     *
+     * Every scalar is checked, not just the geometry, because the rules compare
+     * them with `>`: a `NaN` roll, highlight or shadow fraction makes every one
+     * of those comparisons false, which silently classified a broken frame as
+     * perfectly framed. A target box is validated exactly like the subject box,
+     * because the solver divides by its height and subtracts its centre; a
+     * zero-height target used to produce a ratio of `0.0` and a confident
+     * [GuidanceVerb.ZOOM_OUT] on the strength of a box that has no height.
+     */
+    private fun GuidanceFrame.isUsable(): Boolean =
+        subject.isValid() &&
+            target.isValid() &&
+            rollDegrees.isFinite() &&
+            clippedHighlights.isFinite() &&
+            clippedShadows.isFinite()
 
     /**
      * Applies the millisecond persistence gate to a non-aligned candidate.
      *
      * A candidate replaces the current verb only after it has been observed
-     * continuously for the 250 ms persistence window. Until then the previous verb keeps
-     * being emitted, which is what makes a one-frame detector glitch invisible.
+     * continuously for the 250 ms persistence window. Until then the previous
+     * verb keeps being emitted, which is what makes a one-frame detector glitch
+     * invisible, and it keeps its own measurements while it does so.
      */
     private fun emitGated(
         candidate: GuidanceVerb,
@@ -219,7 +354,7 @@ class GuidanceSolver(
         deltaCy: Float,
         scaleRatio: Float
     ): GuidanceState {
-        val last = lastEmitted
+        val last = lastState
 
         // Nothing emitted yet: say the true thing immediately. There is no
         // previous instruction to protect, and delaying the first hint would
@@ -229,9 +364,10 @@ class GuidanceSolver(
             return emit(candidate, subject, deltaCx, deltaCy, scaleRatio)
         }
 
-        if (candidate == last) {
+        if (candidate == last.verb) {
+            // Same verb as before, so this frame's numbers describe it too.
             pendingVerb = null
-            return emit(last, subject, deltaCx, deltaCy, scaleRatio)
+            return emit(last.verb, subject, deltaCx, deltaCy, scaleRatio)
         }
 
         if (pendingVerb != candidate) {
@@ -239,7 +375,7 @@ class GuidanceSolver(
             // window restarts from now.
             pendingVerb = candidate
             pendingSinceMs = nowMs
-            return emit(last, subject, deltaCx, deltaCy, scaleRatio)
+            return holdOver(last.verb, subject, deltaCx, deltaCy, scaleRatio)
         }
 
         if (nowMs - pendingSinceMs >= VERB_PERSIST_MS) {
@@ -247,7 +383,34 @@ class GuidanceSolver(
             return emit(candidate, subject, deltaCx, deltaCy, scaleRatio)
         }
 
-        return emit(last, subject, deltaCx, deltaCy, scaleRatio)
+        return holdOver(last.verb, subject, deltaCx, deltaCy, scaleRatio)
+    }
+
+    /**
+     * Re-states [verb] with the measurements it was originally emitted with.
+     *
+     * WHY not this frame's numbers: the verb being shown is a claim about a
+     * frame that is up to 250 ms old, and the numbers published beside it have
+     * to be the ones that support it. Pairing the held verb with fresh deltas
+     * produced states like `MOVE_RIGHT` next to a negative `deltaCx`, which is
+     * two opposite instructions in one object and makes a closed loop overshoot.
+     *
+     * The fallback covers the case where the held verb is not the one already on
+     * screen (or nothing has been emitted yet): then there is no matching
+     * snapshot to re-state and this frame's own numbers are the honest ones.
+     */
+    private fun holdOver(
+        verb: GuidanceVerb,
+        subject: NormRect,
+        deltaCx: Float,
+        deltaCy: Float,
+        scaleRatio: Float
+    ): GuidanceState {
+        val held = lastState
+        if (held == null || held.verb != verb) {
+            return emit(verb, subject, deltaCx, deltaCy, scaleRatio)
+        }
+        return held.copy(changedThisFrame = false)
     }
 
     /**
@@ -279,8 +442,8 @@ class GuidanceSolver(
             return if (zoomAvailable) GuidanceVerb.ZOOM_OUT else GuidanceVerb.STEP_BACK
         }
         // Positive deltaCx means the subject is left of its target and must
-        // travel right, so the framing shifts right: MOVE_RIGHT. See the class
-        // KDoc for why the phone itself moves the other way.
+        // travel right, so the verb names rightward subject travel: MOVE_RIGHT.
+        // The phone itself moves the other way; see the class KDoc.
         if (deltaCx > POSITION_TOLERANCE) {
             return GuidanceVerb.MOVE_RIGHT
         }
@@ -311,9 +474,8 @@ class GuidanceSolver(
         deltaCy: Float,
         scaleRatio: Float
     ): GuidanceState {
-        val changed = verb != lastEmitted
-        lastEmitted = verb
-        return GuidanceState(
+        val changed = verb != lastState?.verb
+        val state = GuidanceState(
             verb = verb,
             smoothedSubject = subject,
             deltaCx = deltaCx,
@@ -322,6 +484,9 @@ class GuidanceSolver(
             isAligned = verb == GuidanceVerb.ALIGNED,
             changedThisFrame = changed
         )
+        lastState = state
+        holdStillShown = verb == GuidanceVerb.HOLD_STILL
+        return state
     }
 
     private companion object {
@@ -344,7 +509,10 @@ class GuidanceSolver(
         const val SCALE_OUT_LIMIT = 0.80f
         const val POSITION_TOLERANCE = 0.07f
 
-        /** Reported when no honest zoom ratio exists (degenerate subject box). */
+        /** Reported when no honest zoom ratio exists (no usable measurement). */
         const val NEUTRAL_SCALE_RATIO = 1f
+
+        /** Finite, zero-area stand-in published when the subject box is not a number. */
+        val NO_SUBJECT_PLACEHOLDER = NormRect(left = 0f, top = 0f, right = 0f, bottom = 0f)
     }
 }

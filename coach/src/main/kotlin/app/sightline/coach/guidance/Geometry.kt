@@ -1,5 +1,7 @@
 package app.sightline.coach.guidance
 
+import kotlin.math.abs
+
 /**
  * An axis-aligned rectangle expressed in normalised frame coordinates.
  *
@@ -38,14 +40,47 @@ data class NormRect(
         get() = (top + bottom) / 2f
 
     /**
-     * True when the rect has a positive width and height.
+     * True when every corner is a finite number, whatever its magnitude.
      *
-     * WHY this exists: the solver divides by [height] to work out a zoom ratio.
-     * A detector can hand back a degenerate (zero area) box for a lost subject,
-     * and a bare division would produce `Infinity` or `NaN` that then poisons
-     * every downstream comparison. Callers gate on this before dividing.
+     * WHY this is separate from [isValid]: the solver has to publish a
+     * rectangle even for a frame it rejects, and a `NaN` or `Infinity` corner
+     * would poison every consumer that transforms it (a matrix built from an
+     * infinite value draws nothing at all, or draws garbage). So the solver
+     * publishes the raw box when its corners are merely out of range, and
+     * substitutes a neutral placeholder only when they are not even numbers.
      */
-    fun isValid(): Boolean = width > 0f && height > 0f
+    fun hasFiniteCorners(): Boolean =
+        left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite()
+
+    /**
+     * True when the rect is a usable measurement: all four corners finite and
+     * inside the sanity envelope, and both extents at least [MIN_EXTENT].
+     *
+     * WHY all four checks and not just `width > 0 && height > 0`:
+     *
+     * - `+Infinity` satisfies `width > 0`, so an infinite subject box used to
+     *   pass this gate and produce `deltaCx = -Infinity`, which then compared
+     *   greater than every tolerance and emitted a confident correction. A
+     *   `NaN` corner made every `>` comparison false, so a completely broken
+     *   frame was treated as perfectly framed.
+     * - A sub-micron box is numerically degenerate: dividing the target height
+     *   by it produced ratios in the millions, i.e. an instruction to zoom in
+     *   forever. [MIN_EXTENT] keeps every published ratio a finite number that
+     *   a lens could conceivably act on.
+     * - The envelope in [MAX_COORDINATE_MAGNITUDE] rejects values that cannot
+     *   be a framing error at all, only a corrupted or uninitialised buffer.
+     *
+     * Negative and greater-than-one coordinates are deliberately still valid:
+     * a subject partially outside the frame is a real, correctable framing
+     * state, so [isValid] must not clamp or reject it.
+     */
+    fun isValid(): Boolean =
+        left.isUsableCoordinate() &&
+            top.isUsableCoordinate() &&
+            right.isUsableCoordinate() &&
+            bottom.isUsableCoordinate() &&
+            width >= MIN_EXTENT &&
+            height >= MIN_EXTENT
 
     /**
      * Returns a rect with the same centre whose extent is multiplied by [sx]
@@ -80,4 +115,29 @@ data class NormRect(
         right = right + (other.right - right) * alpha,
         bottom = bottom + (other.bottom - bottom) * alpha
     )
+
+    companion object {
+
+        /**
+         * Largest corner magnitude treated as a real measurement.
+         *
+         * Four frame-widths outside the frame is already far beyond anything a
+         * detector produces for a subject it can still track, so a corner past
+         * this is a corrupted value rather than a framing error. The bound
+         * exists because normalised coordinates are intentionally unbounded
+         * (see [scaledAboutCenter]), leaving nothing else to catch a wild
+         * number before it reaches a division.
+         */
+        const val MAX_COORDINATE_MAGNITUDE: Float = 4f
+
+        /**
+         * Smallest extent treated as a measurable box: one millionth of the
+         * frame. Below this the centre and the zoom ratio are numerical noise,
+         * and dividing by it produced ratios in the millions.
+         */
+        const val MIN_EXTENT: Float = 1e-6f
+
+        private fun Float.isUsableCoordinate(): Boolean =
+            isFinite() && abs(this) <= MAX_COORDINATE_MAGNITUDE
+    }
 }
