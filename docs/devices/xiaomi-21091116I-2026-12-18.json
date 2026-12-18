@@ -1,4 +1,68 @@
-{ "schema": 1, "collectedAt": "2026-12-18", "device": { "manufacturer": "Xiaomi", "model": "21091116I", "device": "pissarroin", "sdkInt": 33, "release": "13" },
-  "lenses": [
-    { "cameraId": "0", "lensFacing": "back", "hardwareLevel": "LEVEL_3", "supportsRaw": true, "supportsManualSensor": true, "supportsManualPostProcessing": true, "manualControlsHonest": true, "isoRange": { "min": 50, "max": 6400 }, "exposureRangeNs": { "min": 100000, "max": 30000000000 }, "maxZoomRatio": 10, "focalLengthsMm": [5.89], "sensorOrientation": 90, "flashAvailable": true, "maxJpeg": { "w": 4000, "h": 3000 } },
-    { "cameraId": "1", "lensFacing": "front", "hardwareLevel": "LEVEL_3", "supportsRaw": true, "supportsManualSensor": true, "supportsManualPostProcessing": true, "manualControlsHonest": true, "isoRange": { "min": 50, "max": 3200 }, "exposureRangeNs": { "min": 100000, "max": 200000000 }, "maxZoomRatio": 10, "focalLengthsMm": [3.26], "sensorOrientation": 270, "flashAvailable": false, "maxJpeg": { "w": 2320, "h": 1744 } } ] }
+{
+ "schema": 1,
+ "collectedAt": "2026-12-18",
+ "device": {
+  "manufacturer": "Xiaomi",
+  "model": "21091116I",
+  "device": "pissarroin",
+  "sdkInt": 33,
+  "release": "13"
+ },
+ "lenses": [
+  {
+   "cameraId": "0",
+   "lensFacing": "back",
+   "hardwareLevel": "LEVEL_3",
+   "supportsRaw": true,
+   "supportsManualSensor": true,
+   "supportsManualPostProcessing": true,
+   "manualControlsHonest": true,
+   "isoRange": {
+    "min": 50,
+    "max": 6400
+   },
+   "exposureRangeNs": {
+    "min": 100000,
+    "max": 30000000000
+   },
+   "maxZoomRatio": 10,
+   "focalLengthsMm": [
+    5.89
+   ],
+   "sensorOrientation": 90,
+   "flashAvailable": true,
+   "maxJpeg": {
+    "w": 4000,
+    "h": 3000
+   }
+  },
+  {
+   "cameraId": "1",
+   "lensFacing": "front",
+   "hardwareLevel": "LEVEL_3",
+   "supportsRaw": true,
+   "supportsManualSensor": true,
+   "supportsManualPostProcessing": true,
+   "manualControlsHonest": true,
+   "isoRange": {
+    "min": 50,
+    "max": 3200
+   },
+   "exposureRangeNs": {
+    "min": 100000,
+    "max": 200000000
+   },
+   "maxZoomRatio": 10,
+   "focalLengthsMm": [
+    3.26
+   ],
+   "sensorOrientation": 270,
+   "flashAvailable": false,
+   "maxJpeg": {
+    "w": 2320,
+    "h": 1744
+   }
+  }
+ ],
+ "collectedBy": "athreya (sideloaded sightline-debug-p0.apk)"
+}

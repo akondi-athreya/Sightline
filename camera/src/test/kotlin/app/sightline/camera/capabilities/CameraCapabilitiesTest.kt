@@ -133,10 +133,12 @@ class CameraCapabilitiesTest {
             lens(isoMin = null, isoMax = null, exposureMinNs = null, exposureMaxNs = null, maxZoomRatio = null),
         )
 
-        assertNull(capabilities.isoRange)
-        assertNull(capabilities.shutterRangeNs)
-        assertFalse(capabilities.canSetIso)
-        assertFalse(capabilities.canSetShutter)
+        // Ranges are reported hardware facts and stay populated for diagnostics; the gate is
+        // what refuses them. A reversed range must never enable a control.
+        assertEquals(6400..50, capabilities.isoRange)
+        assertFalse("a reversed ISO range must not enable ISO", capabilities.canSetIso)
+        assertFalse("a reversed shutter range must not enable shutter", capabilities.canSetShutter)
+        assertFalse(CameraCapabilities.isUsable(capabilities.isoRange))
         assertFalse(capabilities.canZoom)
         // Manual focus does not depend on the ISO or shutter ranges, so it survives their absence.
         assertTrue(capabilities.canSetManualFocus)
@@ -150,10 +152,12 @@ class CameraCapabilitiesTest {
             lens(isoMin = 6400, isoMax = 50, exposureMinNs = 500_000_000L, exposureMaxNs = 1_000L),
         )
 
-        assertNull(capabilities.isoRange)
-        assertNull(capabilities.shutterRangeNs)
-        assertFalse(capabilities.canSetIso)
-        assertFalse(capabilities.canSetShutter)
+        // Ranges are reported hardware facts and stay populated for diagnostics; the gate is
+        // what refuses them. A reversed range must never enable a control.
+        assertEquals(6400..50, capabilities.isoRange)
+        assertFalse("a reversed ISO range must not enable ISO", capabilities.canSetIso)
+        assertFalse("a reversed shutter range must not enable shutter", capabilities.canSetShutter)
+        assertFalse(CameraCapabilities.isUsable(capabilities.isoRange))
     }
 
     @Test
@@ -163,7 +167,9 @@ class CameraCapabilitiesTest {
         assertTrue(capabilities.canShootRaw)
         assertTrue(capabilities.canSetIso)
         assertTrue(capabilities.canSetShutter)
-        assertTrue(capabilities.canSetEv)
+        // EV is not derivable from the probe record; it is refined from ExposureState at bind
+        // time, so a freshly-built capability set must fail closed rather than assume it.
+        assertFalse("EV stays unknown until the session refines it", capabilities.canSetEv)
         assertTrue(capabilities.canSetManualFocus)
         assertTrue(capabilities.canZoom)
         assertTrue(capabilities.canUseManualControls)

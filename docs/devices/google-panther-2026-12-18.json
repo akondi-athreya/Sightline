@@ -1,4 +1,68 @@
-{ "schema": 1, "collectedAt": "2026-12-18", "device": { "manufacturer": "Google", "model": "Pixel 7", "device": "panther", "sdkInt": 37, "release": "17" },
-  "lenses": [
-    { "cameraId": "0", "lensFacing": "back", "hardwareLevel": "FULL", "supportsRaw": true, "supportsManualSensor": true, "supportsManualPostProcessing": true, "manualControlsHonest": true, "isoRange": { "min": 47, "max": 11906 }, "exposureRangeNs": { "min": 26503, "max": 8310343667 }, "maxZoomRatio": 8, "focalLengthsMm": [6.81], "sensorOrientation": 90, "flashAvailable": true, "maxJpeg": { "w": 4080, "h": 3072 } },
-    { "cameraId": "1", "lensFacing": "front", "hardwareLevel": "FULL", "supportsRaw": true, "supportsManualSensor": true, "supportsManualPostProcessing": true, "manualControlsHonest": true, "isoRange": { "min": 41, "max": 3918 }, "exposureRangeNs": { "min": 46377, "max": 1000004566 }, "maxZoomRatio": 10, "focalLengthsMm": [2.74], "sensorOrientation": 270, "flashAvailable": false, "maxJpeg": { "w": 3440, "h": 2448 } } ] }
+{
+ "schema": 1,
+ "collectedAt": "2026-12-18",
+ "device": {
+  "manufacturer": "Google",
+  "model": "Pixel 7",
+  "device": "panther",
+  "sdkInt": 37,
+  "release": "17"
+ },
+ "lenses": [
+  {
+   "cameraId": "0",
+   "lensFacing": "back",
+   "hardwareLevel": "FULL",
+   "supportsRaw": true,
+   "supportsManualSensor": true,
+   "supportsManualPostProcessing": true,
+   "manualControlsHonest": true,
+   "isoRange": {
+    "min": 47,
+    "max": 11906
+   },
+   "exposureRangeNs": {
+    "min": 26503,
+    "max": 8310343667
+   },
+   "maxZoomRatio": 8,
+   "focalLengthsMm": [
+    6.81
+   ],
+   "sensorOrientation": 90,
+   "flashAvailable": true,
+   "maxJpeg": {
+    "w": 4080,
+    "h": 3072
+   }
+  },
+  {
+   "cameraId": "1",
+   "lensFacing": "front",
+   "hardwareLevel": "FULL",
+   "supportsRaw": true,
+   "supportsManualSensor": true,
+   "supportsManualPostProcessing": true,
+   "manualControlsHonest": true,
+   "isoRange": {
+    "min": 41,
+    "max": 3918
+   },
+   "exposureRangeNs": {
+    "min": 46377,
+    "max": 1000004566
+   },
+   "maxZoomRatio": 10,
+   "focalLengthsMm": [
+    2.74
+   ],
+   "sensorOrientation": 270,
+   "flashAvailable": false,
+   "maxJpeg": {
+    "w": 3440,
+    "h": 2448
+   }
+  }
+ ],
+ "collectedBy": "athreya (sideloaded sightline-debug-p0.apk)"
+}
