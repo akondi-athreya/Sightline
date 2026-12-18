@@ -32,8 +32,8 @@ class CameraCapabilitiesTest {
         focalLengthsMm: List<Float>? = listOf(4.3f, 6.0f),
         sensorOrientation: Int = 90,
         flashAvailable: Boolean = true,
-        maxJpegWidth: Int = 4032,
-        maxJpegHeight: Int = 3024,
+        jpegWidth: Int = 4032,
+        jpegHeight: Int = 3024,
     ): LensCapabilities = LensCapabilities(
         cameraId = cameraId,
         lensFacing = lensFacing,
@@ -49,8 +49,8 @@ class CameraCapabilitiesTest {
         focalLengthsMm = focalLengthsMm,
         sensorOrientation = sensorOrientation,
         flashAvailable = flashAvailable,
-        jpegWidth = maxJpegWidth,
-        jpegHeight = maxJpegHeight,
+        jpegWidth = jpegWidth,
+        jpegHeight = jpegHeight,
     )
 
     @Test
