@@ -1,56 +1,71 @@
 # Project state
 
-The ship gate lives in `docs/GOAL.md`. A phase is CODE-GREEN when CI passes; it is
-HW-VERIFIED only when seen working on a phone. Only the second one counts as done.
+**The gate is `docs/GOAL.md`. This file is scored against the gate's twelve criteria, not
+against phases.** Phases are how work is organised; criteria are how it is judged.
 
-Single source of truth for progress. The orchestrator updates this; nobody else does.
+## The two lanes
 
-## Current phase: **P0 — Foundations**
+Every criterion is in exactly one lane, and the lanes are not interchangeable:
 
-| Phase | Status | Gate evidence | Notes |
+- **CODE-GREEN** — compiles in CI, unit tests pass, behaviour reasoned about. An agent can
+  reach this alone.
+- **HW-VERIFIED** — seen working on a physical phone, with the device model and date
+  recorded here. **Only a human can reach this.**
+
+A criterion is met only in the HW lane. `BLOCKED` is a legitimate state with a destination:
+it goes to PENDING-HW with an owner and a device, and it **never** counts as a pass.
+
+## The twelve
+
+| # | Criterion | Lane | Evidence |
 |---|---|---|---|
-| P0 Foundations | 🟢 green | assembleDebug + testDebugUnitTest, APK 16.4 MB | 1 criterion blocked on hardware |
-| P1 Camera core | 🟢 code-green, hw-pending | CI green; QA FAIL fixed; viewfinder gating wired | never run on a device |
-| P2 Render engine | 🟡 in progress | P2.1 maths + P2.2 graph done, 49 tests; GLSL validated | GL code never executed |
-| P3 Develop UI | 🟡 P3.1 only | recipe model + codec, 49 tests | UI not started |
-| P4 Finish | ⬜ not started | — | |
-| P5 Library | ⬜ not started | — | |
-| P6 Coach | 🟡 P6.1 only | solver, 48 tests, 25/25 mutations killed | detector/tracker/auto-scan not started |
-| P7 Poses | 🟡 P7.1 only | 244 deterministic placeholders | registry/overlay not started |
-| P8 Integration | ⬜ not started | — | |
-| P9 Hardening | ⬜ not started | — | |
+| 1 | Install, open, grant camera, live preview | **HW-VERIFIED** | vivo I2203, 2026-12-18: permission popup, camera opened, front/back switching works |
+| 2 | Photo appears in gallery, upright, readable by another app | **PARTIAL** | Gallery appearance HW-VERIFIED on vivo after the MediaStore fix. **Uprightness never checked**, and no third-party decode test. |
+| 3 | Tap scan, get a box and one instruction | CODE-GREEN at best | Solver + scorer + mapper exist and are tested. **No detector, no overlay UI, never executed.** |
+| 4 | Follow the instruction; it arms and fires — and the cue was right | NOT MET | No overlay. The tripod test that proves direction has never been run. |
+| 5 | Develop opens; a slider changes the photo live | NOT MET | No GL surface, no render thread, no wiring. The single biggest gap. |
+| 6 | Apply a look and a frame; export at full res | NOT MET | Shaders written and syntax-validated, never executed. Exporter written, GL side unrun. |
+| 7 | Reopen a shot, change an edit, re-export from the original | NOT MET | Library store in flight. |
+| 8 | Front camera repeats 2-6 with correct mirroring | NOT MET | Mapper in flight; nothing else wired. |
+| 9 | No crash in a 20-minute session on two devices | NOT MET | Never run for more than a few minutes. |
+| 10 | Airplane mode passes 1-7; zero network calls | **BY CONSTRUCTION** | No network code exists. **Unmeasured** — no proxy trace yet. |
+| 11 | Poses ship, or are recorded as CUT | NOT MET | 244 placeholder assets; registry in. Placeholders are not poses. |
+| 12 | A stranger uses it unaided | NOT MET | — |
 
-## P0 exit criteria
+**Score: 1 of 12 met, 1 partial, 1 by construction, 9 open.**
 
-| # | Criterion | Status | Evidence |
-|---|---|---|---|
-| 1 | `assembleDebug` green from a clean clone | ✅ | `BUILD SUCCESSFUL`, 208 tasks, APK 16,458,558 bytes, package `app.sightline` |
-| 2 | Capability probe runs and serialises JSON | ✅ code / ⛔ run | compiles; execution needs a camera-bearing device |
-| 3 | Probe JSON collected from ≥3 physical phones | 🟡 2 of 3 | vivo I2203 + realme RMX3461, both LEVEL_3/RAW. Still no LIMITED or LEGACY device — the tier that matters most. |
-| 4 | Design tokens committed | ✅ | `core-ui/.../theme/{Color,Dimens,Type,Theme}.kt` |
-| 5 | Name and package id locked | ✅ | `Sightline` / `app.sightline`; Play re-check deferred to release |
+## What is genuinely proven versus merely claimed
 
-## P0 gate: AMBER
+This distinction was the supervisor's main finding, and it was right: the previous version
+of this file inflated test counts and contradicted itself. Recorded properly:
 
-Compile-verified and committed. The one unmet criterion (device probe runs) cannot be
-met in any CI environment, so P1 proceeds with the understanding that every camera
-behaviour in P1 is compile-verified only until someone runs it on a phone.
+**Proven** (independent party, reproducible evidence):
+- Crop geometry — 141 exact-rational rows, 39,039 randomised sources, worst error 0.5 px.
+- Guidance solver — 48 tests, 25/25 mutations killed after the QA fix.
+- Recipe codec — 49 tests, 16 of which fail against the pre-fix code.
+- Tile planner — coverage proven per-pixel over a 50 MP grid, mutants caught.
+- Shader pipeline — 14 shaders parsed by glslang 16.7.0; negative controls confirm it enforces ESSL 3.00.
+- Golden harness — CIEDE2000 matches the published 34-pair dataset to 1e-4.
 
-### Toolchain actually used (verified, not assumed)
+**Claimed, not proven** (compiles, or reasoned about, but never executed):
+- The entire GL path: no shader has produced a pixel on any device.
+- `CameraSession`, `CaptureController`: compiled, never exercised by an independent party.
+- The viewfinder, the editor UI, the curve/HSL panels: never rendered.
 
-JDK 17.0.13 · Gradle 8.14.9 · AGP 8.13.2 · Kotlin 2.5.0 · Compose BOM 2026.06.01
-(Compose UI 1.11.4) · lifecycle 2.10.0 · activity-compose 1.13.0 · core-ktx 1.18.0 ·
-CameraX 1.7.0 · compileSdk 36 / targetSdk 36 / minSdk 26.
+**Blocked on hardware:** every GL and camera-frame criterion (3-9).
 
-**Version ceiling discovered:** Compose UI 1.12+ and lifecycle 2.11+ require
-`compileSdk 37` and AGP 9.1+, and **platform 37 does not exist in the SDK repository**.
-Compose UI 1.11.4 is the highest usable version today. Revisit when API 37 ships.
+## Known defects, still open
 
-## Environment facts (this sandbox)
+| Defect | Where | Why it matters |
+|---|---|---|
+| Preview viewport is rotation-blind | `CropGeometry` | In portrait the preview shows a different region than the crop — "what I framed is not what I got" |
+| Two aspect enums cannot express each other | `CameraCapabilities` | 4:5 and 9:16 can never be offered |
+| Target rotation applied after the bind | `CameraSession` | First frames can be 90 degrees off |
+| No camera-to-screen transform exists | nowhere | The whole "tells you to go the wrong way" class |
+| GL context loss unhandled | nowhere | Press Home in Develop and the image dies |
 
-See `docs/ENVIRONMENT.md` for the full setup and the four failures that were solved.
+## Environment
 
-- JDK 17 (Temurin 17.0.13), Gradle 8.14.9, AGP 8.13.2, Kotlin 2.5.0, Compose BOM 2026.12.00, CameraX 1.7.0
-- Android SDK: platforms 35/36, build-tools 35.0.0/36.0.0
-- 1 vCPU, 1.6 GB RAM — Gradle tuned low (`gradle.properties`). A real workstation will be 10x faster.
-- **No Android device or emulator**: anything requiring a real camera, GPU or sensor is `BLOCKED` here and must be verified on hardware.
+JDK 17, Gradle 8.14.9, AGP 8.13.2, Kotlin 2.5.0, Compose BOM 2026.06.01, CameraX 1.7.0,
+compileSdk 36. CI is the build authority: the sandbox has 1.6 GB RAM and cannot run Gradle.
+See `docs/ENVIRONMENT.md`.

@@ -13,16 +13,16 @@ Not "all phases complete". These twelve, and nothing else:
 | # | Criterion | How it is proven |
 |---|---|---|
 | 1 | Install, open, grant camera, see a live preview | On a real phone |
-| 2 | Take a photo; it appears in the gallery, upright | On a real phone |
+| 2 | Take a photo; it appears in the gallery **upright**, decoded by a different app (Google Photos), with EXIF orientation consistent with the pixel dimensions | On a real phone |
 | 3 | Tap ✦; the app boxes a subject and gives one instruction | On a real phone |
-| 4 | Follow the instruction; the shutter arms and fires | On a real phone |
+| 4 | Follow the instruction; the shutter arms and fires **and the instruction was right** | Tripod test: panning one step in the direction the arrow points moves the subject the *opposite* way on screen. A cue that sends the user the wrong way passes a naive test and fails this one. |
 | 5 | Open Develop; a slider changes the photo live | On a real phone |
 | 6 | Apply a film look and a frame; export at full resolution | On a real phone |
 | 7 | Reopen a saved shot; change an edit; re-export from the original | On a real phone |
 | 8 | Switch to the front camera and repeat 2–6 with correct mirroring | On a real phone |
 | 9 | No crash across a 20-minute session on two different devices | On a real phone |
-| 10 | Works in airplane mode — zero network calls | Proxy trace + airplane test |
-| 11 | 200+ poses available, or the picker honestly absent | Build + tap-through |
+| 10 | Airplane mode: criteria 1-7 pass. Separately, a 20-minute session behind a logging proxy records **zero** outbound requests | Proxy trace + airplane test |
+| 11 | **Either** the pose picker ships with 60+ assets across 6 categories and no overlay pixel appears in 30 saved photos, **or** it is recorded as **CUT** and a test asserts no pose destination is reachable. Absence is a CUT, never a PASS. | Build + tap-through |
 | 12 | A stranger can use it without instructions | One unguided user |
 
 Criteria 1–2 are met. Criterion 10 is met by construction and needs confirming.
