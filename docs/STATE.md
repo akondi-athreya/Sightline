@@ -1,5 +1,8 @@
 # Project state
 
+The ship gate lives in `docs/GOAL.md`. A phase is CODE-GREEN when CI passes; it is
+HW-VERIFIED only when seen working on a phone. Only the second one counts as done.
+
 Single source of truth for progress. The orchestrator updates this; nobody else does.
 
 ## Current phase: **P0 — Foundations**
