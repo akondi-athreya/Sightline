@@ -32,8 +32,10 @@ dependencies {
     debugImplementation(libs.compose.ui.tooling)
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
+    testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly(libs.junit.vintage)
+    testRuntimeOnly(libs.junit.platform.launcher)
 }
 
 kotlin {
