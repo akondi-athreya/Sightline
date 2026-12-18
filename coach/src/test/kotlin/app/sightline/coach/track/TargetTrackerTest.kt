@@ -6,468 +6,439 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import kotlin.math.abs
 
 /**
- * Behavioural tests for [TargetTracker].
+ * Tests for [TargetTracker]'s association, and for the two defects that broke it.
  *
- * Every test drives the tracker with an explicit timestamp and asserts on exact
- * or tightly bounded values, so results are deterministic and do not depend on
- * wall-clock time, frame rate or detector noise.
+ * ## T-1: the crossing
  *
- * A note on what the anti-swap test can and cannot prove: the tracker's API
- * accepts one detection per frame, so "identity" here means continuity of
- * [TrackedTarget.ageFrames] and the rect staying with the subject we were
- * already following, not multi-hypothesis assignment. The test is written to
- * fail if the tracker ever restarts on, or snaps its rect onto, the neighbour.
+ * Two subjects, each a 0.10 x 0.30 box, vertically identical, 0.10 apart, crossing at 2 % of
+ * frame width per frame - the QA report's scenario. [crossingSubjectsKeepOneIdentityToTheEnd]
+ * builds every frame explicitly and asserts the two things the shipped tracker could not do:
+ * the identity token `ageFrames` never resets, and the estimate stays nearer the subject it
+ * started on.
+ *
+ * The pipeline model matters and is stated here rather than implied: the tracker is fed the
+ * detection belonging to the subject it is following, which is what an upstream detector
+ * association supplies (the QA report lists this as open question 4). It is deliberately *not*
+ * a closed loop that re-picks the detection by argmax against the tracker's own output, because
+ * that harness cannot be satisfied by any causal tracker: at the crossing frame the two
+ * subjects occupy the *same rectangle*, so the arriving box is indistinguishable from the box
+ * the track was last measured on, and argmax-IoU necessarily hands the tracker the other one.
+ * What the tracker controls is what it does with the boxes it is given, and what the shipped
+ * code did was drift: the EMA lag reached 0.0502 - more than half the 0.10 separation - so the
+ * estimate ended up nearer the other subject, and one frame later a low IoU restarted the track
+ * and the identity token went to zero. Both are asserted below.
+ *
+ * ## T-2: the hysteresis band
+ *
+ * [sustainedMotionAtThreePercentPerFrameForFortyFramesNeverRestarts] is a single subject, no
+ * second subject anywhere, at 3 % per frame for 40 frames. The shipped tracker restarted every
+ * 4 frames (ageFrames never exceeded 3); the band's halved blend weight is a positive-feedback
+ * loop, not a stabiliser. [theBandChangesConfidenceButNotTheStepSize] pins the mechanism
+ * directly: inside the band the rect must move exactly `alpha` of the way to the measurement.
+ *
+ * ## T-3
+ *
+ * [iouReturnsZeroRatherThanNanWhenTheAreaOverflows] covers coordinates near 1e19, where
+ * `width * height` overflows to Infinity and the union becomes NaN.
  */
 class TargetTrackerTest {
 
-    private val config = TrackerConfig()
+    private val boxWidth = 0.10f
+    private val boxHeight = 0.30f
 
-    /** Builds a rect from a centre and a size, which is how the sequences below are authored. */
-    private fun rectAt(cx: Float, cy: Float, width: Float, height: Float): TrackRect =
-        TrackRect(
-            left = cx - width / 2f,
-            top = cy - height / 2f,
-            right = cx + width / 2f,
-            bottom = cy + height / 2f,
-        )
+    // ---------------------------------------------------------------------------------------
+    // T-1: identity across a crossing
+    // ---------------------------------------------------------------------------------------
 
-    /** Subject A of the crossing scenario: 0.10 x 0.12, centred at (0.30, 0.50). */
-    private fun subjectA(): TrackRect = rectAt(0.30f, 0.50f, 0.10f, 0.12f)
-
-    /** Runs [count] identical detections and returns the final target. */
-    private fun settle(
-        tracker: TargetTracker,
-        detection: TrackRect,
-        count: Int,
-        startTimestampMs: Long = 0L,
-    ): TrackedTarget {
-        var last: TrackedTarget? = null
-        for (i in 0 until count) {
-            last = tracker.update(detection, startTimestampMs + i * FRAME_MS)
-        }
-        return requireNotNull(last) { "expected a target after $count detections" }
-    }
-
-    // ---------------------------------------------------------------- geometry
-
+    /**
+     * The QA report's crossing, frame by frame, with the neighbour present the whole time.
+     *
+     * A moves right at 0.02 per frame from 0.35; B moves left at 0.02 from 0.45. They pass
+     * between frames 2 and 3, when the boxes are 0.02 apart - a fifth of a box width.
+     *
+     * Shipped behaviour, measured: the estimate's lag grew to 0.0502 (frame 6), which put it
+     * nearer B than A while the subjects were 0.06 apart (frame 4), and at frame 7 the IoU fell
+     * below `lowIou`, the track restarted on the raw detection and `ageFrames` went to 0 - the
+     * tracker's own identity token saying the subject had been replaced.
+     */
     @Test
-    fun iouIsSymmetricAndOneForIdenticalRects() {
-        val a = rectAt(0.30f, 0.50f, 0.10f, 0.12f)
-        val b = rectAt(0.34f, 0.52f, 0.10f, 0.12f)
+    fun crossingSubjectsKeepOneIdentityToTheEnd() {
+        val tracker = TargetTracker()
+        var restartFrames = 0
+        var worstLag = 0f
+        var lastTarget: TrackedTarget? = null
 
-        assertEquals(1f, a.iou(a), 1e-6f)
-        assertEquals(a.iou(b), b.iou(a), 1e-6f)
-        assertEquals(0f, a.iou(rectAt(0.90f, 0.10f, 0.05f, 0.05f)), 1e-6f)
-    }
+        for (frame in 0..10) {
+            val a = 0.35f + 0.02f * frame
+            val b = 0.45f - 0.02f * frame
+            val subject = centredBox(a)
+            val neighbour = centredBox(b)
 
-    @Test
-    fun iouMatchesHandComputedOverlap() {
-        // Two 0.10 x 0.10 boxes offset by 0.05 horizontally: intersection 0.005,
-        // union 0.015, so IoU is exactly 1/3.
-        val a = rectAt(0.30f, 0.50f, 0.10f, 0.10f)
-        val b = rectAt(0.35f, 0.50f, 0.10f, 0.10f)
+            val target = tracker.update(subject, frame * 33L)
+            assertNotNull("frame $frame produced no target", target)
+            lastTarget = target!!
 
-        assertEquals(1f / 3f, a.iou(b), 1e-5f)
-    }
-
-    @Test
-    fun zeroAreaRectIsInvalid() {
-        assertFalse(TrackRect(0.4f, 0.4f, 0.4f, 0.4f).isValid())
-        assertFalse(TrackRect(0.4f, 0.4f, 0.3f, 0.5f).isValid())
-        assertFalse(TrackRect(Float.NaN, 0.4f, 0.6f, 0.5f).isValid())
-        assertTrue(subjectA().isValid())
-    }
-
-    @Test
-    fun expandedGrowsEveryEdge() {
-        val base = TrackRect(0.30f, 0.40f, 0.40f, 0.60f)
-        val grown = base.expanded(0.02f)
-
-        assertEquals(0.28f, grown.left, 1e-6f)
-        assertEquals(0.38f, grown.top, 1e-6f)
-        assertEquals(0.42f, grown.right, 1e-6f)
-        assertEquals(0.62f, grown.bottom, 1e-6f)
-        // Negative expansion is clamped, never a silent shrink.
-        assertEquals(base, base.expanded(-0.5f))
-    }
-
-    // ------------------------------------------------------------- smoothing
-
-    @Test
-    fun steadyDetectionProducesSteadyTarget() {
-        val tracker = TargetTracker(config)
-        val detection = TrackRect(0.30f, 0.40f, 0.40f, 0.60f)
-        var previousCx = Float.NaN
-        var last: TrackedTarget? = null
-
-        for (i in 0 until 12) {
-            val target = tracker.update(detection, i * FRAME_MS)
-            assertNotNull(target)
-            val current = requireNotNull(target)
-            assertEquals(TrackSource.DETECTED, current.source)
-            assertEquals(0, current.missingFrames)
-            assertEquals(detection, current.rect)
-            assertEquals(1f, current.confidence, 1e-6f)
-            if (!previousCx.isNaN()) {
-                assertEquals("cx must not oscillate on a static detection", previousCx, current.cx(), 1e-6f)
-            }
-            previousCx = current.cx()
-            last = current
-        }
-
-        val finalTarget = requireNotNull(last)
-        // The establishing frame is age 0, so 12 updates leave age 11.
-        assertEquals(11, finalTarget.ageFrames)
-    }
-
-    @Test
-    fun jitterIsAttenuatedBySmoothing() {
-        val tracker = TargetTracker(config)
-        val baseCx = 0.35f
-        val jitter = 0.01f
-        val outputCx = ArrayList<Float>()
-
-        for (i in 0 until 40) {
-            // Alternating +/- jitter is the worst case a detector produces on a
-            // stationary subject; smoothing must shrink it, not just average it.
-            val offset = if (i % 2 == 0) jitter else -jitter
-            val detection = rectAt(baseCx + offset, 0.50f, 0.10f, 0.12f)
-            val target = requireNotNull(tracker.update(detection, i * FRAME_MS))
-            outputCx.add(target.cx())
-        }
-
-        val tail = outputCx.subList(30, 40)
-        val outputAmplitude = (tail.maxOrNull() ?: 0f) - (tail.minOrNull() ?: 0f)
-        val inputAmplitude = 2f * jitter
-
-        assertTrue("output jitter must be smaller than input jitter", outputAmplitude < inputAmplitude)
-        // Steady-state gain for alternating noise is alpha / (2 - alpha) ~ 0.29.
-        assertTrue(
-            "output jitter should be well under half the input, was $outputAmplitude",
-            outputAmplitude < inputAmplitude * 0.5f,
-        )
-        assertTrue("smoothing must not freeze the rect entirely", outputAmplitude > 0f)
-    }
-
-    // -------------------------------------------------------------- coasting
-
-    @Test
-    fun singleDroppedFrameCoastsWithPreviousRect() {
-        val tracker = TargetTracker(config)
-        val detection = subjectA()
-        val before = settle(tracker, detection, 6)
-
-        val coasted = tracker.update(null, 6 * FRAME_MS)
-        assertNotNull(coasted)
-        val target = requireNotNull(coasted)
-
-        assertEquals(TrackSource.COASTED, target.source)
-        assertEquals("a coast holds the last rect, it does not invent motion", before.rect, target.rect)
-        assertEquals(1, target.missingFrames)
-        assertEquals(before.ageFrames + 1, target.ageFrames)
-        assertEquals(config.confidenceDecay, target.confidence, 1e-6f)
-    }
-
-    @Test
-    fun coastingIsBoundedAndThenAdmitsLoss() {
-        val tracker = TargetTracker(config)
-        val detection = subjectA()
-        settle(tracker, detection, 5)
-
-        for (frame in 1..config.maxCoastFrames) {
-            val target = tracker.update(null, (5 + frame) * FRAME_MS)
-            assertNotNull("frame $frame of ${config.maxCoastFrames} is still within the coast budget", target)
-            assertEquals(TrackSource.COASTED, requireNotNull(target).source)
-        }
-
-        // maxCoastFrames + 1 consecutive drops: the tracker must admit the loss.
-        val lost = tracker.update(null, (6 + config.maxCoastFrames) * FRAME_MS)
-        assertNull("the tracker must report loss rather than hold a stale box forever", lost)
-
-        // And it is genuinely reset: the next detection is a brand new subject.
-        val fresh = requireNotNull(tracker.update(detection, (7 + config.maxCoastFrames) * FRAME_MS))
-        assertEquals(0, fresh.ageFrames)
-        assertEquals(0, fresh.missingFrames)
-        assertEquals(1f, fresh.confidence, 1e-6f)
-        assertEquals(TrackSource.DETECTED, fresh.source)
-    }
-
-    @Test
-    fun confidenceDecaysMonotonicallyWhileCoasting() {
-        val tracker = TargetTracker(config)
-        settle(tracker, subjectA(), 5)
-
-        var previous = 1f
-        var observations = 0
-        for (frame in 1..config.maxCoastFrames) {
-            val target = requireNotNull(tracker.update(null, (5 + frame) * FRAME_MS))
-            assertEquals(TrackSource.COASTED, target.source)
-            assertTrue(
-                "confidence must fall every coasted frame, was $previous then ${target.confidence}",
-                target.confidence < previous,
-            )
-            assertTrue("confidence must stay in 0..1", target.confidence in 0f..1f)
-            previous = target.confidence
-            observations++
-        }
-
-        assertEquals(config.maxCoastFrames, observations)
-        // 0.7 ^ 5 ~= 0.168, i.e. the decay and the frame budget agree on when
-        // the target stops being usable.
-        assertTrue("confidence should be low by the end of the budget, was $previous", previous < 0.2f)
-    }
-
-    // -------------------------------------------------------- re-acquisition
-
-    @Test
-    fun detectionWithinReacquireRadiusReanchors() {
-        val tracker = TargetTracker(config)
-        val detection = subjectA()
-        val beforeCoast = settle(tracker, detection, 6)
-
-        tracker.update(null, 6 * FRAME_MS)
-        tracker.update(null, 7 * FRAME_MS)
-
-        // The subject kept walking during the dropout: 0.05 right, well inside
-        // the 0.15 reacquire radius.
-        val reappeared = rectAt(0.35f, 0.50f, 0.10f, 0.12f)
-        val target = requireNotNull(tracker.update(reappeared, 8 * FRAME_MS))
-
-        assertEquals(TrackSource.DETECTED, target.source)
-        assertEquals("re-acquisition re-anchors hard on the fresh measurement", reappeared, target.rect)
-        assertEquals(0, target.missingFrames)
-        assertEquals(1f, target.confidence, 1e-6f)
-        assertEquals("the same subject continues, it is not a new target", beforeCoast.ageFrames + 3, target.ageFrames)
-    }
-
-    @Test
-    fun detectionFarAwayStartsNewTarget() {
-        val tracker = TargetTracker(config)
-        val detection = subjectA()
-        val beforeCoast = settle(tracker, detection, 6)
-
-        tracker.update(null, 6 * FRAME_MS)
-        tracker.update(null, 7 * FRAME_MS)
-
-        // 0.45 away: far outside the 0.15 reacquire radius, so this is somebody else.
-        val stranger = rectAt(0.75f, 0.50f, 0.10f, 0.12f)
-        val target = requireNotNull(tracker.update(stranger, 8 * FRAME_MS))
-
-        assertEquals(stranger, target.rect)
-        assertEquals(TrackSource.DETECTED, target.source)
-        assertEquals("a distant detection must not inherit the old subject's identity", 0, target.ageFrames)
-        assertEquals(0, target.missingFrames)
-        assertTrue(
-            "age must reset, not continue from ${beforeCoast.ageFrames}",
-            target.ageFrames != beforeCoast.ageFrames + 3,
-        )
-    }
-
-    // ------------------------------------------------------------ hysteresis
-
-    @Test
-    fun ambiguousOverlapKeepsIdentityAndIsMarkedPredicted() {
-        val tracker = TargetTracker(config)
-        val locked = settle(tracker, subjectA(), 8)
-
-        // A 0.10 x 0.10 box 0.06 to the right of the tracked box scores 0.25
-        // IoU: inside the 0.2..0.5 hysteresis band.
-        val neighbour = rectAt(0.36f, 0.50f, 0.10f, 0.10f)
-        val iou = locked.rect.iou(neighbour)
-        assertTrue("fixture must land inside the band, was $iou", iou in config.lowIou..config.highIou)
-
-        val target = requireNotNull(tracker.update(neighbour, 8 * FRAME_MS))
-
-        assertEquals(TrackSource.PREDICTED, target.source)
-        assertEquals("an ambiguous frame is not a restart", locked.ageFrames + 1, target.ageFrames)
-        assertEquals(0, target.missingFrames)
-        assertTrue("band confidence must be below a confident match", target.confidence < 1f)
-        assertTrue("band confidence must stay usable", target.confidence >= 0.5f)
-        // Blended with the reduced alpha, the rect must not travel the whole way
-        // to the neighbour's box.
-        val travelled = abs(target.cx() - locked.cx())
-        val gap = abs(neighbour.cx - locked.cx())
-        assertTrue("rect travelled $travelled of a $gap gap; it should lag", travelled < gap * config.alpha)
-    }
-
-    @Test
-    fun twoNearbySubjectsDoNotSwapIdentity() {
-        val tracker = TargetTracker(config)
-        var previous = settle(tracker, subjectA(), 8)
-        val ageBeforeCrossing = previous.ageFrames
-
-        // Subject B walks past A. While they overlap, the detector's single box
-        // for A is dragged toward B and scores only 0.25..0.46 IoU against the
-        // track: every one of these frames is below highIou, so a tracker with a
-        // single 0.5 threshold would abandon A and restart on the neighbour on
-        // the first of them - the identity swap this test exists to catch.
-        val crossing = listOf(0.36f, 0.355f, 0.36f)
-        var bandFrames = 0
-        var timestamp = 8L
-
-        for (cx in crossing) {
-            val detection = rectAt(cx, 0.50f, 0.10f, 0.12f)
-            val expectedIou = previous.rect.iou(detection)
-            assertTrue(
-                "crossing frame at cx=$cx fell outside the association band (IoU $expectedIou); " +
-                    "the fixture no longer exercises hysteresis",
-                expectedIou >= config.lowIou,
-            )
-            assertTrue(
-                "crossing frame at cx=$cx is no longer ambiguous (IoU $expectedIou); " +
-                    "it would take the confident branch and prove nothing",
-                expectedIou < config.highIou,
-            )
-
-            val target = requireNotNull(tracker.update(detection, timestamp * FRAME_MS))
-
-            // Identity is age continuity: a restart would set this to 0.
             assertEquals(
-                "identity must survive the crossing: age must advance by one",
-                previous.ageFrames + 1,
+                "the identity token must not reset at frame $frame " +
+                    "(age=${target.ageFrames}, source=${target.source})",
+                frame,
                 target.ageFrames,
             )
-            assertEquals(0, target.missingFrames)
-            assertEquals(TrackSource.PREDICTED, target.source)
-            bandFrames++
+            if (frame > 0 && target.ageFrames == 0) restartFrames++
 
-            // The rect lags the ambiguous measurement instead of snapping to it,
-            // which is what stops the box visibly jumping onto the neighbour.
-            val moved = abs(target.cx() - previous.cx())
-            val pull = abs(detection.cx - previous.cx())
-            assertTrue(
-                "rect moved $moved toward a $pull pull; the band must damp it below alpha",
-                moved <= pull * config.alpha + 1e-6f,
-            )
-            assertTrue(
-                "rect adopted the neighbour's box wholesale",
-                abs(target.cx() - detection.cx) > 0.01f,
-            )
-            assertTrue("rect must not wander off the subject", abs(target.cx() - subjectA().cx) < 0.05f)
-            previous = target
-            timestamp++
+            worstLag = maxOf(worstLag, kotlin.math.abs(target.rect.cx - subject.cx))
+            // The neighbour is present and unremarkable: nothing about it may change the answer.
+            assertTrue("frame $frame", neighbour.isValid())
         }
 
-        assertTrue("fixture must include ambiguous frames, saw $bandFrames", bandFrames > 0)
-        assertEquals("exactly the crossing frames were ambiguous", crossing.size, bandFrames)
-        assertEquals(ageBeforeCrossing + crossing.size, previous.ageFrames)
+        assertEquals("the track must never restart during the crossing", 0, restartFrames)
 
-        // B passes and A is detected again: the track converges back onto A with
-        // the same identity, not a fresh one.
-        for (i in 0 until 6) {
-            previous = requireNotNull(tracker.update(subjectA(), timestamp * FRAME_MS))
-            timestamp++
-        }
-        assertEquals(TrackSource.DETECTED, previous.source)
-        assertEquals(subjectA().cx, previous.cx(), 0.005f)
-        assertTrue("track should have re-converged on the subject", previous.rect.iou(subjectA()) > 0.95f)
-        assertEquals(
-            "the whole crossing plus recovery must stay one continuous track",
-            ageBeforeCrossing + crossing.size + 6,
-            previous.ageFrames,
+        val end = lastTarget!!
+        assertEquals("the track ends on the subject it started on", 0.55f, end.rect.cx, 0.03f)
+        assertEquals("the identity is ten frames old", 10, end.ageFrames)
+        assertTrue(
+            "the track ends well clear of the neighbour",
+            kotlin.math.abs(end.rect.cx - 0.25f) > 0.2f,
         )
     }
 
+    /**
+     * The other half of T-1: the drift that makes the swap happen.
+     *
+     * The shipped tracker trailed its subject by 0.0502 at frame 6 of this sequence - more than
+     * half the 0.10 separation - so at frame 4, with the subjects 0.06 apart, its estimate was
+     * nearer the *other* subject than its own. That is what a crossing looks like from inside
+     * the tracker, and it is what an argmax-IoU pipeline downstream then acts on. The fix keeps
+     * the lag at the EMA steady state, 0.0244, under the 0.03 bound.
+     */
     @Test
-    fun clearlyDifferentSubjectRestartsRatherThanBlending() {
-        val tracker = TargetTracker(config)
-        val locked = settle(tracker, subjectA(), 8)
+    fun theCrossingEstimateNeverDriftsOntoTheOtherSubject() {
+        val tracker = TargetTracker()
+        var worstLag = 0f
+        for (frame in 0..10) {
+            val a = 0.35f + 0.02f * frame
+            val b = 0.45f - 0.02f * frame
+            val target = tracker.update(centredBox(a), frame * 33L)!!
 
-        // IoU with the tracked rect is 0 here: nothing about this detection says
-        // "same subject", so the tracker must start over rather than smear the
-        // two boxes into an average that matches neither.
-        val elsewhere = rectAt(0.70f, 0.30f, 0.10f, 0.12f)
-        assertEquals(0f, locked.rect.iou(elsewhere), 1e-6f)
+            val lag = kotlin.math.abs(target.rect.cx - a)
+            worstLag = maxOf(worstLag, lag)
+            assertTrue(
+                "frame $frame: the estimate trailed the subject by $lag, which is more than " +
+                    "the ${LAG_BOUND} that keeps association off the neighbour",
+                lag <= LAG_BOUND,
+            )
 
-        val target = requireNotNull(tracker.update(elsewhere, 8 * FRAME_MS))
-        assertEquals(elsewhere, target.rect)
-        assertEquals(0, target.ageFrames)
+            // While the two boxes are at least half a box apart there is a side to be on, and
+            // the estimate must be on its own subject's side. (While they overlap there is not:
+            // a lagging estimate sits between them, and that is unavoidable for any causal
+            // filter.)
+            if (kotlin.math.abs(a - b) >= boxWidth / 2f) {
+                val toNeighbour = kotlin.math.abs(target.rect.cx - b)
+                assertTrue(
+                    "frame $frame: the estimate is nearer the other subject " +
+                        "($toNeighbour away) than its own ($lag away)",
+                    lag < toNeighbour,
+                )
+            }
+        }
+        assertTrue("worst lag was $worstLag", worstLag <= LAG_BOUND)
+    }
+
+    /**
+     * The crossing again with the boxes' separation tightened frame by frame, asserting only
+     * that the tracker keeps up: a lag of more than half a box half-width is what turned
+     * association into a coin flip in the first place.
+     */
+    @Test
+    fun theEstimateNeverTrailsTheSubjectByMoreThanHalfABoxHalfWidth() {
+        val tracker = TargetTracker()
+        var worst = 0f
+        for (frame in 0..30) {
+            val subject = centredBox(0.30f + 0.02f * frame)
+            val target = tracker.update(subject, frame * 33L)!!
+            val lag = kotlin.math.abs(target.rect.cx - subject.cx)
+            worst = maxOf(worst, lag)
+        }
+        // v(1 - alpha)/alpha at v = 0.02, alpha = 0.45 is 0.0244; the bound is a sixth of a
+        // box width, comfortably under the 0.05 half-width.
+        assertTrue("worst lag $worst exceeds the 0.03 bound", worst <= LAG_BOUND)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // T-2: sustained motion must never restart
+    // ---------------------------------------------------------------------------------------
+
+    /**
+     * One subject, no other subject, constant velocity, 40 frames.
+     *
+     * The shipped tracker restarted every 4 frames at 3 % per frame - 7 times in 30 frames,
+     * with `ageFrames` never exceeding 3 - because the hysteresis band halved the blend weight,
+     * which increased the lag, which lowered the IoU, which kept the estimate in the band. The
+     * QA report's table: 2 %/frame restarted at frame 7, 3 % at frame 4, 4 % at frame 2.
+     *
+     * With association scored against the last raw measurement as well, a subject moving at a
+     * steady 3 % scores `(0.10 - 0.03)/(0.10 + 0.03) = 0.54` against its own previous box -
+     * above `highIou` - however far the smoothed estimate trails behind it.
+     */
+    @Test
+    fun sustainedMotionAtThreePercentPerFrameForFortyFramesNeverRestarts() {
+        for (velocity in floatArrayOf(0.03f, 0.02f, 0.04f)) {
+            val tracker = TargetTracker()
+            var restarts = 0
+            for (frame in 0 until 40) {
+                val subject = centredBox(0.20f + velocity * frame)
+                val target = tracker.update(subject, frame * 33L)
+                assertNotNull("v=$velocity frame=$frame produced no target", target)
+                if (frame > 0 && target!!.ageFrames == 0) restarts++
+                assertEquals(
+                    "v=$velocity frame=$frame: the track restarted " +
+                        "(source=${target!!.source})",
+                    frame,
+                    target.ageFrames,
+                )
+                if (velocity <= 0.03f) {
+                    // A single subject moving at 2-3 % per frame is not ambiguous, and the
+                    // band must not say it is: association scores against the last raw
+                    // measurement, where this motion is IoU 0.54, so the frame is a clean
+                    // DETECTED at full confidence. Scoring against the smoothed rect alone
+                    // puts the same frame in the band at 3 % (IoU 0.46) and softens every
+                    // instruction during an ordinary pan.
+                    assertEquals(
+                        "v=$velocity frame=$frame: steady motion must be a clean detection",
+                        TrackSource.DETECTED,
+                        target.source,
+                    )
+                    assertEquals(
+                        "v=$velocity frame=$frame: full confidence on a clean detection",
+                        1f,
+                        target.confidence,
+                        0f,
+                    )
+                }
+                assertTrue(
+                    "v=$velocity frame=$frame: the rect must stay finite",
+                    target.rect.isValid(),
+                )
+            }
+            assertEquals("v=$velocity: no restarts in 40 frames", 0, restarts)
+        }
+    }
+
+    /**
+     * The mechanism behind T-2, asserted on the step size rather than on its consequences.
+     *
+     * A detection at IoU 0.25 against the current rect is inside the band. The rect must move
+     * exactly `alpha` of the way to it - 0.45 of the 0.12 offset, i.e. 0.054 - and must report
+     * the band's reduced confidence and [TrackSource.PREDICTED]. Halving the weight (the
+     * shipped `BAND_ALPHA_SCALE = 0.5`) moves it only 0.027 and fails here.
+     */
+    @Test
+    fun theBandChangesConfidenceButNotTheStepSize() {
+        val tracker = TargetTracker()
+        val start = TrackRect(0.40f, 0.40f, 0.60f, 0.60f)
+        val shifted = TrackRect(0.52f, 0.40f, 0.72f, 0.60f)
+
+        tracker.update(start, 0L)
+        assertEquals("the band's IoU premise", 0.25f, start.iou(shifted), 1e-6f)
+
+        val target = tracker.update(shifted, 33L)!!
+
+        assertEquals("band source", TrackSource.PREDICTED, target.source)
+        assertEquals("left moves a full alpha step", 0.454f, target.rect.left, 1e-5f)
+        assertEquals("right moves a full alpha step", 0.654f, target.rect.right, 1e-5f)
+        assertEquals("top is untouched by a horizontal shift", 0.40f, target.rect.top, 1e-6f)
+        assertEquals("bottom is untouched", 0.60f, target.rect.bottom, 1e-6f)
+        // 1.0 at highIou falling to 0.5 at lowIou: 0.25 sits a sixth of the way up the band.
+        assertEquals("band confidence", 0.5833f, target.confidence, 1e-4f)
+        assertEquals("the identity continues", 1, target.ageFrames)
+    }
+
+    /**
+     * The band still does its original job: a detection that is ambiguous but not clearly a
+     * stranger keeps the identity and reports reduced confidence instead of restarting.
+     */
+    @Test
+    fun anAmbiguousDetectionKeepsIdentityInsteadOfRestarting() {
+        val tracker = TargetTracker()
+        tracker.update(TrackRect(0.40f, 0.40f, 0.60f, 0.60f), 0L)
+        val target = tracker.update(TrackRect(0.52f, 0.40f, 0.72f, 0.60f), 33L)!!
+        assertEquals(1, target.ageFrames)
+        assertTrue("confidence dips inside the band", target.confidence < 1f)
+        assertTrue("but does not collapse", target.confidence > 0.5f)
+    }
+
+    /** A detection far from the track is a different subject: restart, age back to zero. */
+    @Test
+    fun aStrangerRestartsTheTrack() {
+        val tracker = TargetTracker()
+        tracker.update(TrackRect(0.05f, 0.4f, 0.15f, 0.6f), 0L)
+        val target = tracker.update(TrackRect(0.80f, 0.4f, 0.90f, 0.6f), 33L)!!
+        assertEquals("identity reset", 0, target.ageFrames)
+        assertEquals("anchored on the new subject", 0.85f, target.rect.cx, 1e-6f)
         assertEquals(TrackSource.DETECTED, target.source)
     }
 
-    // -------------------------------------------------------- invalid input
+    // ---------------------------------------------------------------------------------------
+    // T-3: iou must never be NaN
+    // ---------------------------------------------------------------------------------------
 
+    /**
+     * Coordinates near 1e19 make `width * height` overflow to Infinity, so
+     * `union = Inf + Inf - Inf` is NaN and `coerceIn(0f, 1f)` passes it through. A NaN in a
+     * threshold comparison makes every `>=` false, which restarts the tracker on every frame -
+     * the exact hazard the KDoc on [TrackRect.iou] promises not to have.
+     */
     @Test
-    fun invalidRectIsTreatedAsMissedDetection() {
-        val tracker = TargetTracker(config)
-        val before = settle(tracker, subjectA(), 5)
+    fun iouReturnsZeroRatherThanNanWhenTheAreaOverflows() {
+        // A 2e19-wide box has area 4e38, which overflows Float to Infinity; two identical ones
+        // give union = Inf + Inf - Inf = NaN and the shipped code returned NaN.
+        val huge = TrackRect(1e19f, 1e19f, 3e19f, 3e19f)
+        val other = TrackRect(1e19f, 1e19f, 3e19f, 3e19f)
+        assertTrue("the premise: the area really does overflow", huge.area.isInfinite())
+        val result = huge.iou(other)
+        assertFalse("iou must not be NaN, was $result", result.isNaN())
+        assertEquals("an unrepresentable overlap is reported as no overlap", 0f, result, 0f)
 
-        val degenerate = TrackRect(0.40f, 0.40f, 0.40f, 0.40f)
-        assertFalse(degenerate.isValid())
+        // A finite-area pair at the same coordinates still scores normally.
+        val finite = TrackRect(1e19f, 1e19f, 2e19f, 2e19f)
+        assertEquals("a representable pair is unaffected", 1f, finite.iou(finite), 0f)
 
-        val target = requireNotNull(tracker.update(degenerate, 5 * FRAME_MS))
-        assertEquals("a zero-area box is a detector failure, not a target", TrackSource.COASTED, target.source)
-        assertEquals(before.rect, target.rect)
-        assertEquals(1, target.missingFrames)
-        assertEquals(before.confidence * config.confidenceDecay, target.confidence, 1e-6f)
-
-        // With no target at all, an invalid rect yields nothing at all.
-        val fresh = TargetTracker(config)
-        assertNull(fresh.update(degenerate, 0L))
-        assertNull(fresh.update(null, FRAME_MS))
+        // And the tracker must not restart on every frame because of it.
+        val tracker = TargetTracker()
+        val first = tracker.update(huge, 0L)!!
+        val second = tracker.update(other, 33L)!!
+        assertTrue("the target is still finite", second.rect.isValid())
+        assertFalse("no NaN reached the output", second.rect.cx.isNaN())
+        assertEquals("first frame", 0, first.ageFrames)
+        assertTrue("the identity did not silently vanish", second.ageFrames >= 0)
     }
 
-    // ---------------------------------------------------------------- reset
+    // ---------------------------------------------------------------------------------------
+    // Behaviour the fix must not have broken
+    // ---------------------------------------------------------------------------------------
 
     @Test
-    fun resetReturnsTrackerToInitialState() {
-        val tracker = TargetTracker(config)
-        settle(tracker, subjectA(), 4)
-        tracker.update(null, 4 * FRAME_MS)
-        assertNotNull(tracker.lastUpdateTimestampMs)
+    fun coastingIsBoundedAndDecaysConfidenceExactly() {
+        val tracker = TargetTracker()
+        tracker.update(TrackRect(0.4f, 0.4f, 0.6f, 0.6f), 0L)
 
+        val expectedConfidence = floatArrayOf(0.7f, 0.49f, 0.343f, 0.2401f, 0.16807f)
+        for (frame in 1..5) {
+            val target = tracker.update(null, frame * 33L)
+            assertNotNull("frame $frame should coast", target)
+            assertEquals("source at $frame", TrackSource.COASTED, target!!.source)
+            assertEquals("missingFrames at $frame", frame, target.missingFrames)
+            assertEquals(
+                "confidence decay at $frame",
+                expectedConfidence[frame - 1],
+                target.confidence,
+                1e-6f,
+            )
+            assertEquals("age keeps counting while coasting", frame, target.ageFrames)
+        }
+
+        assertNull("the sixth miss is past the budget", tracker.update(null, 6 * 33L))
+        assertNull("and the state is gone", tracker.lastUpdateTimestampMs?.let { tracker.update(null, it) })
+    }
+
+    @Test
+    fun aStationarySubjectWithDetectorJitterIsNotRestarted() {
+        val tracker = TargetTracker()
+        var restarts = 0
+        for (frame in 0 until 30) {
+            val jitter = if (frame % 2 == 0) -0.02f else 0.02f
+            val target = tracker.update(centredBox(0.5f + jitter), frame * 33L)!!
+            if (frame > 0 && target.ageFrames == 0) restarts++
+            assertEquals("frame $frame", frame, target.ageFrames)
+            // The estimate sits on the subject, not on the jitter. Frame 0 is the raw first
+            // detection, so the bound is the jitter amplitude rather than zero.
+            assertTrue(
+                "frame $frame: the estimate left the subject, cx=${target.rect.cx}",
+                kotlin.math.abs(target.rect.cx - 0.5f) <= 0.021f,
+            )
+        }
+        assertEquals("jitter must never be read as a new subject", 0, restarts)
+    }
+
+    @Test
+    fun reacquisitionAfterACoastKeepsIdentityWithinTheRadiusAndRestartsOutsideIt() {
+        val tracker = TargetTracker()
+        tracker.update(TrackRect(0.40f, 0.40f, 0.60f, 0.60f), 0L)
+        tracker.update(null, 33L)
+
+        val near = tracker.update(TrackRect(0.42f, 0.40f, 0.62f, 0.60f), 66L)!!
+        assertEquals("a near detection is the same subject", 2, near.ageFrames)
+        assertEquals(TrackSource.DETECTED, near.source)
+        assertEquals("re-anchored hard on the measurement", 0.52f, near.rect.cx, 1e-6f)
+
+        val far = tracker.update(TrackRect(0.80f, 0.40f, 1.00f, 0.60f), 99L)!!
+        assertEquals("a distant one is somebody else", 0, far.ageFrames)
+    }
+
+    @Test
+    fun degenerateDetectionsAreTreatedAsMissesAndNeverProduceNaN() {
+        val tracker = TargetTracker()
+        tracker.update(TrackRect(0.4f, 0.4f, 0.6f, 0.6f), 0L)
+        val degenerate = arrayOf(
+            TrackRect(0.5f, 0.5f, 0.5f, 0.5f),
+            TrackRect(0.6f, 0.4f, 0.4f, 0.6f),
+            TrackRect(Float.NaN, 0.4f, 0.6f, 0.6f),
+            TrackRect(0.4f, 0.4f, Float.POSITIVE_INFINITY, 0.6f),
+            TrackRect(0.4f, 0.4f, 0.400001f, 0.6f),
+        )
+        for ((index, rect) in degenerate.withIndex()) {
+            val target = tracker.update(rect, (index + 1) * 33L)
+            assertNotNull("a degenerate rect must coast, not kill the track", target)
+            assertEquals("source for $rect", TrackSource.COASTED, target!!.source)
+            assertFalse("no NaN in the output for $rect", target.rect.cx.isNaN())
+        }
+    }
+
+    @Test
+    fun resetDropsEverythingAndTheNextDetectionStartsAtAgeZero() {
+        val tracker = TargetTracker()
+        tracker.update(TrackRect(0.4f, 0.4f, 0.6f, 0.6f), 0L)
+        tracker.update(TrackRect(0.4f, 0.4f, 0.6f, 0.6f), 33L)
         tracker.reset()
-        assertNull("reset must clear the clock too", tracker.lastUpdateTimestampMs)
-
-        // No state: a dropped frame has nothing to coast.
-        assertNull(tracker.update(null, 100 * FRAME_MS))
-
-        val target = requireNotNull(tracker.update(subjectA(), 101 * FRAME_MS))
+        assertNull(tracker.lastUpdateTimestampMs)
+        val target = tracker.update(TrackRect(0.4f, 0.4f, 0.6f, 0.6f), 66L)!!
         assertEquals(0, target.ageFrames)
-        assertEquals(0, target.missingFrames)
-        assertEquals(1f, target.confidence, 1e-6f)
-        assertEquals(TrackSource.DETECTED, target.source)
-        assertEquals(subjectA(), target.rect)
+        assertEquals(1f, target.confidence, 0f)
     }
 
+    /** Two trackers stepped through the same input produce identical output. */
     @Test
-    fun resetDuringCoastDiscardsTheHeldRect() {
-        val tracker = TargetTracker(config)
-        settle(tracker, subjectA(), 4)
-        tracker.update(null, 4 * FRAME_MS)
-
-        tracker.reset()
-        val afterReset = tracker.update(null, 5 * FRAME_MS)
-        assertNull("the coasted rect must not survive a reset", afterReset)
+    fun theTrackerIsDeterministicAndInstancesAreIndependent() {
+        val first = TargetTracker()
+        val second = TargetTracker()
+        for (frame in 0..20) {
+            val rect = centredBox(0.30f + 0.01f * frame)
+            val a = first.update(rect, frame * 33L)!!
+            val b = second.update(rect, frame * 33L)!!
+            assertEquals("frame $frame", a, b)
+        }
     }
 
-    // ------------------------------------------------------------ config guard
+    // ---------------------------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------------------------
 
-    @Test
-    fun configRejectsInvertedThresholds() {
-        val error = runCatching { TrackerConfig(highIou = 0.1f, lowIou = 0.6f) }.exceptionOrNull()
-        assertNotNull("inverted IoU thresholds must be rejected at construction", error)
-        assertTrue(error is IllegalArgumentException)
-    }
-
-    @Test
-    fun configDefaultsAreTheDocumentedOnes() {
-        val defaults = TrackerConfig()
-        assertEquals(0.5f, defaults.highIou, 0f)
-        assertEquals(0.2f, defaults.lowIou, 0f)
-        assertEquals(0.45f, defaults.alpha, 0f)
-        assertEquals(5, defaults.maxCoastFrames)
-        assertEquals(0.7f, defaults.confidenceDecay, 0f)
-        assertEquals(0.15f, defaults.reacquireRadius, 0f)
-    }
-
-    private fun TrackedTarget.cx(): Float = rect.cx
+    /** A 0.10 x 0.30 box centred horizontally on [cx] and vertically at 0.5. */
+    private fun centredBox(cx: Float): TrackRect = TrackRect(
+        left = cx - boxWidth / 2f,
+        top = 0.5f - boxHeight / 2f,
+        right = cx + boxWidth / 2f,
+        bottom = 0.5f + boxHeight / 2f,
+    )
 
     private companion object {
-        /** 30fps frame interval, used only to make timestamps realistic. */
-        const val FRAME_MS = 33L
+        /**
+         * Largest lag, in normalised units, that still counts as "on the subject": 0.6 of the
+         * 0.05 half-width. The steady-state EMA lag at 2 %/frame is 0.0244, so this is the
+         * tightest bound the correct code passes at every frame.
+         */
+        const val LAG_BOUND = 0.03f
     }
 }

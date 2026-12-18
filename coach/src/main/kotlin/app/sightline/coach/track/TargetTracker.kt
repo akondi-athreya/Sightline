@@ -24,12 +24,28 @@ import kotlin.math.min
  *
  * ## Association, and why there are two thresholds
  *
- * Each detection is scored against the current rect by IoU:
+ * Each detection is scored by IoU against **both** of these anchors, and the
+ * better score wins:
+ *
+ *  - the current smoothed rect, which carries the track's identity, and
+ *  - the last **raw** measurement, which carries no smoothing error at all.
+ *
+ * Using the maximum of the two is the rule that makes the smoothing free of
+ * consequence for association. Scoring against the smoothed rect alone was the
+ * shipped behaviour and it is self-defeating: the EMA trails a moving subject by
+ * `v(1 - alpha)/alpha`, which at 2 % of frame width per frame and the default
+ * alpha is 0.0244 - half a box half-width. The lag therefore lands inside the
+ * IoU of a *neighbouring* subject, and association degenerates into a coin flip
+ * exactly when two subjects pass each other. The raw measurement has no such
+ * lag, so a subject moving at a steady 3 % per frame still scores
+ * `(w - v)/(w + v) = 0.54` against its own previous box and is recognised
+ * cleanly, however far the smoothed estimate trails behind.
+ *
+ * The bands then mean:
  *
  *  - `iou >= highIou`: same subject. Smooth and continue.
- *  - `lowIou <= iou < highIou`: ambiguous. Same subject, but the measurement is
- *    trusted less, so it is blended with a reduced weight and reported as
- *    [TrackSource.PREDICTED].
+ *  - `lowIou <= iou < highIou`: ambiguous. Same subject - keep the identity -
+ *    but report reduced confidence as [TrackSource.PREDICTED].
  *  - `iou < lowIou`: a different subject. Restart on it.
  *
  * The band is the hysteresis. With a single IoU threshold in the middle of that
@@ -38,8 +54,19 @@ import kotlin.math.min
  * them - the box visibly snaps from one person to the other and back. Two
  * thresholds give the ambiguous region memory: once associated, a subject has
  * to move *clearly* away (below [TrackerConfig.lowIou]) before the tracker
- * abandons it, and while it is only mildly uncertain the estimate drifts toward
- * the measurement gradually instead of jumping.
+ * abandons it.
+ *
+ * **The band does not slow the estimate down.** It used to: inside the band the
+ * blend weight was halved, on the theory that a cautious step keeps the rect on
+ * the subject we already own. That is backwards, and it is a positive-feedback
+ * loop - a smaller weight means a *larger* steady-state lag `v(1 - alpha)/alpha`,
+ * a larger lag means a *lower* IoU, and a lower IoU keeps the estimate inside
+ * the band that caused it. Measured on a single subject with no second subject
+ * anywhere: at 3 % of frame width per frame the shipped tracker restarted every
+ * 4 frames and `ageFrames` never exceeded 3, and at 2 % every 7. Every restart
+ * snaps the box to the raw measurement, which is the flicker this class exists
+ * to remove. The band now changes only the reported confidence; the blend weight
+ * is `alpha` in both bands.
  *
  * @param config thresholds and smoothing constants; see [TrackerConfig] for why
  *   each default has the value it does.
@@ -48,6 +75,17 @@ class TargetTracker(
     private val config: TrackerConfig = TrackerConfig(),
 ) {
     private var rect: TrackRect? = null
+
+    /**
+     * The most recent measurement this tracker accepted, un-smoothed.
+     *
+     * This is the association anchor that has no lag: [rect] trails a moving
+     * subject, so scoring a detection against [rect] alone makes the decision
+     * depend on the smoothing constant. It is null only before the first
+     * detection of a subject.
+     */
+    private var lastMeasured: TrackRect? = null
+
     private var confidence: Float = 0f
     private var ageFrames: Int = 0
     private var missingFrames: Int = 0
@@ -97,38 +135,64 @@ class TargetTracker(
     /** Drop all state. The next detection starts a fresh target at age zero. */
     fun reset() {
         rect = null
+        lastMeasured = null
         confidence = 0f
         ageFrames = 0
         missingFrames = 0
         lastTimestampMs = null
     }
 
-    /** Same-subject path: smooth toward the measurement, with confidence by band position. */
+    /**
+     * Same-subject path: smooth toward the measurement, with confidence by band
+     * position.
+     *
+     * Both bands blend with the full [TrackerConfig.alpha]. Only the reported
+     * confidence differs - see the class KDoc for why a reduced weight inside
+     * the band is a positive-feedback trap rather than a stabiliser.
+     */
     private fun associate(current: TrackRect, measured: TrackRect): TrackedTarget? {
-        val iou = current.iou(measured)
+        val iou = associationIou(current, measured)
         return when {
             iou >= config.highIou -> {
                 rect = blend(current, measured, config.alpha)
                 confidence = 1f
                 missingFrames = 0
                 ageFrames++
+                lastMeasured = measured
                 snapshot(TrackSource.DETECTED)
             }
 
             iou >= config.lowIou -> {
-                // Ambiguous overlap: keep the identity, but let the estimate move
-                // only a fraction of the way. The reduced alpha is what makes the
-                // rect stay nearer the subject we were already following instead
-                // of sliding onto the neighbour's box.
-                rect = blend(current, measured, config.alpha * BAND_ALPHA_SCALE)
+                // Ambiguous overlap. Keep the identity - the measurement is still
+                // closer to us than lowIou allows a stranger to be - but say so in
+                // the confidence, and move at the normal rate. Slowing down here
+                // would raise the lag, lower the IoU and pin us in this band.
+                rect = blend(current, measured, config.alpha)
                 confidence = bandConfidence(iou)
                 missingFrames = 0
                 ageFrames++
+                lastMeasured = measured
                 snapshot(TrackSource.PREDICTED)
             }
 
             else -> startNew(measured)
         }
+    }
+
+    /**
+     * The IoU a detection is associated on: the better of the current smoothed
+     * rect and the last raw measurement.
+     *
+     * The maximum, not the minimum: the two anchors answer different questions
+     * and either one is sufficient evidence of "same subject". The smoothed rect
+     * is the right anchor for a subject that has stopped or turned, the raw
+     * measurement is the right one for a subject in steady motion - the case the
+     * smoothing itself distorts.
+     */
+    private fun associationIou(current: TrackRect, measured: TrackRect): Float {
+        val smoothed = current.iou(measured)
+        val raw = lastMeasured?.iou(measured) ?: 0f
+        return max(smoothed, raw)
     }
 
     /**
@@ -150,6 +214,7 @@ class TargetTracker(
             return startNew(measured)
         }
         rect = measured
+        lastMeasured = measured
         confidence = 1f
         missingFrames = 0
         ageFrames++
@@ -182,6 +247,7 @@ class TargetTracker(
     /** First sighting of a subject, or a replacement after one was abandoned. */
     private fun startNew(measured: TrackRect): TrackedTarget? {
         rect = measured
+        lastMeasured = measured
         confidence = 1f
         ageFrames = 0
         missingFrames = 0
@@ -227,14 +293,13 @@ class TargetTracker(
 
     private companion object {
         /**
-         * How much of [TrackerConfig.alpha] survives inside the hysteresis band.
-         * Halving it means an ambiguous measurement moves the estimate half as
-         * far per frame as a confident one, which is what keeps the rect on the
-         * subject we already own while the neighbour's box is competing for it.
+         * Confidence lost at the low end of the hysteresis band.
+         *
+         * This is the only thing the band changes. It used to halve the blend
+         * weight as well; that constant is gone, and it must not come back - a
+         * lower gain inside the band increases lag, which lowers IoU, which keeps
+         * the estimate in the band.
          */
-        const val BAND_ALPHA_SCALE = 0.5f
-
-        /** Confidence lost at the low end of the hysteresis band. */
         const val BAND_CONFIDENCE_DROP = 0.5f
     }
 }

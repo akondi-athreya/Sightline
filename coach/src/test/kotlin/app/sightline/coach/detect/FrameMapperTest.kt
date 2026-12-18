@@ -2,18 +2,50 @@ package app.sightline.coach.detect
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Truth table for [FrameMapper].
+ * Truth table for [FrameMapper], checked against the PLATFORM's rotation convention.
  *
- * CONVENTION UNDER TEST (matches the KDoc on [FrameMapper]): rotations are CLOCKWISE rotations of
- * the image content about the centre of the unit square, applied as sensor rotation, then display
- * rotation, then horizontal mirroring for a front-facing camera, then the preview scale mapping.
- * "Top-left" therefore means low x and low y, and a clockwise quarter turn sends it to top-right.
+ * ## The convention under test
  *
- * The expected numbers below are not produced by the implementation under test: they come from a
+ * Rotations are CLOCKWISE rotations of the image content about the centre of the unit square,
+ * applied as (sensor composed with display), then horizontal mirroring for a front-facing camera,
+ * then the preview scale mapping. "Top-left" therefore means low x and low y, and a clockwise
+ * quarter turn sends it to top-right.
+ *
+ * The composition is **not** the same for the two lens facings. Android composes a camera buffer
+ * with the display rotation like this (CameraX, `CameraOrientationUtil.getRelativeImageRotation`
+ * — `destRotationDegrees` is `Display.getRotation()`, `sourceRotationDegrees` is
+ * `CameraCharacteristics.SENSOR_ORIENTATION`, `isOppositeFacing` is true for a back camera):
+ *
+ * ```java
+ * if (isOppositeFacing) {          // back camera: SUBTRACT
+ *     result = (sourceRotationDegrees - destRotationDegrees + 360) % 360;
+ * } else {                         // front camera: ADD
+ *     result = (sourceRotationDegrees + destRotationDegrees) % 360;
+ * }
+ * ```
+ *
+ * In quarter turns that is `(sensor - display + 4) % 4` for a back camera and
+ * `(sensor + display) % 4` for a front one. The same rule is stated in the Android camera
+ * orientation guide ("Camera preview orientation"): the sensor-to-display delta is a *difference*
+ * for a camera that looks away from the screen, and a *sum* for one that looks at it, because the
+ * front-camera preview is mirrored and the mirror inverts the direction the display rotation
+ * turns the image.
+ *
+ * ## Why this file exists in this shape
+ *
+ * The first version of this file encoded `(sensor + display)` for BOTH facings, copied from a
+ * docstring that was wrong in the same way. It agreed with the implementation perfectly and could
+ * therefore never fail: 22 green tests, every coordinate on a back camera inverted in landscape.
+ * The reference tables below are regenerated from the platform formula, and
+ * [regressionM1_backCameraInLandscapeMustNotRotateATopLeftRect] pins the specific case the old
+ * convention got wrong, by name, so it cannot be quietly deleted.
+ *
+ * The expected numbers are not produced by the implementation under test: they come from a
  * separately written float32 reference, so a change in the mapping has to be a deliberate change
  * in two places.
  */
@@ -41,6 +73,9 @@ class FrameMapperTest {
     /** Centred by construction: cx == cy == 0.5f. */
     private val centredBounds = DetectRect(0.25f, 0.25f, 0.75f, 0.75f)
 
+    /** Small box in the top-left quadrant, the QA report's M-1 reproduction fixture. */
+    private val topLeftBox = DetectRect(0.0625f, 0.125f, 0.25f, 0.375f)
+
     // ---------------------------------------------------------------------------------------
     // 1. The 64-combination matrix, against an independent reference table
     // ---------------------------------------------------------------------------------------
@@ -48,70 +83,75 @@ class FrameMapperTest {
     /**
      * One row of four floats per combination, ordered by sensor orientation, then display
      * rotation, then facing (back before front), then scale type (fill before fit).
+     *
+     * Generated from the platform composition: `totalTurns = front ? (s + d) % 4 : (s - d + 4) % 4`.
+     * 16 of these 64 rows differ from the table the first version of this file shipped - exactly
+     * the 8 back-camera rotation pairs with a non-zero display rotation, times 2 scale types, each
+     * shifted by 180 degrees.
      */
     private val mismatchedTable: FloatArray = floatArrayOf(
         0f, 0.125f, 0.351851851f, 0.625f,
         0.0625f, 0.341796875f, 0.4375f, 0.552734375f,
         0.648148119f, 0.125f, 1f, 0.625f,
         0.5625f, 0.341796875f, 0.9375f, 0.552734375f,
-        0.333333343f, 0.0625f, 1f, 0.4375f,
-        0.375f, 0.171875f, 0.875f, 0.453125f,
+        0f, 0.5625f, 0.666666687f, 0.9375f,
+        0.125f, 0.546875f, 0.625f, 0.828125f,
         0f, 0.0625f, 0.666666687f, 0.4375f,
         0.125f, 0.171875f, 0.625f, 0.453125f,
         0.648148119f, 0.375f, 1f, 0.875f,
         0.5625f, 0.447265625f, 0.9375f, 0.658203125f,
         0f, 0.375f, 0.351851851f, 0.875f,
         0.0625f, 0.447265625f, 0.4375f, 0.658203125f,
-        0f, 0.5625f, 0.666666687f, 0.9375f,
-        0.125f, 0.546875f, 0.625f, 0.828125f,
+        0.333333343f, 0.0625f, 1f, 0.4375f,
+        0.375f, 0.171875f, 0.875f, 0.453125f,
         0.333333343f, 0.5625f, 1f, 0.9375f,
         0.375f, 0.546875f, 0.875f, 0.828125f,
         0.333333343f, 0.0625f, 1f, 0.4375f,
         0.375f, 0.171875f, 0.875f, 0.453125f,
         0f, 0.0625f, 0.666666687f, 0.4375f,
         0.125f, 0.171875f, 0.625f, 0.453125f,
-        0.648148119f, 0.375f, 1f, 0.875f,
-        0.5625f, 0.447265625f, 0.9375f, 0.658203125f,
+        0f, 0.125f, 0.351851851f, 0.625f,
+        0.0625f, 0.341796875f, 0.4375f, 0.552734375f,
         0f, 0.375f, 0.351851851f, 0.875f,
         0.0625f, 0.447265625f, 0.4375f, 0.658203125f,
         0f, 0.5625f, 0.666666687f, 0.9375f,
         0.125f, 0.546875f, 0.625f, 0.828125f,
         0.333333343f, 0.5625f, 1f, 0.9375f,
         0.375f, 0.546875f, 0.875f, 0.828125f,
-        0f, 0.125f, 0.351851851f, 0.625f,
-        0.0625f, 0.341796875f, 0.4375f, 0.552734375f,
+        0.648148119f, 0.375f, 1f, 0.875f,
+        0.5625f, 0.447265625f, 0.9375f, 0.658203125f,
         0.648148119f, 0.125f, 1f, 0.625f,
         0.5625f, 0.341796875f, 0.9375f, 0.552734375f,
         0.648148119f, 0.375f, 1f, 0.875f,
         0.5625f, 0.447265625f, 0.9375f, 0.658203125f,
         0f, 0.375f, 0.351851851f, 0.875f,
         0.0625f, 0.447265625f, 0.4375f, 0.658203125f,
-        0f, 0.5625f, 0.666666687f, 0.9375f,
-        0.125f, 0.546875f, 0.625f, 0.828125f,
+        0.333333343f, 0.0625f, 1f, 0.4375f,
+        0.375f, 0.171875f, 0.875f, 0.453125f,
         0.333333343f, 0.5625f, 1f, 0.9375f,
         0.375f, 0.546875f, 0.875f, 0.828125f,
         0f, 0.125f, 0.351851851f, 0.625f,
         0.0625f, 0.341796875f, 0.4375f, 0.552734375f,
         0.648148119f, 0.125f, 1f, 0.625f,
         0.5625f, 0.341796875f, 0.9375f, 0.552734375f,
-        0.333333343f, 0.0625f, 1f, 0.4375f,
-        0.375f, 0.171875f, 0.875f, 0.453125f,
+        0f, 0.5625f, 0.666666687f, 0.9375f,
+        0.125f, 0.546875f, 0.625f, 0.828125f,
         0f, 0.0625f, 0.666666687f, 0.4375f,
         0.125f, 0.171875f, 0.625f, 0.453125f,
         0f, 0.5625f, 0.666666687f, 0.9375f,
         0.125f, 0.546875f, 0.625f, 0.828125f,
         0.333333343f, 0.5625f, 1f, 0.9375f,
         0.375f, 0.546875f, 0.875f, 0.828125f,
-        0f, 0.125f, 0.351851851f, 0.625f,
-        0.0625f, 0.341796875f, 0.4375f, 0.552734375f,
-        0.648148119f, 0.125f, 1f, 0.625f,
-        0.5625f, 0.341796875f, 0.9375f, 0.552734375f,
-        0.333333343f, 0.0625f, 1f, 0.4375f,
-        0.375f, 0.171875f, 0.875f, 0.453125f,
-        0f, 0.0625f, 0.666666687f, 0.4375f,
-        0.125f, 0.171875f, 0.625f, 0.453125f,
         0.648148119f, 0.375f, 1f, 0.875f,
         0.5625f, 0.447265625f, 0.9375f, 0.658203125f,
+        0.648148119f, 0.125f, 1f, 0.625f,
+        0.5625f, 0.341796875f, 0.9375f, 0.552734375f,
+        0.333333343f, 0.0625f, 1f, 0.4375f,
+        0.375f, 0.171875f, 0.875f, 0.453125f,
+        0f, 0.0625f, 0.666666687f, 0.4375f,
+        0.125f, 0.171875f, 0.625f, 0.453125f,
+        0f, 0.125f, 0.351851851f, 0.625f,
+        0.0625f, 0.341796875f, 0.4375f, 0.552734375f,
         0f, 0.375f, 0.351851851f, 0.875f,
         0.0625f, 0.447265625f, 0.4375f, 0.658203125f,
     )
@@ -122,64 +162,64 @@ class FrameMapperTest {
         0.0625f, 0.125f, 0.4375f, 0.625f,
         0.5625f, 0.125f, 0.9375f, 0.625f,
         0.5625f, 0.125f, 0.9375f, 0.625f,
-        0.375f, 0.0625f, 0.875f, 0.4375f,
-        0.375f, 0.0625f, 0.875f, 0.4375f,
+        0.125f, 0.5625f, 0.625f, 0.9375f,
+        0.125f, 0.5625f, 0.625f, 0.9375f,
         0.125f, 0.0625f, 0.625f, 0.4375f,
         0.125f, 0.0625f, 0.625f, 0.4375f,
         0.5625f, 0.375f, 0.9375f, 0.875f,
         0.5625f, 0.375f, 0.9375f, 0.875f,
         0.0625f, 0.375f, 0.4375f, 0.875f,
         0.0625f, 0.375f, 0.4375f, 0.875f,
-        0.125f, 0.5625f, 0.625f, 0.9375f,
-        0.125f, 0.5625f, 0.625f, 0.9375f,
+        0.375f, 0.0625f, 0.875f, 0.4375f,
+        0.375f, 0.0625f, 0.875f, 0.4375f,
         0.375f, 0.5625f, 0.875f, 0.9375f,
         0.375f, 0.5625f, 0.875f, 0.9375f,
         0.375f, 0.0625f, 0.875f, 0.4375f,
         0.375f, 0.0625f, 0.875f, 0.4375f,
         0.125f, 0.0625f, 0.625f, 0.4375f,
         0.125f, 0.0625f, 0.625f, 0.4375f,
-        0.5625f, 0.375f, 0.9375f, 0.875f,
-        0.5625f, 0.375f, 0.9375f, 0.875f,
+        0.0625f, 0.125f, 0.4375f, 0.625f,
+        0.0625f, 0.125f, 0.4375f, 0.625f,
         0.0625f, 0.375f, 0.4375f, 0.875f,
         0.0625f, 0.375f, 0.4375f, 0.875f,
         0.125f, 0.5625f, 0.625f, 0.9375f,
         0.125f, 0.5625f, 0.625f, 0.9375f,
         0.375f, 0.5625f, 0.875f, 0.9375f,
         0.375f, 0.5625f, 0.875f, 0.9375f,
-        0.0625f, 0.125f, 0.4375f, 0.625f,
-        0.0625f, 0.125f, 0.4375f, 0.625f,
+        0.5625f, 0.375f, 0.9375f, 0.875f,
+        0.5625f, 0.375f, 0.9375f, 0.875f,
         0.5625f, 0.125f, 0.9375f, 0.625f,
         0.5625f, 0.125f, 0.9375f, 0.625f,
         0.5625f, 0.375f, 0.9375f, 0.875f,
         0.5625f, 0.375f, 0.9375f, 0.875f,
         0.0625f, 0.375f, 0.4375f, 0.875f,
         0.0625f, 0.375f, 0.4375f, 0.875f,
-        0.125f, 0.5625f, 0.625f, 0.9375f,
-        0.125f, 0.5625f, 0.625f, 0.9375f,
+        0.375f, 0.0625f, 0.875f, 0.4375f,
+        0.375f, 0.0625f, 0.875f, 0.4375f,
         0.375f, 0.5625f, 0.875f, 0.9375f,
         0.375f, 0.5625f, 0.875f, 0.9375f,
         0.0625f, 0.125f, 0.4375f, 0.625f,
         0.0625f, 0.125f, 0.4375f, 0.625f,
         0.5625f, 0.125f, 0.9375f, 0.625f,
         0.5625f, 0.125f, 0.9375f, 0.625f,
-        0.375f, 0.0625f, 0.875f, 0.4375f,
-        0.375f, 0.0625f, 0.875f, 0.4375f,
+        0.125f, 0.5625f, 0.625f, 0.9375f,
+        0.125f, 0.5625f, 0.625f, 0.9375f,
         0.125f, 0.0625f, 0.625f, 0.4375f,
         0.125f, 0.0625f, 0.625f, 0.4375f,
         0.125f, 0.5625f, 0.625f, 0.9375f,
         0.125f, 0.5625f, 0.625f, 0.9375f,
         0.375f, 0.5625f, 0.875f, 0.9375f,
         0.375f, 0.5625f, 0.875f, 0.9375f,
-        0.0625f, 0.125f, 0.4375f, 0.625f,
-        0.0625f, 0.125f, 0.4375f, 0.625f,
-        0.5625f, 0.125f, 0.9375f, 0.625f,
-        0.5625f, 0.125f, 0.9375f, 0.625f,
-        0.375f, 0.0625f, 0.875f, 0.4375f,
-        0.375f, 0.0625f, 0.875f, 0.4375f,
-        0.125f, 0.0625f, 0.625f, 0.4375f,
-        0.125f, 0.0625f, 0.625f, 0.4375f,
         0.5625f, 0.375f, 0.9375f, 0.875f,
         0.5625f, 0.375f, 0.9375f, 0.875f,
+        0.5625f, 0.125f, 0.9375f, 0.625f,
+        0.5625f, 0.125f, 0.9375f, 0.625f,
+        0.375f, 0.0625f, 0.875f, 0.4375f,
+        0.375f, 0.0625f, 0.875f, 0.4375f,
+        0.125f, 0.0625f, 0.625f, 0.4375f,
+        0.125f, 0.0625f, 0.625f, 0.4375f,
+        0.0625f, 0.125f, 0.4375f, 0.625f,
+        0.0625f, 0.125f, 0.4375f, 0.625f,
         0.0625f, 0.375f, 0.4375f, 0.875f,
         0.0625f, 0.375f, 0.4375f, 0.875f,
     )
@@ -254,7 +294,239 @@ class FrameMapperTest {
     }
 
     // ---------------------------------------------------------------------------------------
-    // 2. The centred-rect invariant
+    // 2. M-1: the back-camera sign. Regression tests, by name, on the bug that shipped.
+    // ---------------------------------------------------------------------------------------
+
+    /**
+     * **M-1 regression.** Back camera, sensor orientation 90 (the typical phone), held in
+     * landscape (`Display.getRotation()` == 90), FILL_CENTER: the platform composition is
+     * `(90 - 90) = 0` quarter turns, so a subject in the top-left of the sensor stays in the
+     * top-left of the preview and every guidance instruction points where the subject is.
+     *
+     * The shipped code composed `(sensor + display)` for both facings and produced 2 quarter
+     * turns here, putting the same subject in the BOTTOM-RIGHT - a box drawn diagonally opposite
+     * the subject, with every "move left / move up" instruction inverted. Against that code this
+     * test fails on its first assertion with
+     * `back, sensor 90, display 90 (0 turns) left expected:<0.0625> but was:<0.75>`.
+     *
+     * Asserted exactly, with a square sensor in a square view so no scale step can mask it.
+     */
+    @Test
+    fun regressionM1_backCameraInLandscapeMustNotRotateATopLeftRect() {
+        val actual = FrameMapper.sensorToScreen(
+            bounds = topLeftBox,
+            sensorOrientationDegrees = 90,
+            displayRotationDegrees = 90,
+            isFrontFacing = false,
+            scaleType = PreviewScaleType.FILL_CENTER,
+            sensorAspect = squareAspect,
+            viewAspect = squareAspect,
+        )
+        // totalTurns must be exactly 0, so the rect is unchanged, coordinate for coordinate.
+        assertRectEquals("back, sensor 90, display 90 (0 turns)", topLeftBox, actual, 0f)
+        assertTrue("the subject is still on the left", actual.left < 0.5f)
+        assertTrue("the subject is still at the top", actual.top < 0.5f)
+        assertTrue("the subject is still in the top-left quadrant", actual.cx < 0.5f && actual.cy < 0.5f)
+    }
+
+    /**
+     * The same case as it actually reaches the guidance solver: a 4:3 sensor in a 9:16 view under
+     * FILL_CENTER, which crops the sides. The QA report's M-1 reproduction used
+     * `(0.05, 0.05) - (0.20, 0.20)`; with the wrong sign the output was
+     * `(0.80, 0.80) - (0.95, 0.95)` - the diagonally opposite corner of the preview.
+     *
+     * The crop may legitimately clip the box, but it must never move it to the other half of the
+     * frame: `left` stays below 0.5 and `top` stays below 0.5 under the platform composition.
+     */
+    @Test
+    fun regressionM1_backCameraInLandscapeKeepsTheGuidanceBoxInTheTopLeftQuadrant() {
+        val subject = DetectRect(0.05f, 0.05f, 0.20f, 0.20f)
+        val actual = FrameMapper.sensorToScreen(
+            bounds = subject,
+            sensorOrientationDegrees = 90,
+            displayRotationDegrees = 90,
+            isFrontFacing = false,
+            scaleType = PreviewScaleType.FILL_CENTER,
+            sensorAspect = mismatchedSensorAspect,
+            viewAspect = mismatchedViewAspect,
+        )
+        // Platform-correct, from an independent reference: zero turns, so the y axis is untouched
+        // (0.05 .. 0.20, top of the frame) and the 4:3 sensor is cropped away at the left edge by
+        // the 9:16 view under FILL_CENTER. The buggy composition put the same box at
+        // (1.0, 0.80) - (1.0, 0.95): pinned to the RIGHT edge and at the BOTTOM.
+        assertRectEquals(
+            "back, sensor 90, display 90, 4:3 in 9:16 FILL_CENTER",
+            DetectRect(0f, 0.05f, 0f, 0.2f),
+            actual,
+            TABLE_DELTA,
+        )
+        assertTrue("top must stay in the top half, was ${actual.top}", actual.top < 0.5f)
+        assertTrue("the box must not be drawn in the bottom half", actual.cy < 0.5f)
+        assertInsideUnitSquare("m1 landscape", actual)
+
+        // The value the buggy composition produced for this exact input, asserted NOT to happen.
+        assertNotEquals(
+            "the box must not be reflected through the centre",
+            DetectRect(1f, 0.8f, 1f, 0.95f),
+            actual,
+        )
+    }
+
+    /**
+     * The mirror half of the M-1 pair. Back camera with the display at its natural rotation
+     * (sensor 90, display 0) has `(90 - 0) = 1` quarter turn under the platform rule - the same
+     * answer the old additive code gave, because subtracting zero changes nothing.
+     *
+     * This is the test that proves the fix is surgical: it changed the back-landscape case and
+     * nothing else. If somebody "fixes" the sign by inverting the whole composition, or by
+     * changing the rotation direction, this value moves and the test fails.
+     */
+    @Test
+    fun regressionM1_companionBackCameraSensor90Display0StillTurnsClockwiseOnce() {
+        val actual = FrameMapper.sensorToScreen(
+            bounds = topLeftBox,
+            sensorOrientationDegrees = 90,
+            displayRotationDegrees = 0,
+            isFrontFacing = false,
+            scaleType = PreviewScaleType.FILL_CENTER,
+            sensorAspect = squareAspect,
+            viewAspect = squareAspect,
+        )
+        // One clockwise quarter turn: (x, y) -> (1 - y, x). Top-left becomes top-right.
+        assertRectEquals(
+            "back, sensor 90, display 0 (1 turn)",
+            DetectRect(0.625f, 0.0625f, 0.875f, 0.25f),
+            actual,
+            0f,
+        )
+        assertTrue("x moved right", actual.left > 0.5f)
+        assertTrue("y stayed at the top", actual.top < 0.5f)
+    }
+
+    /**
+     * The full sign matrix, asserted on the composition rather than on a single fixture: for a
+     * back camera the total is `(sensor - display)`, for a front camera `(sensor + display)`.
+     *
+     * Each case is checked by comparing against the equivalent single-rotation call, so the test
+     * states the rule without re-implementing the transform.
+     */
+    @Test
+    fun backCameraSubtractsTheDisplayRotationAndFrontCameraAddsIt() {
+        for (sensor in sensorOrientations) {
+            for (display in displayRotations) {
+                val backTurns = ((sensor - display) / 90 + 4) % 4
+                val frontTurns = ((sensor + display) / 90) % 4
+
+                val back = FrameMapper.sensorToScreen(
+                    bounds = mismatchedBounds,
+                    sensorOrientationDegrees = sensor,
+                    displayRotationDegrees = display,
+                    isFrontFacing = false,
+                    scaleType = PreviewScaleType.FILL_CENTER,
+                    sensorAspect = squareAspect,
+                    viewAspect = squareAspect,
+                )
+                val backEquivalent = FrameMapper.sensorToScreen(
+                    bounds = mismatchedBounds,
+                    sensorOrientationDegrees = backTurns * 90,
+                    displayRotationDegrees = 0,
+                    isFrontFacing = false,
+                    scaleType = PreviewScaleType.FILL_CENTER,
+                    sensorAspect = squareAspect,
+                    viewAspect = squareAspect,
+                )
+                assertRectEquals(
+                    "back sensor=$sensor display=$display must equal ${backTurns * 90} turns",
+                    backEquivalent,
+                    back,
+                    0f,
+                )
+
+                val front = FrameMapper.sensorToScreen(
+                    bounds = mismatchedBounds,
+                    sensorOrientationDegrees = sensor,
+                    displayRotationDegrees = display,
+                    isFrontFacing = true,
+                    scaleType = PreviewScaleType.FILL_CENTER,
+                    sensorAspect = squareAspect,
+                    viewAspect = squareAspect,
+                )
+                val frontEquivalent = FrameMapper.sensorToScreen(
+                    bounds = mismatchedBounds,
+                    sensorOrientationDegrees = frontTurns * 90,
+                    displayRotationDegrees = 0,
+                    isFrontFacing = true,
+                    scaleType = PreviewScaleType.FILL_CENTER,
+                    sensorAspect = squareAspect,
+                    viewAspect = squareAspect,
+                )
+                assertRectEquals(
+                    "front sensor=$sensor display=$display must equal ${frontTurns * 90} turns",
+                    frontEquivalent,
+                    front,
+                    0f,
+                )
+            }
+        }
+    }
+
+    /**
+     * Pins the blast radius of the M-1 fix in one place: across all 16 sensor/display pairs, the
+     * platform composition differs from the old additive one for exactly 8 back-camera pairs -
+     * every pair with a non-zero display rotation - and every one of those differs by exactly 180
+     * degrees. Front-facing pairs never differ.
+     *
+     * A rect reflected through the centre of the unit square is the only transform that maps
+     * `(l, t, r, b)` to `(1 - r, 1 - b, 1 - l, 1 - t)`, so the 180 degree claim is asserted
+     * structurally rather than numerically.
+     */
+    @Test
+    fun onlyBackCameraLandscapeCasesChangedUnderTheFix() {
+        var differing = 0
+        for (sensor in sensorOrientations) {
+            for (display in displayRotations) {
+                val platformTurns = ((sensor - display) / 90 + 4) % 4
+                val oldTurns = ((sensor + display) / 90) % 4
+
+                val actual = FrameMapper.sensorToScreen(
+                    bounds = topLeftBox,
+                    sensorOrientationDegrees = sensor,
+                    displayRotationDegrees = display,
+                    isFrontFacing = false,
+                    scaleType = PreviewScaleType.FILL_CENTER,
+                    sensorAspect = squareAspect,
+                    viewAspect = squareAspect,
+                )
+                val oldAnswer = topLeftBox.rotatedQuarterTurns(oldTurns)
+                val platformAnswer = topLeftBox.rotatedQuarterTurns(platformTurns)
+
+                assertRectEquals(
+                    "back sensor=$sensor display=$display",
+                    platformAnswer,
+                    actual,
+                    0f,
+                )
+                if (platformAnswer != oldAnswer) {
+                    differing++
+                    assertEquals(
+                        "back sensor=$sensor display=$display must differ from the old additive " +
+                            "answer by exactly 180 degrees",
+                        oldAnswer.rotatedQuarterTurns(2),
+                        platformAnswer,
+                    )
+                    assertEquals(
+                        "the change is only ever a non-zero display rotation",
+                        true,
+                        display != 0,
+                    )
+                }
+            }
+        }
+        assertEquals("exactly 8 back-camera pairs change sign", 8, differing)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 3. The centred-rect invariant
     // ---------------------------------------------------------------------------------------
 
     /**
@@ -262,6 +534,9 @@ class FrameMapperTest {
      * preview crops it in half. This is the assertion that catches a broken transform instantly:
      * any stray translation, a mirror applied about the wrong axis, or a crop offset with the
      * wrong sign moves the centre off 0.5f.
+     *
+     * Note what this test cannot do: it is invariant under a 180 degree error, which is exactly
+     * why M-1 survived a suite full of centred-rect checks.
      */
     @Test
     fun centredRectStaysCentredInAllSixtyFourCombinations() {
@@ -317,7 +592,7 @@ class FrameMapperTest {
     }
 
     // ---------------------------------------------------------------------------------------
-    // 3. Identity, mirroring and rotation
+    // 4. Identity, mirroring and rotation
     // ---------------------------------------------------------------------------------------
 
     @Test
@@ -379,9 +654,8 @@ class FrameMapperTest {
      */
     @Test
     fun sensorRotationOfNinetyDegreesMapsTopLeftToTopRight() {
-        val topLeft = DetectRect(0.0625f, 0.125f, 0.25f, 0.375f)
         val actual = FrameMapper.sensorToScreen(
-            bounds = topLeft,
+            bounds = topLeftBox,
             sensorOrientationDegrees = 90,
             displayRotationDegrees = 0,
             isFrontFacing = false,
@@ -396,9 +670,8 @@ class FrameMapperTest {
 
     @Test
     fun sensorRotationOfOneHundredEightyDegreesMapsTopLeftToBottomRight() {
-        val topLeft = DetectRect(0.0625f, 0.125f, 0.25f, 0.375f)
         val actual = FrameMapper.sensorToScreen(
-            bounds = topLeft,
+            bounds = topLeftBox,
             sensorOrientationDegrees = 180,
             displayRotationDegrees = 0,
             isFrontFacing = false,
@@ -411,44 +684,8 @@ class FrameMapperTest {
         assertTrue("y moved down", actual.top > 0.5f)
     }
 
-    /**
-     * Sensor and display rotations compose additively, which is what lets the mapper take them as
-     * two separate Android-reported numbers.
-     */
-    @Test
-    fun sensorAndDisplayRotationsComposeAdditively() {
-        val pairs = arrayOf(
-            intArrayOf(90, 90, 180, 0),
-            intArrayOf(0, 90, 0, 90),
-            intArrayOf(90, 270, 0, 0),
-            intArrayOf(180, 180, 0, 0),
-            intArrayOf(270, 90, 0, 0),
-        )
-        for (pair in pairs) {
-            val left = FrameMapper.sensorToScreen(
-                bounds = mismatchedBounds,
-                sensorOrientationDegrees = pair[0],
-                displayRotationDegrees = pair[1],
-                isFrontFacing = false,
-                scaleType = PreviewScaleType.FILL_CENTER,
-                sensorAspect = squareAspect,
-                viewAspect = squareAspect,
-            )
-            val right = FrameMapper.sensorToScreen(
-                bounds = mismatchedBounds,
-                sensorOrientationDegrees = pair[2],
-                displayRotationDegrees = pair[3],
-                isFrontFacing = false,
-                scaleType = PreviewScaleType.FILL_CENTER,
-                sensorAspect = squareAspect,
-                viewAspect = squareAspect,
-            )
-            assertRectEquals("${pair[0]}+${pair[1]} vs ${pair[2]}+${pair[3]}", left, right, 0f)
-        }
-    }
-
     // ---------------------------------------------------------------------------------------
-    // 4. Clamping and the scale types
+    // 5. Clamping and the scale types
     // ---------------------------------------------------------------------------------------
 
     @Test
@@ -534,7 +771,7 @@ class FrameMapperTest {
     }
 
     // ---------------------------------------------------------------------------------------
-    // 5. Robustness: bad input returns an invalid rect, never an exception
+    // 6. Robustness: bad input returns an invalid rect, never an exception
     // ---------------------------------------------------------------------------------------
 
     @Test
@@ -653,7 +890,7 @@ class FrameMapperTest {
     }
 
     // ---------------------------------------------------------------------------------------
-    // 6. DetectRect's own primitives
+    // 7. DetectRect's own primitives
     // ---------------------------------------------------------------------------------------
 
     @Test

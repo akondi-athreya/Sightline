@@ -1,5 +1,8 @@
 package app.sightline.library
 
+import java.io.File
+import java.util.UUID
+
 /**
  * The file-system side of the library, reduced to the four operations the
  * store needs so that the store can be tested on a plain JVM with no Android
@@ -94,8 +97,15 @@ sealed class ShotLoadResult {
  *
  * ## Corrupt-index policy
  *
- * If the index file exists but cannot be parsed, [load] returns
- * [ShotLoadResult.Corrupt] and the store enters a blocked state:
+ * If the index file exists but cannot be **read or parsed**, [load] returns
+ * [ShotLoadResult.Corrupt] and the store enters a blocked state. "Cannot be read
+ * or parsed" is deliberately broader than "threw [ShotFormatException]": an
+ * [java.io.IOException] from the initial read, and an [Error] raised by the
+ * recursive JSON parser on a pathologically nested document
+ * ([StackOverflowError]), both mean the bytes on disk are not knowable to this
+ * process, and a stale in-memory index plus one save destroys them just as
+ * surely as an empty one does. [load] therefore catches [Throwable] at that
+ * boundary and never re-throws.
  *
  *  - the bad bytes are copied to `<index>.corrupt-<timestamp>` so the user can
  *    still be offered a recovery path, and the original file is left exactly
@@ -127,6 +137,9 @@ class ShotStore(
     private var loaded: ShotIndex? = null
     private var blockedReason: String? = null
 
+    /** Monotonic part of a quarantine name; see [nextQuarantinePath]. */
+    private var quarantineSequence: Int = 0
+
     /**
      * Reads the index from disk.
      *
@@ -137,7 +150,17 @@ class ShotStore(
     fun load(): ShotLoadResult {
         discardAbandonedTemporaries()
 
-        val raw = gateway.read(indexPath)
+        // L-4. The read is inside the guard, not before it. "The index exists but
+        // I could not read it" (EIO, storage unmounted mid-session, a race with a
+        // cleaner) is the same threat as a parse failure: the store would keep the
+        // previous in-memory index, stay writable, and the next addShot would
+        // rewrite the file from that older snapshot - silently discarding
+        // everything the file held that memory did not.
+        val raw = try {
+            gateway.read(indexPath)
+        } catch (failure: Throwable) {
+            return quarantine(null, "the shot index could not be read: ${describe(failure)}")
+        }
         if (raw == null) {
             // No index file: a first run, or the app's data was cleared. There
             // are no edits to protect, so an empty library is the truth here.
@@ -146,10 +169,17 @@ class ShotStore(
             return ShotLoadResult.Loaded(ShotIndex.EMPTY)
         }
 
+        // L-3. `Throwable`, not `ShotFormatException`. The JSON parser is
+        // recursive (readValue -> readArray -> readValue), so a corrupt document
+        // nested deeply enough - 200,000 `[` is enough - raises StackOverflowError,
+        // which is an Error and used to fly straight past this catch. The store
+        // was then left writable holding the previous index, and the next save
+        // overwrote the user's file with it. Anything that is not a clean decode
+        // blocks the store.
         val decoded = try {
             ShotStoreCodec.decode(raw)
-        } catch (e: ShotFormatException) {
-            return quarantine(raw, e.message ?: "the shot index could not be parsed")
+        } catch (failure: Throwable) {
+            return quarantine(raw, describe(failure))
         }
 
         loaded = decoded
@@ -198,6 +228,10 @@ class ShotStore(
      * [originalsDir], so a corrupted or hand-edited row cannot point the
      * delete at a file the library does not own. Thumbnails therefore live
      * inside the private originals tree (a subdirectory is fine).
+     *
+     * "Inside" is decided on canonicalised paths, not on string prefixes: see
+     * [isInside]. A row holding `<originalsDir>/../index/other.jpg` resolves
+     * outside the tree and is refused.
      *
      * The index is committed before the payload files are deleted: if the
      * process dies in between, the result is an orphaned photo with no index
@@ -273,9 +307,21 @@ class ShotStore(
     }
 
     private fun discardAbandonedTemporaries() {
-        for (name in gateway.list(indexDir)) {
+        // Best effort housekeeping. A directory that cannot be listed or a stray
+        // file that cannot be removed is not a reason to refuse to load the
+        // index: the temporary is never read, so leaving it is harmless.
+        val names = try {
+            gateway.list(indexDir)
+        } catch (failure: Throwable) {
+            return
+        }
+        for (name in names) {
             if (name.endsWith(TEMP_SUFFIX)) {
-                gateway.delete(joinPath(indexDir, name))
+                try {
+                    gateway.delete(joinPath(indexDir, name))
+                } catch (failure: Throwable) {
+                    // Ignored on purpose; see above.
+                }
             }
         }
     }
@@ -284,23 +330,69 @@ class ShotStore(
      * Copies the unreadable bytes aside and blocks the store. The original is
      * left untouched: it is the only copy of the user's edits, and a failed
      * load is not permission to modify it.
+     *
+     * [raw] is null when the bytes could not be read at all (L-4); there is
+     * nothing to copy then, and the store blocks anyway.
+     *
+     * The copy's name carries a monotonic counter as well as the clock, because
+     * two failures inside the same millisecond used to resolve to the same path
+     * and the second copy destroyed the first - which is the record of the
+     * user's edits that this whole mechanism exists to preserve (L-5).
      */
-    private fun quarantine(raw: String, reason: String): ShotLoadResult {
-        val destination = indexPath + CORRUPT_SUFFIX + clock()
+    private fun quarantine(raw: String?, reason: String): ShotLoadResult {
         var note = reason
         var quarantinePath: String? = null
-        try {
-            gateway.write(destination, raw)
-            quarantinePath = destination
-        } catch (failure: Exception) {
-            // Best effort: the store still refuses to write, the user just
-            // cannot be offered the original bytes from a copy. The failure is
-            // reported in the reason rather than swallowed.
-            note = "$reason (quarantine copy failed: ${failure.message})"
+        if (raw != null) {
+            val destination = nextQuarantinePath()
+            try {
+                gateway.write(destination, raw)
+                quarantinePath = destination
+            } catch (failure: Throwable) {
+                // Best effort: the store still refuses to write, the user just
+                // cannot be offered the original bytes from a copy. The failure is
+                // reported in the reason rather than swallowed.
+                note = "$reason (quarantine copy failed: ${describe(failure)})"
+            }
         }
         loaded = null
         blockedReason = note
         return ShotLoadResult.Corrupt(note, quarantinePath)
+    }
+
+    /**
+     * A quarantine path that no existing file occupies. The clock keeps copies
+     * sortable, the counter keeps them distinct within a millisecond, and the
+     * existence check keeps them distinct across process restarts.
+     */
+    private fun nextQuarantinePath(): String {
+        var attempt = 0
+        while (attempt < MAX_QUARANTINE_ATTEMPTS) {
+            val candidate = indexPath + CORRUPT_SUFFIX + clock() + "-" + quarantineSequence
+            quarantineSequence++
+            attempt++
+            if (isUnoccupied(candidate)) return candidate
+        }
+        // Every counter-suffixed candidate was taken, or could not be probed:
+        // fall back to a random suffix so two records still cannot collide.
+        return indexPath + CORRUPT_SUFFIX + clock() + "-" + UUID.randomUUID()
+    }
+
+    /** True when nothing is stored at [path]; an unreadable path counts as occupied. */
+    private fun isUnoccupied(path: String): Boolean =
+        try {
+            gateway.read(path) == null
+        } catch (failure: Throwable) {
+            false
+        }
+
+    /** Names a failure for a log line without ever losing the class of an [Error]. */
+    private fun describe(failure: Throwable): String {
+        val message = failure.message
+        return when {
+            failure is ShotFormatException && message != null -> message
+            message != null -> "${failure.javaClass.simpleName}: $message"
+            else -> failure.javaClass.simpleName
+        }
     }
 
     companion object {
@@ -314,18 +406,76 @@ class ShotStore(
         /** Suffix of a quarantine copy taken from an unreadable index. */
         const val CORRUPT_SUFFIX: String = ".corrupt-"
 
+        /** How many counter-suffixed names [nextQuarantinePath] will try before randomising. */
+        private const val MAX_QUARANTINE_ATTEMPTS = 64
+
         internal fun joinPath(dir: String, name: String): String {
             val trimmed = dir.trimEnd('/')
             return "$trimmed/$name"
         }
 
-        /** True when [path] is strictly inside [dir]. */
+        /**
+         * True when [path] names a file strictly inside [dir].
+         *
+         * This guard is the last line of defence for a row that is corrupt or
+         * hand-edited, so it must not be a string comparison. The shipped version
+         * was a raw prefix test, and a raw prefix test never resolves `..`:
+         * `<originalsDir>/../index/other.jpg` starts with the directory and its
+         * next character is `/`, so it passed, and the file system then resolved
+         * the `..` and deleted a file outside the library.
+         *
+         * The rules, in order:
+         *
+         *  - a URI (`content://`, `file://`, anything with a scheme) is not a
+         *    path this store owns, so it is refused outright;
+         *  - a relative path is refused: it would be resolved against the
+         *    process working directory, which is not a place this store knows;
+         *  - a path with a `.` or `..` segment, or with a percent-encoded
+         *    traversal (`%2e`, `%2f`), is refused rather than interpreted. This
+         *    store never generates such a name, so its presence means the row was
+         *    edited by something other than this class;
+         *  - both sides are then canonicalised with [File.canonicalPath], and the
+         *    canonical path must be a strict descendant of the canonical
+         *    directory: it must start with `<dir>/` and have at least one
+         *    non-empty segment after it. That last clause is what stops
+         *    `originalsDir + "/"` - the directory itself - from being handed to
+         *    [FileGateway.delete].
+         */
         internal fun isInside(path: String, dir: String): Boolean {
-            val parent = dir.trimEnd('/')
-            if (parent.isEmpty()) return false
-            return path.length > parent.length &&
-                path.startsWith(parent) &&
-                path[parent.length] == '/'
+            if (path.isBlank() || dir.isBlank()) return false
+            if (path.contains("://")) return false
+            if (!File(path).isAbsolute) return false
+            if (hasTraversalSegment(path)) return false
+
+            val parent = canonicalOrNull(dir) ?: return false
+            val resolved = canonicalOrNull(path) ?: return false
+
+            val prefix = parent + File.separator
+            if (!resolved.startsWith(prefix)) return false
+            val remainder = resolved.substring(prefix.length)
+            return remainder.isNotEmpty() &&
+                remainder != "." &&
+                remainder != ".." &&
+                !remainder.endsWith(File.separator)
         }
+
+        /** A `.`/`..` segment, or a percent-encoded one, in the raw path text. */
+        private fun hasTraversalSegment(path: String): Boolean {
+            val lowered = path.lowercase()
+            if (lowered.contains("%2e") || lowered.contains("%2f") || lowered.contains("%5c")) {
+                return true
+            }
+            for (segment in path.split('/')) {
+                if (segment == "." || segment == "..") return true
+            }
+            return false
+        }
+
+        private fun canonicalOrNull(path: String): String? =
+            try {
+                File(path).canonicalPath
+            } catch (failure: Exception) {
+                null
+            }
     }
 }

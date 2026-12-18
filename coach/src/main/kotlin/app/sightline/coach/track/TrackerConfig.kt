@@ -10,10 +10,15 @@ package app.sightline.coach.track
  * behaviour they are trading away.
  *
  * @param highIou at or above this IoU the detection is unambiguously the same
- *   subject. 0.5 is the conventional detection/association threshold and, for a
- *   box-sized subject at 30fps, it tolerates roughly half a box of motion
- *   between frames - i.e. it survives a fast pan without restarting, which is
- *   exactly the case the tracker exists for.
+ *   subject. 0.5 is the conventional detection/association threshold. For two
+ *   equal boxes offset by `d`, `iou = (w - d)/(w + d)`, so 0.5 corresponds to
+ *   `d = w/3`: it tolerates a third of a box width of motion between frames -
+ *   10 % of frame width per frame for a 0.30-wide subject, i.e. 3 frame widths
+ *   per second at 30fps, which covers a fast pan without restarting. (An earlier
+ *   version of this comment said "half a box"; the arithmetic above is the
+ *   correct figure and the tests assert against it.) The threshold is only
+ *   meaningful because association scores against the last raw measurement as
+ *   well as the smoothed rect - see [TargetTracker].
  * @param lowIou below this IoU the detection is a different subject and the
  *   tracker restarts on it. 0.2 is far enough under [highIou] to give the
  *   hysteresis band real width: two people standing shoulder to shoulder
@@ -22,8 +27,12 @@ package app.sightline.coach.track
  * @param alpha EMA weight on the new measurement, in (0, 1]. 0.45 keeps the
  *   effective time constant near two frames: enough smoothing to halve the
  *   amplitude of detector jitter (steady-state gain is alpha / (2 - alpha) ~
- *   0.29 for alternating noise) while adding under 50ms of lag at 30fps, so a
- *   panning camera does not leave the box trailing behind the subject.
+ *   0.29 for alternating noise) while keeping the positional lag small. On a
+ *   subject moving at a constant `v` per frame the lag is `v(1 - alpha)/alpha`,
+ *   which at 0.45 is 1.22 v - about 2.4 % of frame width at a 2 %/frame pan,
+ *   under half the half-width of a typical subject box. The lag is why
+ *   association also scores against the raw measurement; it is not small enough
+ *   to ignore on its own.
  * @param maxCoastFrames how many consecutive frames the last rect may be held
  *   before the tracker admits loss. 5 frames is ~165ms at 30fps: long enough to
  *   cover the one-to-three frame dropouts a detector produces during motion

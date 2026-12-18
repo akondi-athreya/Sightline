@@ -63,10 +63,19 @@ data class TrackRect(
     /**
      * Intersection over union with [other], in 0..1.
      *
-     * Returns 0 when either rect is invalid rather than NaN: association runs
-     * this on every incoming detection, and a NaN leaking into a threshold
-     * comparison silently evaluates every `>=` as false, which would restart
-     * the tracker on every frame instead of coasting.
+     * Returns 0 when either rect is invalid, and 0 rather than NaN whenever the
+     * arithmetic stops being representable, because association runs this on
+     * every incoming detection and a NaN leaking into a threshold comparison
+     * silently evaluates every `>=` as false - which restarts the tracker on
+     * every frame instead of coasting.
+     *
+     * The finiteness checks are not decoration. `isValid()` only requires the
+     * edges to be finite, and `area` is `width * height` in [Float]: at
+     * coordinates around 1e19 the area overflows to `Infinity`, the union
+     * becomes `Inf + Inf - Inf = NaN`, and `coerceIn(0f, 1f)` passes NaN
+     * straight through. That is reachable from a detector that emits absurd
+     * coordinates, and it is the one input the contract above promised to
+     * handle.
      */
     fun iou(other: TrackRect): Float {
         if (!isValid() || !other.isValid()) return 0f
@@ -74,9 +83,11 @@ data class TrackRect(
         val overlapY = min(bottom, other.bottom) - max(top, other.top)
         if (overlapX <= 0f || overlapY <= 0f) return 0f
         val intersection = overlapX * overlapY
+        if (!intersection.isFinite()) return 0f
         val union = area + other.area - intersection
-        if (union <= 0f) return 0f
-        return (intersection / union).coerceIn(0f, 1f)
+        if (!union.isFinite() || union <= 0f) return 0f
+        val ratio = intersection / union
+        return if (ratio.isFinite()) ratio.coerceIn(0f, 1f) else 0f
     }
 
     /**
