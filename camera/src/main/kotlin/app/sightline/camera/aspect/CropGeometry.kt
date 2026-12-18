@@ -16,12 +16,19 @@ package app.sightline.camera.aspect
  *   up, and the leftover margin is split with a floor, so the crop is centred to
  *   within half a pixel. See [centerCrop].
  * - Rotation: a rotated frame has swapped dimensions, and the crop rect is
- *   returned in the coordinate frame of the *rotated* image. See [cropForRotation].
+ *   returned in the coordinate frame of the *rotated* image. Both
+ *   [cropForRotation] and [previewViewport] take the same `quarterTurns` and
+ *   therefore express their result in that same rotated frame; a caller that
+ *   passes the same turns to both gets a preview region and a capture crop that
+ *   describe the identical pixels. Passing turns to only one of them is the
+ *   mismatch this unit exists to prevent.
  *
  * Every function is total: degenerate input (zero or negative sizes) yields a
  * zero-area rect instead of throwing, because callers hit this routinely - a
  * view that has not been laid out yet reports 0x0, and a surface callback can
- * fire with a stale size after a rotation.
+ * fire with a stale size after a rotation. A source too small to represent the
+ * requested ratio at all is treated the same way: a documented empty rect, never
+ * a crop of the wrong shape.
  *
  * There are no Android framework imports here on purpose: this unit is compiled
  * and tested on the JVM, and the maths is the part that has to be provably right.
@@ -95,11 +102,22 @@ object CropGeometry {
      * - The result is still clamped to the source bounds, so the returned rect can
      *   never escape the frame even if a future rounding change overshoots.
      *
+     * MINIMUM SIZE, documented because it is a behaviour and not just a guard: a
+     * source whose short edge is smaller than the target's larger ratio unit has no
+     * rectangle of that shape at all. A 1x1 source has no 9:16 crop; deriving one
+     * would return a square labelled 9:16, which is worse than admitting there is
+     * nothing to show. Such a source yields the same zero-area rect as a 0x0 one.
+     * This is the case an unmeasured view hits, so it must be documented, not
+     * silently wrong.
+     *
      * @return a rect inside the source, or a zero-area rect if any input size is
-     *   zero or negative.
+     *   zero or negative, or too small to represent [target].
      */
     fun centerCrop(sourceWidth: Int, sourceHeight: Int, target: ShotAspect): IntRect {
         if (sourceWidth <= 0 || sourceHeight <= 0) {
+            return EMPTY_INT_RECT
+        }
+        if (!canRepresent(sourceWidth = sourceWidth, sourceHeight = sourceHeight, target = target)) {
             return EMPTY_INT_RECT
         }
 
@@ -159,14 +177,13 @@ object CropGeometry {
      *   maps to itself.
      *
      * @return a rect inside the rotated frame, or a zero-area rect for degenerate
-     *   sizes.
+     *   or too-small sizes.
      */
     fun cropForRotation(width: Int, height: Int, target: ShotAspect, quarterTurns: Int): IntRect {
         if (width <= 0 || height <= 0) {
             return EMPTY_INT_RECT
         }
-        val turns = ((quarterTurns % 4) + 4) % 4
-        return if (turns % 2 == 1) {
+        return if (normaliseTurns(quarterTurns) % 2 == 1) {
             centerCrop(sourceWidth = height, sourceHeight = width, target = target)
         } else {
             centerCrop(sourceWidth = width, sourceHeight = height, target = target)
@@ -177,19 +194,29 @@ object CropGeometry {
      * Returns the part of the source, in normalised 0..1 coordinates, that a
      * fill-scaled preview must show so that the preview matches the capture.
      *
-     * WHY this shape: the capture is [centerCrop] of the source to [target], so
-     * the preview has to show exactly that same region. Anything else reintroduces
-     * the "the photo does not match what I framed" bug - for example a preview that
-     * fills the view with the whole 4:3 sensor while the JPEG is a 4:5 centre crop
-     * silently loses the sides the user could see.
+     * WHY this shape: the capture is [cropForRotation] of the source to [target],
+     * so the preview has to show exactly that same region. Anything else
+     * reintroduces the "the photo does not match what I framed" bug - for example a
+     * preview that fills the view with the whole 4:3 sensor while the JPEG is a 4:5
+     * centre crop silently loses the sides the user could see.
      *
-     * The region is the centre crop expressed as fractions of the source, each axis
-     * normalised independently:
-     * `left = crop.left / sourceWidth`, `width = crop.width / sourceWidth`, and the
+     * ROTATION: [quarterTurns] must be the same value the caller passes to
+     * [cropForRotation], and the returned region is expressed in the *rotated*
+     * frame - the same frame the crop rect is in, and the same frame the caller
+     * rotates its preview texture into. Normalising against the rotated frame is
+     * what makes the two functions agree: an odd number of turns makes the capture
+     * crop the whole rotated frame, and this function then reports the whole
+     * region (0, 0, 1, 1). Normalising against the unrotated source instead is the
+     * bug this parameter fixes - it reported a region covering 56% of the width
+     * while the capture took 100% of it.
+     *
+     * The region is the centre crop expressed as fractions of the *rotated* frame,
+     * each axis normalised independently:
+     * `left = crop.left / frameWidth`, `width = crop.width / frameWidth`, and the
      * same on the vertical axis. Note the consequence: because the two axes use
      * different denominators, `FloatRect.width / FloatRect.height` is *not* the
-     * target ratio. The region is correct in source-pixel space, where
-     * `(width * sourceWidth) / (height * sourceHeight)` equals the target ratio.
+     * target ratio. The region is correct in rotated-pixel space, where
+     * `(width * frameWidth) / (height * frameHeight)` equals the target ratio.
      * That pixel-space test is the one to assert against.
      *
      * The view size is used only as a validity guard: a view that has not been
@@ -199,32 +226,64 @@ object CropGeometry {
      * differs from the target shape the caller must letterbox the region to fill
      * the view without cropping it further.
      *
+     * @param quarterTurns clockwise quarter turns applied to the source before the
+     *   crop, normalised modulo 4; 0 means "no rotation", which is the behaviour of
+     *   the previous signature.
      * @return a rect inside 0..1 on both axes, or a zero-area rect for degenerate
-     *   source or view sizes.
+     *   source or view sizes, or a source too small to represent [target].
      */
     fun previewViewport(
         sourceWidth: Int,
         sourceHeight: Int,
         target: ShotAspect,
         viewWidth: Int,
-        viewHeight: Int
+        viewHeight: Int,
+        quarterTurns: Int = 0
     ): FloatRect {
         if (sourceWidth <= 0 || sourceHeight <= 0 || viewWidth <= 0 || viewHeight <= 0) {
             return EMPTY_FLOAT_RECT
         }
 
-        val crop = centerCrop(sourceWidth = sourceWidth, sourceHeight = sourceHeight, target = target)
+        val turns = normaliseTurns(quarterTurns)
+        val frameWidth = if (turns % 2 == 1) sourceHeight else sourceWidth
+        val frameHeight = if (turns % 2 == 1) sourceWidth else sourceHeight
+
+        val crop = cropForRotation(
+            width = sourceWidth,
+            height = sourceHeight,
+            target = target,
+            quarterTurns = turns
+        )
         if (crop.isEmpty) {
             return EMPTY_FLOAT_RECT
         }
 
         return FloatRect(
-            left = crop.left.toFloat() / sourceWidth.toFloat(),
-            top = crop.top.toFloat() / sourceHeight.toFloat(),
-            width = crop.width.toFloat() / sourceWidth.toFloat(),
-            height = crop.height.toFloat() / sourceHeight.toFloat()
+            left = crop.left.toFloat() / frameWidth.toFloat(),
+            top = crop.top.toFloat() / frameHeight.toFloat(),
+            width = crop.width.toFloat() / frameWidth.toFloat(),
+            height = crop.height.toFloat() / frameHeight.toFloat()
         )
     }
+
+    /**
+     * True when a `sourceWidth` x `sourceHeight` frame contains at least one
+     * integer rectangle of [target]'s shape.
+     *
+     * The test is exact and device-independent: the short edge must be at least the
+     * larger of the target's two ratio units, because a ratio of 9:16 needs 16
+     * pixels of height before a single valid width exists. Anything smaller is a
+     * view that has not been laid out (or a nonsense size), not a frame we should
+     * pretend to crop.
+     */
+    private fun canRepresent(sourceWidth: Int, sourceHeight: Int, target: ShotAspect): Boolean {
+        val shortEdge = minOf(sourceWidth, sourceHeight)
+        val largestUnit = maxOf(target.widthRatio, target.heightRatio)
+        return shortEdge >= largestUnit
+    }
+
+    /** Normalises any turn count into 0..3, so -1 means 3 and 5 means 1. */
+    private fun normaliseTurns(quarterTurns: Int): Int = ((quarterTurns % 4) + 4) % 4
 
     /**
      * Returns `value * numerator / denominator` rounded to the nearest integer,

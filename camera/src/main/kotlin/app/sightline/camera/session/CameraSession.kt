@@ -19,15 +19,18 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import app.sightline.camera.capabilities.CameraCapabilities
 import app.sightline.camera.probe.CameraProbe
 import app.sightline.camera.probe.LensCapabilities
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executor
 import kotlin.coroutines.resume
@@ -48,14 +51,33 @@ import kotlin.coroutines.resumeWithException
  * would fight CameraX for the camera and produce "camera in use" errors. What it does add is a
  * full teardown on ON_DESTROY, which CameraX does not do for us.
  *
- * Threading: every CameraX call that touches the binding or the hardware is executed on the main
- * executor, because CameraX requires it; callers may call these methods from any dispatcher.
- * Suspending methods hop onto the main thread instead of blocking it.
+ * Threading:
+ *  - Every call that touches the binding, the hardware, the [LifecycleOwner]'s observer list or the
+ *    display listener is executed on the main thread. That is a CameraX requirement for the binding
+ *    and a `LifecycleRegistry` requirement for observer add/remove.
+ *  - [start], [switchLens], [setLensFacing] and [setZoomRatio] may be called from any dispatcher;
+ *    they suspend and hop onto the main thread instead of blocking it. The camera2 probe and the
+ *    JPEG work stay off the main thread ([Dispatchers.IO]).
+ *  - [stop] may be called from any thread, including a background coroutine cleaning up. Its state
+ *    changes happen synchronously on the calling thread under [stateLock], and the CameraX teardown
+ *    (unbind, observer removal, display-listener unregistration) is marshalled onto the main thread:
+ *    executed inline when the caller is already on it, posted otherwise. It never throws
+ *    `IllegalStateException` for being off the main thread.
+ *
+ * Concurrency model: every mutable field is either `@Volatile` or guarded by [stateLock], so a UI
+ * read on any thread sees a whole value rather than a half-published one. Transitions ([start],
+ * [switchLens]) are mutually exclusive through [transitionInFlight], and every teardown bumps
+ * [generation]. A transition captures the generation it started under and re-checks it after every
+ * suspension point; a mismatch means a teardown happened in the meantime, and the transition
+ * releases whatever it obtained instead of publishing it. That is what stops a destroyed screen from
+ * holding the camera: ON_DESTROY bumps the generation, so an in-flight [start] can no longer re-bind
+ * or re-arm the session.
  *
  * Known limitation, stated openly: [stop] cannot shut down the main executor. That executor is the
  * process main looper, owned by the platform and shared with the rest of the app; shutting it down
  * would kill the UI. What [stop] does release is the camera binding, the provider, the use cases and
- * every reference that keeps the sensor open, and it cancels the pending work it owns.
+ * every reference that keeps the sensor open, and it cancels the pending work it owns by
+ * invalidating the generation.
  */
 class CameraSession(
     private val context: Context,
@@ -68,6 +90,12 @@ class CameraSession(
     private val displayManager: DisplayManager? = context.getSystemService(DisplayManager::class.java)
     private val displayHandler: Handler = Handler(Looper.getMainLooper())
 
+    /**
+     * Guards [generation] and [transitionInFlight], and is the publication barrier for the group of
+     * fields written by [teardown]: a reader that takes this lock never sees half a teardown.
+     */
+    private val stateLock: Any = Any()
+
     private val mutableCapabilities = MutableStateFlow<CameraCapabilities?>(null)
 
     /**
@@ -77,9 +105,16 @@ class CameraSession(
      */
     val capabilities: StateFlow<CameraCapabilities?> = mutableCapabilities.asStateFlow()
 
+    @Volatile
     private var cameraProvider: ProcessCameraProvider? = null
+
+    @Volatile
     private var boundCamera: Camera? = null
+
+    @Volatile
     private var previewUseCase: Preview? = null
+
+    @Volatile
     private var imageCaptureUseCase: ImageCapture? = null
 
     @Volatile
@@ -88,6 +123,31 @@ class CameraSession(
     @Volatile
     private var running: Boolean = false
 
+    /** Set once and never cleared: the host has been destroyed for good. */
+    @Volatile
+    private var destroyed: Boolean = false
+
+    /**
+     * Probe result, cached for the lifetime of this session.
+     *
+     * Enumerating camera2 characteristics for every lens is expensive (tens of milliseconds and
+     * several binder round trips on a multi-lens device) and the answer cannot change while the
+     * process lives, so it is resolved once on [Dispatchers.IO] and reused by every rebind and lens
+     * switch.
+     */
+    @Volatile
+    private var cachedLenses: List<LensCapabilities>? = null
+
+    /** Bumped by every teardown; a transition that sees a different value must abort. */
+    private var generation: Long = 0L
+
+    /** True while [start] or [setLensFacing] is in flight. Guarded by [stateLock]. */
+    private var transitionInFlight: Boolean = false
+
+    /**
+     * Main-thread confined, which is what makes the check-then-set in [registerDisplayListener]
+     * atomic: the display listener is registered and unregistered only from main.
+     */
     private var displayListenerRegistered: Boolean = false
 
     /** Lens currently requested; may differ from the bound lens while a switch is in flight. */
@@ -102,7 +162,9 @@ class CameraSession(
      * The bound capture use case, or null while stopped.
      *
      * Handed to [CaptureController] through a provider lambda so a capture always uses the use case
-     * that is bound at that moment rather than one captured at construction time.
+     * that is bound at that moment rather than one captured at construction time. Every field this
+     * getter reads is `@Volatile`, so a caller on any thread sees either a fully published use case
+     * or null - never a stale non-null reference from a binding that has since been torn down.
      */
     val imageCapture: ImageCapture?
         get() = imageCaptureUseCase
@@ -124,6 +186,11 @@ class CameraSession(
         override fun onDestroy(owner: LifecycleOwner) {
             // The host is going away for good: release the sensor now instead of waiting for GC,
             // otherwise a recreated activity can find the camera still held by the old instance.
+            // `destroyed` is set first so that a start() suspended in obtainCameraProvider or in the
+            // probe sees it on resume and releases what it obtained instead of re-binding. Without
+            // that flag the re-bind would re-add this observer to an already-DESTROYED registry,
+            // which dispatches nothing, and the sensor would be held until process death.
+            destroyed = true
             stop()
         }
     }
@@ -141,6 +208,13 @@ class CameraSession(
             // Rotation (or size) changed. Both use cases must be told, otherwise CameraX keeps
             // writing JPEGs oriented for the rotation that was current when they were bound, which
             // is the single most common cause of sideways photos.
+            //
+            // Only the display this viewfinder is actually attached to matters: an external monitor
+            // being rotated is not our rotation, and recomputing for it would be churn on a
+            // perfectly good binding. Delivered on the main looper, so reading previewView.display
+            // here is legal.
+            val viewDisplay = previewView.display ?: return
+            if (viewDisplay.displayId != displayId) return
             applyTargetRotation()
         }
     }
@@ -151,75 +225,45 @@ class CameraSession(
      * Suspends until the provider is ready and the binding is in place, because callers (and the
      * UI) need [capabilities] to be resolved before they render controls. Failures are logged and
      * leave [capabilities] null rather than throwing: a camera that cannot open is a state the
-     * screen must survive, not an exception it must catch. Calling it twice is a no-op.
+     * screen must survive, not an exception it must catch.
+     *
+     * Calling it twice is a no-op: the second call returns immediately whether the first is still in
+     * flight (the transition guard) or has completed ([isRunning]). Calling it on a session whose
+     * host has been destroyed is a no-op too, and so is a call that resumes after the host was
+     * destroyed mid-suspension - it releases whatever it obtained instead of binding.
      */
     suspend fun start() {
-        if (running) return
-
-        val existingProvider = cameraProvider
-        val provider = if (existingProvider != null) {
-            existingProvider
-        } else {
-            try {
-                obtainCameraProvider()
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (throwable: Throwable) {
-                Log.w(TAG, "Could not obtain the CameraX provider", throwable)
-                return
-            }
+        val attempt = tryBeginTransition(forStart = true) ?: return
+        try {
+            bindLocked(attempt)
+        } finally {
+            endTransition()
         }
-        cameraProvider = provider
-
-        val bound = try {
-            bindUseCases(provider)
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (throwable: Throwable) {
-            Log.w(TAG, "Could not bind the camera use cases", throwable)
-            false
-        }
-        if (!bound) return
-
-        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
-        registerDisplayListener()
-        running = true
     }
 
     /**
      * Releases the camera and everything this instance holds.
      *
-     * Idempotent and safe to call from any thread: the unbind is posted to the main executor, so the
-     * sensor is released even when the caller is a background coroutine cleaning up.
+     * Idempotent and safe to call from any thread. The state this instance publishes is cleared
+     * synchronously on the calling thread, and the CameraX teardown - unbind, display-listener
+     * unregistration, lifecycle-observer removal - is marshalled onto the main thread, executing
+     * inline when the caller is already there and posting otherwise. Nothing can bind again in the
+     * window before the posted teardown runs, because the generation has already been bumped, so
+     * any in-flight [start] or [setLensFacing] aborts on its next check.
      */
     fun stop() {
-        running = false
-        unregisterDisplayListener()
-        lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
-
-        val provider = cameraProvider
-        cameraProvider = null
-        boundCamera = null
-        previewUseCase = null
-        imageCaptureUseCase = null
-        mutableCapabilities.value = null
-
-        if (provider != null) {
-            mainExecutor.execute {
-                try {
-                    provider.unbindAll()
-                } catch (throwable: Throwable) {
-                    Log.w(TAG, "Could not unbind the CameraX use cases", throwable)
-                }
-            }
-        }
+        teardown()
     }
 
     /**
      * Switches between the front and back lens.
      *
-     * Returns false when the requested lens does not exist or cannot be bound, in which case the
-     * previous lens stays in use. A device with only one camera is the normal case, not an error.
+     * Returns false when the requested lens does not exist or cannot be bound. On failure the
+     * session is left in a clean, fully stopped state: the use cases, the bound camera and the
+     * provider are released, [capabilities] is null and [isRunning] is false, so the caller must
+     * call [start] again. The previously bound lens is *not* still in use - a failed rebind has
+     * already unbound it, and pretending otherwise is what leaves a shutter button that always
+     * fails. A device with only one camera is the normal case, not an error.
      */
     suspend fun switchLens(): Boolean {
         val next = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
@@ -236,29 +280,35 @@ class CameraSession(
      *
      * Rebinding rather than using `CameraControl`'s zoom-only tricks keeps preview and capture in
      * sync and re-resolves [capabilities] for the new lens, which is the point of exposing them.
+     *
+     * Returns false when the session is not running, when [facing] is not one of the two supported
+     * constants, or when the rebind fails - in which case the session is left fully stopped, exactly
+     * as [switchLens] documents. When the requested lens is already bound and running this is a
+     * no-op that returns true.
      */
     suspend fun setLensFacing(facing: Int): Boolean {
-        if (facing == lensFacing && running) return true
-
-        val provider = cameraProvider ?: return false
-        val previous = lensFacing
-        lensFacing = facing
-
-        val bound = try {
-            bindUseCases(provider)
-        } catch (cancellation: CancellationException) {
-            lensFacing = previous
-            throw cancellation
-        } catch (throwable: Throwable) {
-            Log.w(TAG, "Could not switch to lens facing $facing", throwable)
-            false
-        }
-
-        if (!bound) {
-            lensFacing = previous
+        if (facing != CameraSelector.LENS_FACING_BACK && facing != CameraSelector.LENS_FACING_FRONT) {
+            Log.w(TAG, "Rejected lens facing $facing: only LENS_FACING_BACK and LENS_FACING_FRONT are supported")
             return false
         }
-        return true
+        if (facing == lensFacing && running) return true
+
+        val previous = lensFacing
+        val attempt = tryBeginTransition(forStart = false) ?: return false
+        try {
+            lensFacing = facing
+            if (bindLocked(attempt)) return true
+
+            // The failed rebind has already unbound and cleared everything (bindLocked resets to a
+            // stopped state). Restore the lens preference so a later start() retries the lens that
+            // was working, rather than the one that just failed.
+            synchronized(stateLock) {
+                if (!destroyed) lensFacing = previous
+            }
+            return false
+        } finally {
+            endTransition()
+        }
     }
 
     /**
@@ -290,52 +340,155 @@ class CameraSession(
         }
     }
 
-    /** Resolves the provider off the main thread, then hops back to build use cases. */
-    private suspend fun obtainCameraProvider(): ProcessCameraProvider =
-        suspendCancellableCoroutine { continuation ->
-            val future = ProcessCameraProvider.getInstance(context)
-            future.addListener(
-                {
-                    try {
-                        continuation.resume(future.get())
-                    } catch (cancellation: CancellationException) {
-                        continuation.resumeWithException(cancellation)
-                    } catch (execution: ExecutionException) {
-                        continuation.resumeWithException(execution.cause ?: execution)
-                    } catch (interruption: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        continuation.resumeWithException(interruption)
-                    }
-                },
-                mainExecutor,
-            )
+    /**
+     * Claims the transition slot, or returns null when this call must not proceed.
+     *
+     * Refused when the host is destroyed and when another transition is in flight - that second
+     * check is what makes concurrent [start] calls, concurrent lens switches and a [stop]/[start]
+     * race impossible rather than merely unlikely. The returned value is the generation the caller
+     * must still hold at every later check; see [isCurrent].
+     *
+     * @param forStart true for [start], which is a no-op while the session is already running; false
+     *   for a lens switch, which is refused while the session is *not* running because there is no
+     *   binding to switch.
+     */
+    private fun tryBeginTransition(forStart: Boolean): Long? = synchronized(stateLock) {
+        if (destroyed || transitionInFlight) return null
+        if (forStart && running) return null
+        if (!forStart && !running) return null
+        transitionInFlight = true
+        generation
+    }
+
+    private fun endTransition() {
+        synchronized(stateLock) { transitionInFlight = false }
+    }
+
+    /** True when no teardown has happened since [attempt] was captured and the host is alive. */
+    private fun isCurrent(attempt: Long): Boolean = synchronized(stateLock) {
+        !destroyed && generation == attempt
+    }
+
+    /**
+     * Obtains the provider if needed, binds the use cases and arms the session.
+     *
+     * The caller must hold the transition slot for [attempt]. Every suspension point is followed by
+     * an [isCurrent] check: if a teardown intervened, this returns false having released whatever it
+     * obtained, so a destroyed screen cannot end up holding the camera.
+     */
+    private suspend fun bindLocked(attempt: Long): Boolean {
+        if (!isCurrent(attempt)) return false
+
+        val existing = cameraProvider
+        val provider = existing ?: try {
+            obtainCameraProvider()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Log.w(TAG, "Could not obtain the CameraX provider", throwable)
+            return false
         }
+
+        // Suspension point 1 (obtainCameraProvider). A stop() or ON_DESTROY may have run while we
+        // were waiting for the provider future.
+        if (!isCurrent(attempt)) {
+            // Only release a provider we just acquired; the cached one is still owned by whoever
+            // is binding now.
+            if (existing == null) releaseProviderBinding(provider)
+            return false
+        }
+        cameraProvider = provider
+
+        when (bindUseCases(provider, attempt)) {
+            BindResult.BOUND -> Unit
+            BindResult.ABORTED -> return false
+            BindResult.OWNER_GONE -> {
+                // The host died before we could bind to it. Record that permanently so no later
+                // call tries again, and give the provider back.
+                destroyed = true
+                teardown(providerToRelease = provider)
+                return false
+            }
+            BindResult.FAILED -> {
+                teardown(providerToRelease = provider)
+                return false
+            }
+        }
+
+        return try {
+            armAndPublish(provider, attempt)
+        } catch (cancellation: CancellationException) {
+            // Cancelled between the bind and the arming: without this the use cases would stay
+            // bound with no observer to ever tear them down.
+            teardown(providerToRelease = provider)
+            throw cancellation
+        }
+    }
+
+    /**
+     * Adds the lifecycle observer, registers the display listener and publishes [running].
+     *
+     * Everything here happens after a successful bind, so any failure or cancellation must be
+     * compensated by the caller, which is why this returns a plain Boolean and leaves the releasing
+     * to [bindLocked].
+     */
+    private suspend fun armAndPublish(provider: ProcessCameraProvider, attempt: Long): Boolean {
+        val armed = onMainThread {
+            if (lifecycleOwner.lifecycle.currentState == Lifecycle.State.DESTROYED) {
+                ArmResult.OWNER_DESTROYED
+            } else {
+                lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
+                registerDisplayListener()
+                ArmResult.ARMED
+            }
+        }
+        if (armed == ArmResult.OWNER_DESTROYED) {
+            // The host is already gone, so no ON_DESTROY will ever reach the observer we just
+            // declined to add. Treat this as the destruction it is.
+            destroyed = true
+            teardown(providerToRelease = provider)
+            return false
+        }
+
+        // Final publication. ON_DESTROY can fire between addObserver and here (it dispatches on the
+        // main thread, which we are not on), so the flag is only raised while holding the lock that
+        // the teardown path bumps.
+        val active = synchronized(stateLock) {
+            if (!destroyed && generation == attempt) {
+                running = true
+                true
+            } else {
+                false
+            }
+        }
+        if (!active) {
+            releaseProviderBinding(provider)
+            return false
+        }
+        return true
+    }
 
     /**
      * Builds and binds the use cases for [lensFacing], then resolves capabilities.
      *
      * Unbinding first is intentional: rebinding with a different selector while use cases are still
-     * attached leaves the old camera open on some devices. Everything here runs on the main thread
-     * because CameraX requires it.
+     * attached leaves the old camera open on some devices.
+     *
+     * Returns [BindResult.FAILED] when the lens cannot be bound - in which case the caller tears the
+     * whole session down, because a partially applied binding is worse than no binding - and
+     * [BindResult.ABORTED] when a teardown intervened, in which case this function has already
+     * released the binding it made. A [CancellationException] at either suspension point is also
+     * compensated here before it propagates, so every `bindToLifecycle` has a matching unbind on
+     * every exit path, including cancellation.
      */
-    private suspend fun bindUseCases(provider: ProcessCameraProvider): Boolean {
+    private suspend fun bindUseCases(provider: ProcessCameraProvider, attempt: Long): BindResult {
+        val facing = lensFacing
         val selector = try {
-            CameraSelector.Builder().requireLensFacing(lensFacing).build()
+            CameraSelector.Builder().requireLensFacing(facing).build()
         } catch (illegalArgument: IllegalArgumentException) {
-            Log.w(TAG, "Invalid camera selector for lens facing $lensFacing", illegalArgument)
-            return false
+            Log.w(TAG, "Invalid camera selector for lens facing $facing", illegalArgument)
+            return BindResult.FAILED
         }
-
-        val available = try {
-            provider.hasCamera(selector)
-        } catch (cameraInfoUnavailable: CameraInfoUnavailableException) {
-            Log.w(TAG, "Camera info unavailable for lens facing $lensFacing", cameraInfoUnavailable)
-            false
-        } catch (illegalArgument: IllegalArgumentException) {
-            Log.w(TAG, "Camera selector rejected for lens facing $lensFacing", illegalArgument)
-            false
-        }
-        if (!available) return false
 
         val preview = Preview.Builder().build()
         val imageCapture = ImageCapture.Builder()
@@ -343,48 +496,151 @@ class CameraSession(
             .build()
         preview.setSurfaceProvider(previewView.surfaceProvider)
 
-        val camera = try {
-            onMainThread {
-                provider.unbindAll()
-                provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
-            }
+        val mainBind = try {
+            onMainThread { bindOnMainThread(provider, selector, preview, imageCapture) }
         } catch (cancellation: CancellationException) {
+            // Cancelled at the bind hop. The bind may already have run on the main thread even
+            // though this coroutine will never see its result (resuming a cancelled continuation is
+            // a no-op), so the binding has to be given back here - otherwise the sensor stays open
+            // with no owner and no observer to close it.
+            teardown(providerToRelease = provider)
             throw cancellation
         } catch (illegalArgument: IllegalArgumentException) {
             Log.w(TAG, "Could not bind the camera to the lifecycle", illegalArgument)
-            return false
+            return BindResult.FAILED
         } catch (illegalState: IllegalStateException) {
             Log.w(TAG, "CameraX rejected the binding because it is already in use", illegalState)
-            return false
+            return BindResult.FAILED
         }
 
-        previewUseCase = preview
-        imageCaptureUseCase = imageCapture
-        boundCamera = camera
+        if (mainBind.ownerDestroyed) return BindResult.OWNER_GONE
+        val camera = mainBind.camera ?: return BindResult.FAILED
 
-        applyTargetRotation()
-        mutableCapabilities.value = resolveCapabilities(camera.cameraInfo)
-        return true
+        // The bind itself is synchronous on main, but a teardown could have been queued behind it.
+        if (!isCurrent(attempt)) {
+            releaseProviderBinding(provider)
+            return BindResult.ABORTED
+        }
+
+        val resolved = try {
+            resolveCapabilities(camera.cameraInfo, mainBind.exposureSteps)
+        } catch (cancellation: CancellationException) {
+            // Cancelled while the probe was running: the binding exists but nobody will ever arm it,
+            // so give it back instead of leaving the sensor held by a caller that has gone away.
+            teardown(providerToRelease = provider)
+            throw cancellation
+        }
+
+        // Suspension point 2 (the probe runs on Dispatchers.IO).
+        if (!isCurrent(attempt)) {
+            releaseProviderBinding(provider)
+            return BindResult.ABORTED
+        }
+
+        val published = synchronized(stateLock) {
+            if (destroyed || generation != attempt) {
+                false
+            } else {
+                previewUseCase = preview
+                imageCaptureUseCase = imageCapture
+                boundCamera = camera
+                // Published inside the lock so a concurrent stop() cannot leave a stale non-null
+                // capability set behind a cleared binding.
+                mutableCapabilities.value = resolved
+                true
+            }
+        }
+        if (!published) {
+            releaseProviderBinding(provider)
+            return BindResult.ABORTED
+        }
+        return BindResult.BOUND
+    }
+
+    /**
+     * The part of the bind that must run on the main thread: the capability query, the rotation
+     * assignment and the bind itself.
+     *
+     * Target rotation is assigned inline, before [ProcessCameraProvider.bindToLifecycle], rather
+     * than posted afterwards. Posting left a window in which [start] had returned and the use cases
+     * still carried their default `Surface.ROTATION_0`, so the first capture after a bind was
+     * written sideways - the exact bug this class claims to prevent. Because the use-case fields are
+     * published only after this returns, a caller can never obtain a use case whose rotation has not
+     * been set yet.
+     *
+     * The display is read here, on the main thread, because `View.getDisplay()` is a main-thread
+     * API.
+     */
+    private fun bindOnMainThread(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        preview: Preview,
+        imageCapture: ImageCapture,
+    ): MainBind {
+        // Refuse before touching the binding: bindToLifecycle on a DESTROYED owner throws, and a
+        // bind that throws after unbindAll has already run would leave the previous lens dead.
+        if (lifecycleOwner.lifecycle.currentState == Lifecycle.State.DESTROYED) {
+            return MainBind(camera = null, exposureSteps = null, ownerDestroyed = true)
+        }
+        if (!hasCamera(provider, selector)) {
+            return MainBind(camera = null, exposureSteps = null, ownerDestroyed = false)
+        }
+
+        val rotation = currentDisplayRotation()
+        preview.targetRotation = rotation
+        imageCapture.targetRotation = rotation
+
+        provider.unbindAll()
+        val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
+        return MainBind(
+            camera = camera,
+            exposureSteps = exposureCompensationSteps(camera.cameraInfo),
+            ownerDestroyed = false,
+        )
+    }
+
+    private fun hasCamera(provider: ProcessCameraProvider, selector: CameraSelector): Boolean = try {
+        provider.hasCamera(selector)
+    } catch (cameraInfoUnavailable: CameraInfoUnavailableException) {
+        Log.w(TAG, "Camera info unavailable for lens facing $lensFacing", cameraInfoUnavailable)
+        false
+    } catch (illegalArgument: IllegalArgumentException) {
+        Log.w(TAG, "Camera selector rejected for lens facing $lensFacing", illegalArgument)
+        false
+    }
+
+    /**
+     * Reads exposure-compensation support off the bound camera, for [CameraCapabilities.canSetEv].
+     *
+     * This is the refinement the capabilities doc used to promise without it existing: the probe
+     * carries no EV field, so the only honest source is CameraX's `ExposureState` for the camera we
+     * actually bound. Called on the main thread, right after the bind.
+     */
+    private fun exposureCompensationSteps(cameraInfo: CameraInfo): IntRange? {
+        val exposureState = cameraInfo.exposureState
+        if (!exposureState.isExposureCompensationSupported) return null
+        val range = exposureState.exposureCompensationRange
+        if (range.lower > range.upper) return null
+        return range.lower..range.upper
     }
 
     /**
      * Turns the probe report into UI permissions for the lens that just bound.
      *
      * The probe is the only source of RAW/manual/hardware-level truth we have, and it reads camera
-     * characteristics for every lens, so it is called once per bind and matched by camera id first.
-     * When the id is unavailable (non-camera2 backend) we fall back to matching the facing name,
-     * because a missing capability report must degrade to "no pro controls", never to a crash.
+     * characteristics for every lens, so it is resolved once per session on [Dispatchers.IO] (see
+     * [probeLenses]) and matched by camera id first. When the id is unavailable (non-camera2
+     * backend) we fall back to matching the facing name, because a missing capability report must
+     * degrade to "no pro controls", never to a crash.
+     *
+     * Suspends on the probe, so the caller must re-check its generation afterwards.
      */
     @OptIn(ExperimentalCamera2Interop::class)
-    private fun resolveCapabilities(cameraInfo: CameraInfo): CameraCapabilities? {
-        val report = try {
-            CameraProbe.probe(context)
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (throwable: Throwable) {
-            Log.w(TAG, "Camera probe failed; capability gating falls back to no pro controls", throwable)
-            return null
-        }
+    private suspend fun resolveCapabilities(
+        cameraInfo: CameraInfo,
+        exposureSteps: IntRange?,
+    ): CameraCapabilities? {
+        val lenses = probeLenses() ?: return null
 
         val cameraId = try {
             Camera2CameraInfo.from(cameraInfo).cameraId
@@ -393,19 +649,42 @@ class CameraSession(
             null
         }
 
-        val lens = selectLens(report.lenses, cameraId)
+        val lens = selectLens(lenses, cameraId)
         if (lens == null) {
             Log.w(TAG, "No probe record matched the bound lens; pro controls stay hidden")
             return null
         }
-        return CameraCapabilities.from(lens)
+        return CameraCapabilities.from(lens).withExposureCompensation(exposureSteps)
+    }
+
+    /**
+     * The probe result for this session, computed once on [Dispatchers.IO] and cached.
+     *
+     * Camera2 enumeration walks the characteristics of every lens and is far too slow to run on the
+     * main thread on every bind, which is what the previous caller-dispatcher version did. Returns
+     * null when the probe fails, which every gate downstream treats as "no pro controls".
+     */
+    private suspend fun probeLenses(): List<LensCapabilities>? {
+        cachedLenses?.let { return it }
+        return try {
+            val lenses = withContext(Dispatchers.IO) { CameraProbe.probe(context).lenses }
+            cachedLenses = lenses
+            lenses
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Log.w(TAG, "Camera probe failed; capability gating falls back to no pro controls", throwable)
+            null
+        }
     }
 
     /**
      * Picks the probe record for the bound lens.
      *
      * Camera id is the reliable key. The facing string is only a fallback, matched case-insensitively
-     * and by substring so that "BACK", "back" and "LENS_FACING_BACK" all resolve.
+     * and by substring so that "BACK", "back" and "LENS_FACING_BACK" all resolve. Note that this is
+     * an *identifier* match, not a capability gate: no permission in this app is decided by
+     * substring-matching a capability name.
      */
     private fun selectLens(lenses: List<LensCapabilities>, cameraId: String?): LensCapabilities? {
         if (cameraId != null) {
@@ -423,17 +702,19 @@ class CameraSession(
      * orientation and the actual pixel buffer match what the user saw. They are set together, on
      * every rotation change, because setting only one is what produces photos that look right in the
      * viewfinder and wrong in the gallery.
+     *
+     * Assigns inline and must be called on the main thread (the display listener runs on the main
+     * looper, and the bind path calls the same code inside a main-thread block), so there is no
+     * window in which a use case carries a rotation from a previous configuration.
      */
     private fun applyTargetRotation() {
         val rotation = currentDisplayRotation()
-        mainExecutor.execute {
-            previewUseCase?.targetRotation = rotation
-            imageCaptureUseCase?.targetRotation = rotation
-        }
+        previewUseCase?.targetRotation = rotation
+        imageCaptureUseCase?.targetRotation = rotation
     }
 
     /**
-     * Rotation of the display the preview is attached to.
+     * Rotation of the display the preview is attached to. Call only from the main thread.
      *
      * Read from the view rather than from a WindowManager default display, so a viewfinder inside a
      * multi-window or external display reports its own rotation. Falls back to the natural
@@ -446,6 +727,13 @@ class CameraSession(
 
     private fun currentZoomState(): ZoomState? = boundCamera?.cameraInfo?.zoomState?.value
 
+    /**
+     * Registers the display listener if it is not registered already.
+     *
+     * Main thread only, which is what makes the flag check atomic: every caller runs on the main
+     * looper (the bind path inside a main-thread block), so two registrations cannot interleave and
+     * a single unregistration always matches.
+     */
     private fun registerDisplayListener() {
         if (displayListenerRegistered) return
         val manager = displayManager
@@ -457,6 +745,7 @@ class CameraSession(
         displayListenerRegistered = true
     }
 
+    /** Main thread only; see [registerDisplayListener]. Idempotent. */
     private fun unregisterDisplayListener() {
         if (!displayListenerRegistered) return
         displayManager?.unregisterDisplayListener(displayListener)
@@ -464,22 +753,131 @@ class CameraSession(
     }
 
     /**
+     * Clears every published field and releases the binding.
+     *
+     * The field clearing happens on the calling thread under [stateLock] and the CameraX teardown is
+     * marshalled to the main thread, so this is the one place a teardown can start from and it is
+     * safe from any thread. Bumping [generation] invalidates any transition in flight.
+     *
+     * @param providerToRelease a provider the caller obtained itself and must give back, or null to
+     *   release whatever this session currently holds.
+     */
+    private fun teardown(providerToRelease: ProcessCameraProvider? = null) {
+        val provider = synchronized(stateLock) {
+            generation++
+            running = false
+            val held = cameraProvider
+            cameraProvider = null
+            boundCamera = null
+            previewUseCase = null
+            imageCaptureUseCase = null
+            mutableCapabilities.value = null
+            providerToRelease ?: held
+        }
+        releaseProviderBinding(provider)
+    }
+
+    /** Unbinds on the main thread and disarms the observer and the display listener. */
+    private fun releaseProviderBinding(provider: ProcessCameraProvider?) {
+        runOnMain {
+            if (provider != null) {
+                try {
+                    provider.unbindAll()
+                } catch (throwable: Throwable) {
+                    Log.w(TAG, "Could not unbind the CameraX use cases", throwable)
+                }
+            }
+            unregisterDisplayListener()
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
+        }
+    }
+
+    /**
+     * Runs [action] on the main thread: inline when the caller is already there, otherwise posted.
+     *
+     * Both `LifecycleRegistry.addObserver`/`removeObserver` and the display listener registration
+     * enforce the main thread, so every call site goes through here rather than assuming the caller
+     * is on it.
+     */
+    private fun runOnMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainExecutor.execute(action)
+        }
+    }
+
+    /**
+     * Resolves the provider, then hops back to the main thread to build use cases.
+     *
+     * The future is resolved on the main executor, and the continuation is only resumed while it is
+     * still active, so a cancelled [start] does not resurrect itself when the provider future lands.
+     */
+    private suspend fun obtainCameraProvider(): ProcessCameraProvider =
+        suspendCancellableCoroutine { continuation ->
+            val future = ProcessCameraProvider.getInstance(context)
+            future.addListener(
+                {
+                    if (continuation.isActive) {
+                        try {
+                            continuation.resume(future.get())
+                        } catch (cancellation: CancellationException) {
+                            continuation.resumeWithException(cancellation)
+                        } catch (execution: ExecutionException) {
+                            continuation.resumeWithException(execution.cause ?: execution)
+                        } catch (interruption: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            continuation.resumeWithException(interruption)
+                        }
+                    }
+                },
+                mainExecutor,
+            )
+        }
+
+    /**
      * Runs a CameraX call on the main executor.
      *
      * CameraX asserts main-thread access for binding, unbinding and hardware control, while our
      * callers are often coroutines on a background dispatcher. Hopping through the executor keeps
      * that contract without pulling in a main dispatcher dependency.
+     *
+     * If the calling coroutine is cancelled while the action is queued, the action is *not* run: a
+     * queued `bindToLifecycle` that executes after its caller gave up would leave a binding nobody
+     * owns. Its failure is logged instead of being thrown at a cancelled continuation.
      */
     private suspend fun <T> onMainThread(action: () -> T): T =
         suspendCancellableCoroutine { continuation ->
             mainExecutor.execute {
+                if (!continuation.isActive) return@execute
                 try {
-                    continuation.resume(action())
+                    val value = action()
+                    if (continuation.isActive) continuation.resume(value)
                 } catch (throwable: Throwable) {
-                    continuation.resumeWithException(throwable)
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(throwable)
+                    } else {
+                        Log.w(TAG, "A CameraX call failed after its caller was cancelled", throwable)
+                    }
                 }
             }
         }
+
+    /** Result of the main-thread half of a bind. */
+    private data class MainBind(
+        val camera: Camera?,
+        val exposureSteps: IntRange?,
+        val ownerDestroyed: Boolean,
+    )
+
+    /** Whether the session could be armed after binding. */
+    private enum class ArmResult { ARMED, OWNER_DESTROYED }
+
+    /**
+     * Outcome of a bind attempt. The caller tears down on [FAILED], does nothing on [ABORTED]
+     * (already released), and marks itself destroyed on [OWNER_GONE].
+     */
+    private enum class BindResult { BOUND, FAILED, ABORTED, OWNER_GONE }
 
     private companion object {
         const val TAG = "CameraSession"

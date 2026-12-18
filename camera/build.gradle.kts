@@ -5,6 +5,7 @@ plugins {
 }
 
 android {
+    testOptions { unitTests.all { it.useJUnitPlatform() } }
     namespace = "app.sightline.camera"
     compileSdk = 36
     defaultConfig { minSdk = 26 }
@@ -31,6 +32,8 @@ dependencies {
     debugImplementation(libs.compose.ui.tooling)
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
+    testImplementation(libs.junit.jupiter)
+    testRuntimeOnly(libs.junit.vintage)
 }
 
 kotlin {

@@ -49,8 +49,8 @@ class CameraCapabilitiesTest {
         focalLengthsMm = focalLengthsMm,
         sensorOrientation = sensorOrientation,
         flashAvailable = flashAvailable,
-        maxJpegWidth = maxJpegWidth,
-        maxJpegHeight = maxJpegHeight,
+        jpegWidth = maxJpegWidth,
+        jpegHeight = maxJpegHeight,
     )
 
     @Test
@@ -187,7 +187,7 @@ class CameraCapabilitiesTest {
 
     @Test
     fun aspectRatiosFollowSensorGeometry() {
-        val fourByThreeSensor = CameraCapabilities.from(lens(maxJpegWidth = 4032, maxJpegHeight = 3024))
+        val fourByThreeSensor = CameraCapabilities.from(lens(jpegWidth = 4032, jpegHeight = 3024))
         assertEquals(
             listOf(
                 CaptureAspectRatio.RATIO_4_3,
@@ -198,13 +198,13 @@ class CameraCapabilitiesTest {
         )
 
         // A small 4:3 sensor can still crop to 4:3 and to 1:1, but a 16:9 crop would be 360 px tall.
-        val smallSensor = CameraCapabilities.from(lens(maxJpegWidth = 640, maxJpegHeight = 480))
+        val smallSensor = CameraCapabilities.from(lens(jpegWidth = 640, jpegHeight = 480))
         assertEquals(
             listOf(CaptureAspectRatio.RATIO_4_3, CaptureAspectRatio.RATIO_1_1),
             smallSensor.aspectRatios,
         )
 
-        val unknownGeometry = CameraCapabilities.from(lens(maxJpegWidth = 0, maxJpegHeight = 0))
+        val unknownGeometry = CameraCapabilities.from(lens(jpegWidth = 0, jpegHeight = 0))
         assertTrue("unknown sensor size must offer no ratio at all", unknownGeometry.aspectRatios.isEmpty())
     }
 }
