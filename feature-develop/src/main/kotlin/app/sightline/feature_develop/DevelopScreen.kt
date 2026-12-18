@@ -61,6 +61,13 @@ private const val DoneDescription = "Done. Save these edits and close the editor
  * the screen. Five rather than three because the first five Light controls (exposure through blacks)
  * are the ones a user reaches for, and seeing them all at once is worth more than the extra image
  * height.
+ *
+ * WHAT THE CAP COSTS THE OTHER PANELS: the Color panel is taller than this - a square curve canvas
+ * plus the HSL mixer - so the curve editor is partly below the fold until the user scrolls the
+ * panel. That is accepted rather than worked around, because the alternative is an uncapped panel
+ * that leaves the photo a sliver, and the whole point of the editor is that the image is being
+ * judged while the controls move. The Effects, Looks and Frame panels are three to eight rows and
+ * scroll the same way.
  */
 private val SliderPanelMaxHeight = 300.dp
 
@@ -77,6 +84,11 @@ private val SliderPanelMaxHeight = 300.dp
  * preview says so in words ([DevelopPreview]). Everything else is real: the sliders move, the
  * recipe is updated, undo and redo work, and Done hands back an [EditRecipe] that is the complete,
  * replayable description of the session. Nothing here fakes a filter.
+ *
+ * ALL FIVE TOOLS HAVE PANELS. Light, Color (tone curves and the HSL mixer), Effects, Looks and Frame
+ * are wired to the recipe; the screen's only job here is to hand the selected tool's recipe block
+ * down to [SliderPanel] and to pass one `apply` lambda up, so no panel can reach the state holder's
+ * undo history directly.
  *
  * WHERE THE STATE LIVES: one [DevelopState], remembered across recompositions, exposed to the UI as
  * an immutable [DevelopUiState] snapshot through a callback. The recipe inside that state is the
@@ -147,8 +159,14 @@ fun DevelopScreen(
 
         SliderPanel(
             tool = ui.tool,
+            state = state,
             light = ui.recipe.light,
-            onLightChange = { field, value -> state.apply(LightChange(field = field, value = value)) },
+            effects = ui.recipe.effects,
+            look = ui.recipe.look,
+            frame = ui.recipe.frame,
+            // Every panel writes through this one door, so no panel needs to know that undo,
+            // redo and drag coalescing exist - `apply` already handles all three.
+            onApply = { change -> state.apply(change) },
             onGestureStart = { state.beginGesture() },
             onGestureEnd = { state.commitGesture() },
             modifier = Modifier
