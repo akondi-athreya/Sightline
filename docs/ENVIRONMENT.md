@@ -24,7 +24,8 @@ Setup that works (recorded so nobody rediscovers it):
 
 | Problem | Cause | Fix |
 |---|---|---|
-| JVM dies with `Native memory allocation (malloc) failed` | 1.6 GB RAM, Gradle heap too large | `-Xmx768m -XX:MaxMetaspaceSize=256m -Xss1m` in `gradle.properties`; `--no-daemon`; wrapper generated in an empty project, not this one |
+| JVM dies with `Native memory allocation` / daemon disappears | 1.6 GB RAM | override `org.gradle.jvmargs` on the command line, or build in CI |
+| JVM dies with `Native memory allocation (malloc) failed` (old note) | 1.6 GB RAM, Gradle heap too large | `-Xmx768m -XX:MaxMetaspaceSize=256m -Xss1m` in `gradle.properties`; `--no-daemon`; wrapper generated in an empty project, not this one |
 | `Connection refused` fetching Gradle | Gradle's JVM ignores `HTTPS_PROXY` | proxy as system properties in `GRADLE_USER_HOME/gradle.properties`, never in the repo |
 | `PKIX path building failed` on `services.gradle.org` | the JDK has no chain for that host's CDN | install the distribution directly and call that `gradle` binary; the repo's wrapper still points at `services.gradle.org` for CI |
 | `Test of distribution url ... failed` | proxy blocks the wrapper's URL probe | `gradle wrapper --no-validate-url` |

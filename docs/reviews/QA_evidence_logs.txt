@@ -1,0 +1,203 @@
+### ENVIRONMENT
+java: Picked up JAVA_TOOL_OPTIONS: -XX:CompressedClassSpaceSize=64m -XX:ReservedCodeCacheSize=64m
+kotlinc: info: kotlinc-jvm 2.5.0 (JRE 17.0.13+11)
+junit: sha1 8ac9e16d933b6fb43bc7f576336b8f4d7eb5ba12 (junit-4.13.2.jar)
+hamcrest: sha1 42a25dc3219429f0e5d060061f71acb49bf010a0 (hamcrest-core-1.3.jar)
+project target: Kotlin 2.5.0 / JVM 17
+
+### STEP 1: COMPILE MAIN SOURCES
+$ kotlinc -jvm-target 17 -d out src/EditRecipe.kt src/Json.kt src/RecipeCodec.kt
+[exit code: 0]  (no output above = zero errors, zero warnings)
+
+### STEP 1b: COMPILE THE TEST SOURCE AGAINST REAL JUNIT 4.13.2
+$ kotlinc -jvm-target 17 -cp out:junit.jar:hamcrest.jar -d outtest src/RecipeCodecTest.kt
+src/RecipeCodecTest.kt:377:13: warning: unused return value of 'invoke'.
+            call(json)
+            ^^^^
+[exit code: 0]
+
+### STEP 2: RUN THE SUITE ON REAL JUNIT 4
+$ java -cp out:outtest:junit.jar:hamcrest.jar:kotlin-stdlib.jar org.junit.runner.JUnitCore app.sightline.edit.recipe.RecipeCodecTest
+JUnit version 4.13.2
+.........................
+Time: 0.108
+
+OK (25 tests)
+
+[exit code: 0]
+
+### test method count in source
+25
+
+### STEP 3-7: ADVERSARIAL HARNESS (attack.AttackKt)
+$ java -cp out:outattack:kotlin-stdlib.jar attack.AttackKt
+=== SECTION 3: PARSER ATTACKS ===
+INFO  deep-array-63 | OK(parsed)
+INFO  deep-array-64 | OK(parsed)
+INFO  deep-array-65 | THREW app.sightline.edit.recipe.RecipeFormatException :: Nesting deeper than 64 levels at index 65
+INFO  deep-array-66 | THREW app.sightline.edit.recipe.RecipeFormatException :: Nesting deeper than 64 levels at index 65
+INFO  deep-array-100 | THREW app.sightline.edit.recipe.RecipeFormatException :: Nesting deeper than 64 levels at index 65
+INFO  deep-array-1000 | THREW app.sightline.edit.recipe.RecipeFormatException :: Nesting deeper than 64 levels at index 65
+INFO  deep-array-100000 | THREW app.sightline.edit.recipe.RecipeFormatException :: Nesting deeper than 64 levels at index 65
+INFO  deep-object-64 | OK(parsed)
+INFO  deep-object-65 | THREW app.sightline.edit.recipe.RecipeFormatException :: Nesting deeper than 64 levels at index 325
+INFO  deep-object-1000 | THREW app.sightline.edit.recipe.RecipeFormatException :: Nesting deeper than 64 levels at index 325
+PASS  deep-100k-throws-RecipeFormatException | THREW app.sightline.edit.recipe.RecipeFormatException :: Nesting deeper than 64 levels at index 65
+PASS  1MB-string-parse | len=1000000
+PASS  1MB-string-recipe-roundtrip | len=1000000
+INFO  all-escapes-parse | OK(11)
+PASS  all-escapes-exact | got=[34, 92, 47, 8, 12, 10, 13, 9, 65, 0, 31] expected=[34, 92, 47, 8, 12, 10, 13, 9, 65, 0, 31]
+PASS  all-escapes-recipe-roundtrip | bytesRoundTrip=true
+PASS  surrogate-pair | len=2 codepoints=[128247]
+PASS  surrogate-pair-roundtrip-inmemory | device=2
+PASS  surrogate-pair-roundtrip-via-utf8-bytes | device=[55357, 56567]
+PASS  lone-surrogate-accepted-by-parser | len=1 char=d83d
+INFO  lone-surrogate-utf8 | utf8bytes=[3f] backLen=1 backChar=[3f] same=false
+PASS  lone-surrogate-inmemory-roundtrip | equal=true
+FAIL  lone-surrogate-persisted-utf8-roundtrip | afterFile=[3f]
+INFO  float 1e400 (overflow) | strength=1.0 (default 1.0 means fell back)
+PASS  1e400-float-falls-back-to-default | strength=1.0
+PASS  1e400-int-falls-back-to-default | iso=0
+PASS  minus-zero-preserves-sign | strength=-0.0 sign=-Infinity
+PASS  0.1-float-exact | strength=0.1
+INFO  1e-400 (underflow) | strength=0.0 (silent underflow to 0, no error, NOT the 1.0 default)
+PASS  1e-400-underflows-silently-to-zero | strength=0.0
+PASS  40-digit-int-slot-falls-back | iso=0
+INFO  40-digit-in-float-slot | strength=1.0 kotlin-toFloatOrNull=Infinity java-parseFloat=Infinity 30digit=1.1111111E29
+INFO  float-literal-39-digit | strength=1.0E38
+PASS  int-max-boundary | iso=2147483647
+PASS  int-max-plus-one-falls-back | iso=0
+PASS  int-min-boundary | iso=-2147483648
+PASS  int-slot-1e10-falls-back | iso=0
+PASS  int-slot-1e3-accepted | iso=1000
+PASS  int-slot-1.5-falls-back | iso=0
+PASS  int-slot-1000.0-accepted-as-1000 | iso=1000
+PASS  int-slot-1e-5-falls-back | iso=0
+PASS  float-negative-inf-falls-back | strength=1.0
+PASS  float-min-value-exact | strength=1.4E-45
+PASS  duplicate-key-last-wins-silently | a=2, fieldCount=1
+INFO  duplicate-version-key | THREW app.sightline.edit.recipe.RecipeFormatException :: Recipe version 99 is newer than this build supports (highest supported version is 1)
+PASS  duplicate-object-key-loses-first-block | exposure=0.0 (0.5 silently dropped) contrast=0.7
+INFO  empty-object | OK(0)
+INFO  empty-array | OK(0)
+PASS  whitespace-only-throws | THREW app.sightline.edit.recipe.RecipeFormatException :: Document is empty at index 6
+INFO  BOM-prefixed-document | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected character '﻿' at index 0
+PASS  BOM-rejected | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected character '﻿' at index 0
+INFO  trailing-object | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected trailing content at index 7
+PASS  trailing-garbage-throws | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected trailing content at index 7
+PASS  trailing-whitespace-ok | OK(app.sightline.edit.recipe.JsonObject@2be94b0f)
+INFO  trailing-NUL | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected trailing content at index 7
+INFO  vertical-tab-whitespace | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected trailing content at index 7
+PASS  key-with-NUL-parses | key=[0]
+PASS  key-with-NUL-reencodes | written={"\u0000":1}
+INFO  version-with-NUL-suffix | OK(EditRecipe(version=1, crop=CropRecipe(x=0.0, y=0.0, w=1.0, h=1.0, aspect=3:4, ro)
+
+=== SECTION 3j: MALFORMED BATTERY (single exception type?) ===
+PASS  malformed:unterminated-string | THREW app.sightline.edit.recipe.RecipeFormatException :: Unterminated string at index 4
+PASS  malformed:unterminated-object-no-colon | THREW app.sightline.edit.recipe.RecipeFormatException :: Unterminated object at index 4
+PASS  malformed:unterminated-object | THREW app.sightline.edit.recipe.RecipeFormatException :: Unterminated object at index 6
+PASS  malformed:invalid-escape-q | THREW app.sightline.edit.recipe.RecipeFormatException :: Invalid escape sequence '\q' at index 8
+PASS  malformed:raw-control-char | THREW app.sightline.edit.recipe.RecipeFormatException :: Unescaped control character in string at index 2
+PASS  malformed:raw-newline-in-string | THREW app.sightline.edit.recipe.RecipeFormatException :: Unescaped control character in string at index 2
+PASS  malformed:trailing-comma-object | THREW app.sightline.edit.recipe.RecipeFormatException :: Expected a quoted object key at index 7
+PASS  malformed:trailing-comma-array | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected character ']' at index 3
+PASS  malformed:bare-minus | THREW app.sightline.edit.recipe.RecipeFormatException :: Truncated number at index 1
+PASS  malformed:bad-fraction | THREW app.sightline.edit.recipe.RecipeFormatException :: Invalid fractional part in number at index 2
+PASS  malformed:leading-dot | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected character '.' at index 0
+PASS  malformed:bad-exponent | THREW app.sightline.edit.recipe.RecipeFormatException :: Invalid exponent in number at index 2
+PASS  malformed:plus-sign | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected character '+' at index 0
+PASS  malformed:leading-zero | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected trailing content at index 1
+PASS  malformed:truncated-true | THREW app.sightline.edit.recipe.RecipeFormatException :: Truncated literal, expected 'true' at index 0
+PASS  malformed:nulll | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected trailing content at index 4
+PASS  malformed:missing-colon | THREW app.sightline.edit.recipe.RecipeFormatException :: Expected ':' after object key "a" at index 5
+PASS  malformed:unquoted-key | THREW app.sightline.edit.recipe.RecipeFormatException :: Expected a quoted object key at index 1
+PASS  malformed:short-unicode-escape | THREW app.sightline.edit.recipe.RecipeFormatException :: Truncated \u escape at index 3
+PASS  malformed:bad-hex-unicode | THREW app.sightline.edit.recipe.RecipeFormatException :: Invalid hex digit 'Z' in \u escape at index 3
+PASS  malformed:extra-brace | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected trailing content at index 7
+PASS  malformed:unterminated-array | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected end of input at index 1
+PASS  malformed:NUL-document | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected character ' ' at index 0
+PASS  malformed:empty-string-document | THREW app.sightline.edit.recipe.RecipeFormatException :: Document is empty at index 0
+PASS  malformed:single-quoted | THREW app.sightline.edit.recipe.RecipeFormatException :: Expected a quoted object key at index 1
+PASS  malformed:NaN-literal | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected character 'N' at index 0
+PASS  malformed:Infinity-literal | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected character 'I' at index 0
+PASS  malformed:hex-number | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected trailing content at index 1
+PASS  malformed:array-of-comma | THREW app.sightline.edit.recipe.RecipeFormatException :: Unexpected character ',' at index 1
+PASS  malformed:object-of-comma | THREW app.sightline.edit.recipe.RecipeFormatException :: Expected a quoted object key at index 1
+PASS  malformed:escape-at-eof | THREW app.sightline.edit.recipe.RecipeFormatException :: Unterminated escape sequence at index 2
+PASS  malformed-battery-all-RecipeFormatException | wrongTypeCount=0
+
+=== SECTION 5: VERSION GATE ===
+INFO  version[{"version":99}] | THREW app.sightline.edit.recipe.RecipeFormatException :: Recipe version 99 is newer than this build supports (highest supported version is 1)
+INFO  version[{"version":2}] | THREW app.sightline.edit.recipe.RecipeFormatException :: Recipe version 2 is newer than this build supports (highest supported version is 1)
+INFO  version[{}] | OK(decoded version=1)
+INFO  version[{"version":1}] | OK(decoded version=1)
+INFO  version[{"version":1.5}] | OK(decoded version=1)
+INFO  version[{"version":1.0}] | OK(decoded version=1)
+INFO  version[{"version":"2"}] | OK(decoded version=1)
+INFO  version[{"version":"99"}] | OK(decoded version=1)
+INFO  version[{"version":0}] | THREW app.sightline.edit.recipe.RecipeFormatException :: Recipe version 0 is invalid; the lowest supported version is 1
+INFO  version[{"version":-1}] | THREW app.sightline.edit.recipe.RecipeFormatException :: Recipe version -1 is invalid; the lowest supported version is 1
+INFO  version[{"version":null}] | OK(decoded version=1)
+INFO  version[{"version":1e400}] | OK(decoded version=1)
+INFO  version[{"version":true}] | OK(decoded version=1)
+INFO  version[{"version":[2]}] | OK(decoded version=1)
+INFO  version[{"version":2147483648}] | OK(decoded version=1)
+INFO  version[{"version":2.9}] | OK(decoded version=1)
+PASS  version-99-throws-and-names-99 | msg=Recipe version 99 is newer than this build supports (highest supported version is 1)
+PASS  version-2-throws | msg=Recipe version 2 is newer than this build supports (highest supported version is 1)
+PASS  empty-object-gives-defaults | version=1
+FAIL  version-1.5-must-not-silently-decode | OK(decoded version=1)
+FAIL  version-string-2-must-not-silently-decode | OK(decoded version=1)
+FAIL  version-string-99-must-not-silently-decode | OK(decoded version=1)
+PASS  version-0-throws | THREW app.sightline.edit.recipe.RecipeFormatException :: Recipe version 0 is invalid; the lowest supported version is 1
+PASS  version-negative-throws | THREW app.sightline.edit.recipe.RecipeFormatException :: Recipe version -1 is invalid; the lowest supported version is 1
+
+=== SECTION 6: CONTRACT ===
+PASS  contract-unknown-keys-ignored | ok
+PASS  contract-missing-keys-default | ok
+PASS  contract-wrong-type-defaults | ok
+PASS  contract-wrong-type-does-not-throw | OK(EditRecipe(version=1, crop=CropRecipe(x=0.0, y=0.0, w=1.0, h=1.0, aspect=3:4, ro)
+PASS  malformed-decode-only-RecipeFormatException | count=0
+PASS  version-exception-is-RecipeFormatException | THREW app.sightline.edit.recipe.RecipeFormatException :: Recipe version 99 is newer than this build supports (highest supported version is 1)
+
+=== SECTION 4: ROUND-TRIP FUZZ ===
+PASS  fuzz-300-finite-recipes-exact-roundtrip | failures=0 badFields={}
+PASS  fuzz-300-byte-stable-reencode | unstable=0
+FAIL  empty-curve-list-roundtrips | rgb size in=0 out=2; encoded rgb=[]
+INFO  empty-curve-reencode-drift | encode(decode(encode)) == encode ? false
+INFO  fuzz-200-with-empty-curves | mismatches=119 of which non-curve=0
+INFO  nonfinite-NaN | encoded exposure field=app.sightline.edit.recipe.JsonNumber@215be6bb decoded=0.0 equalToOriginal=false recipeEqual=false
+INFO  nonfinite-+Inf | encoded exposure field=app.sightline.edit.recipe.JsonNumber@4439f31e decoded=0.0 equalToOriginal=false recipeEqual=false
+INFO  nonfinite--Inf | encoded exposure field=app.sightline.edit.recipe.JsonNumber@5dfcfece decoded=0.0 equalToOriginal=false recipeEqual=false
+FAIL  nonfinite-NaN-roundtrip-exact | NaN silently becomes 0f
+INFO  data-class-equals(-0.0f,0.0f) | equals=false hashEqual=false hashes=227837595,-1919646053
+INFO  data-class-equals(NaN,NaN) | equals=true
+INFO  float-literal-roundtrip-samples | 0.1 -> 0.1 -> 0.1 exact=true, -0.0 -> -0 -> -0.0 exact=true, 1.4E-45 -> 1.4E-45 -> 1.4E-45 exact=true, 3.4028235E38 -> 3.4028235E38 -> 3.4028235E38 exact=true, 9999999.0 -> 9999999 -> 9999999.0 exact=true, 1.0E7 -> 1.0E7 -> 1.0E7 exact=true, 1.0E7 -> 1.0E7 -> 1.0E7 exact=true, 1.6777216E7 -> 1.6777216E7 -> 1.6777216E7 exact=true, 3.4E38 -> 3.4E38 -> 3.4E38 exact=true
+
+=== SECTION 7: ENCODER RECURSION / MISC ===
+INFO  write-50000-deep-manually-built-tree | THREW java.lang.StackOverflowError
+INFO  parse-empty-doc-message | THREW app.sightline.edit.recipe.RecipeFormatException :: Document is empty at index 0
+INFO  encode-empty-recipe-length | len=1335
+INFO  encode-default-recipe | {"version":1,"crop":{"x":0,"y":0,"w":1,"h":1,"aspect":"3:4","rotationQuarterTurns":0},"look":{"id":"none","strength":1},"light":{"exposure":0,"contrast":0,"highlights":0,"shadows":0,"whites":0,"blacks":0,"fade":0,"temperature":0,"tint":0},"color":{"hsl":{"red":{"h":0,"s":0,"l":0},"orange":{"h":0,"s":0,"l":0},"yellow":{"h":0,"s":0,"l":0},"green":{"h":0,"s":0,"l":0},"aqua":{"h":0,"s":0,"l":0},"blue"
+
+=== TOTALS: PASS=79 FAIL=6 ===
+
+### STEP 3 (cont) / oversized + persistence probes (attack2.Attack2Kt)
+$ java -Xmx900m -cp out:outattack2:kotlin-stdlib.jar attack2.Attack2Kt
+INFO  parse-200k-number-array | chars=1288891 items=200000 ms=89
+INFO  parse-100k-keys | fields=100000 ms=161
+INFO  parse-100k-duplicate-keys | fields=1 lastValue=99999 ms=15
+INFO  1MB-multibyte-via-utf8-file | equal=true bytes=1001341
+INFO  60-deep-legit-object | THREW app.sightline.edit.recipe.RecipeFormatException :: Expected literal 'null' at index 5
+INFO  40-unknown-keys-plus-known | exposure=0.25 ok=true
+INFO  v2-int-document | THREW app.sightline.edit.recipe.RecipeFormatException :: Recipe version 2 is newer than this build supports (highest supported version is 1)
+INFO  v2-as-string-document | OK(decoded=EditRecipe(version=1, crop=CropRecipe(x=0.0, y=0.0, w=1.0, h=1)
+INFO  v2-as-float-document | THREW app.sightline.edit.recipe.RecipeFormatException :: Recipe version 2 is newer than this build supports (highest supported version is 1)
+INFO  v2-reencoded | OK({"version":1,"crop":{"x":0,"y")
+INFO  deep-inside-known-block | THREW app.sightline.edit.recipe.RecipeFormatException :: Nesting deeper than 64 levels at index 73
+INFO  encode-normalises-key-order | startsWithVersion=true len=1337
+INFO  int-slot-(-0) | iso=0
+INFO  int-slot-(-1.0) | iso=-1
+INFO  int-slot-(1e-400) | iso=0
+INFO  int-slot-(2147483646.9) | iso=0
+INFO  1000-point-curve | size=1000 equal=true first=CurvePoint(x=0.0, y=0.6235395) last=CurvePoint(x=0.999, y=0.012027442)

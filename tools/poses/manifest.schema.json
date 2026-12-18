@@ -1,0 +1,173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sightline.app/schemas/pose-manifest-1.0.0.json",
+  "title": "Sightline pose manifest",
+  "description": "Contract between the asset pipeline (tools/poses) and the Android overlay. Every silhouette the app can overlay must appear here with a stable id, a tight crop, and anchors measured from the drawn geometry. Validated by tools/poses/generate_placeholders.py --verify, which implements the subset of JSON Schema this document uses.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "generator",
+    "seed",
+    "count",
+    "poses"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "description": "Semantic version of this schema. The app must reject a manifest whose major version it does not know.",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "generator": {
+      "type": "string",
+      "description": "Repo-relative path of the script that produced this manifest, so a reviewer can re-run it.",
+      "minLength": 1
+    },
+    "seed": {
+      "type": "integer",
+      "description": "Master RNG seed. Re-running the generator with this seed reproduces every file byte for byte."
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 200,
+      "description": "Number of entries in poses. The product needs 200+ silhouettes."
+    },
+    "poses": {
+      "type": "array",
+      "minItems": 200,
+      "description": "One entry per PNG. Order is stable for a given seed.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "category",
+          "facing",
+          "anchors",
+          "width",
+          "height",
+          "file",
+          "licence",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable identifier, unique across the set. Used as the filename stem and as the key the app stores favourites and analytics against, so it must never be reused for a different pose.",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "solo",
+              "couple",
+              "group",
+              "travel",
+              "selfie",
+              "seated"
+            ],
+            "description": "Which in-app pose browser section this silhouette belongs to."
+          },
+          "facing": {
+            "type": "string",
+            "enum": [
+              "front",
+              "left",
+              "right",
+              "back"
+            ],
+            "description": "Direction the figure faces as seen by the user on the viewfinder. 'left' means the figure appears to move towards the left edge of the image."
+          },
+          "anchors": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "head",
+              "leftHand",
+              "rightHand",
+              "feet"
+            ],
+            "description": "Normalised 0..1 coordinates inside the PNG, origin top-left, measured from the drawn geometry rather than estimated.",
+            "properties": {
+              "head": {
+                "$ref": "#/$defs/point",
+                "description": "Centre of the head. For multi-figure silhouettes, the centroid of the heads."
+              },
+              "leftHand": {
+                "$ref": "#/$defs/point",
+                "description": "The leftmost hand in image space (not the figure's anatomical left, which appears on the right of the image when the person faces the camera). For multi-figure silhouettes this is the group's leftmost hand."
+              },
+              "rightHand": {
+                "$ref": "#/$defs/point",
+                "description": "The rightmost hand in image space. See leftHand for why image space is used."
+              },
+              "feet": {
+                "$ref": "#/$defs/point",
+                "description": "Midpoint of the ankles on the foot line. The app pins this y to the bottom of the detected person's bounding box, so the crop must put the foot line at y = 1.0 for the overlay to sit on the ground."
+              }
+            }
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Pixel width of the PNG, after the tight crop."
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Pixel height of the PNG, after the tight crop. The app scales the silhouette so this spans the detected person's box height."
+          },
+          "file": {
+            "type": "string",
+            "description": "Path to the PNG relative to this manifest, so the asset tree can be copied into the app's assets directory unchanged.",
+            "pattern": "^[A-Za-z0-9_./-]+\\.png$"
+          },
+          "licence": {
+            "type": "string",
+            "minLength": 1,
+            "description": "SPDX identifier where one exists (for example CC0-1.0), otherwise a short name of the licence that covers the mesh, the pose and the render. Never empty: an unlicensed asset cannot ship."
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Provenance: the base mesh, rig and pose that produced this asset, or the generator that synthesised it. Must be specific enough for a reviewer to check the licence claim."
+          },
+          "figureCount": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "How many people are in the silhouette. The app uses this to decide which detector to run before aligning."
+          },
+          "variant": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Which variant of the pose family this is. Informational only; ids are the stable key."
+          },
+          "devOnly": {
+            "type": "boolean",
+            "description": "True for generated placeholders that must not ship in a release build. The app's release configuration must filter these out."
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y"],
+      "description": "A normalised point inside the cropped PNG: x = 0 is the left edge, y = 0 the top edge, 1.0 the right/bottom edge.",
+      "properties": {
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    }
+  }
+}

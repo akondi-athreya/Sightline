@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "collectedAt": "2026-12-18",
+  "collectedBy": "athreya (sideloaded sightline-debug-p0.apk)",
+  "device": { "manufacturer": "vivo", "model": "I2203", "device": "I2203", "sdkInt": 34, "release": "14" },
+  "lenses": [
+    {
+      "cameraId": "0", "lensFacing": "back", "hardwareLevel": "LEVEL_3",
+      "supportsRaw": true, "supportsManualSensor": true, "supportsManualPostProcessing": true,
+      "manualControlsHonest": true,
+      "isoRange": { "min": 50, "max": 3200 },
+      "exposureRangeNs": { "min": 77735, "max": 10492244195 },
+      "maxZoomRatio": 10, "focalLengthsMm": [4.047], "sensorOrientation": 90,
+      "flashAvailable": true, "maxJpeg": { "w": 3840, "h": 2160 }
+    },
+    {
+      "cameraId": "1", "lensFacing": "front", "hardwareLevel": "LEVEL_3",
+      "supportsRaw": true, "supportsManualSensor": true, "supportsManualPostProcessing": true,
+      "manualControlsHonest": true,
+      "isoRange": { "min": 50, "max": 800 },
+      "exposureRangeNs": { "min": 51468, "max": 595957102 },
+      "maxZoomRatio": 10, "focalLengthsMm": [3.82], "sensorOrientation": 270,
+      "flashAvailable": false, "maxJpeg": { "w": 2304, "h": 1728 }
+    }
+  ],
+  "notes": [
+    "LEVEL_3 on both lenses: manual ISO/shutter and RAW are genuinely available, so the full pro path can be developed on this device.",
+    "maxJpeg 3840x2160 (8.3 MP) is a 16:9 size, not the sensor's 4:3 maximum. A 50 MP-class sensor reporting 8.3 MP confirms the probe is reading binned output sizes only and is missing getHighResolutionOutputSizes(). Probe schema 2 must fix this before pipeline sizing is derived from it.",
+    "Only one rear camera is enumerated. The other rear lenses are physical sub-cameras of logical camera 0, so physicalCameraIds must be walked (API 28+) or the lens picker will show 1 lens on a multi-lens phone.",
+    "sensorOrientation 90 (back) / 270 (front) means the rotation maths is load-bearing from the first capture; this device will expose any crop/rotation error immediately.",
+    "Exposure range reaches 10.49 s on the back lens: long-exposure and night work is viable, so the shutter UI must handle seconds, not just fractions."
+  ]
+}
