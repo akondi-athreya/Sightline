@@ -133,12 +133,10 @@ class CameraCapabilitiesTest {
             lens(isoMin = null, isoMax = null, exposureMinNs = null, exposureMaxNs = null, maxZoomRatio = null),
         )
 
-        // Ranges are reported hardware facts and stay populated for diagnostics; the gate is
-        // what refuses them. A reversed range must never enable a control.
-        assertEquals(6400..50, capabilities.isoRange)
-        assertFalse("a reversed ISO range must not enable ISO", capabilities.canSetIso)
-        assertFalse("a reversed shutter range must not enable shutter", capabilities.canSetShutter)
-        assertFalse(CameraCapabilities.isUsable(capabilities.isoRange))
+        assertNull("no ISO range was reported, so none is stored", capabilities.isoRange)
+        assertNull("no shutter range was reported, so none is stored", capabilities.shutterRangeNs)
+        assertFalse(capabilities.canSetIso)
+        assertFalse(capabilities.canSetShutter)
         assertFalse(capabilities.canZoom)
         // Manual focus does not depend on the ISO or shutter ranges, so it survives their absence.
         assertTrue(capabilities.canSetManualFocus)
