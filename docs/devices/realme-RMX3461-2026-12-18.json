@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "collectedAt": "2026-12-18",
+  "collectedBy": "athreya (friend's device, sideloaded sightline-debug-p0.apk)",
+  "device": { "manufacturer": "realme", "model": "RMX3461", "device": "RE54BFL1", "sdkInt": 33, "release": "13" },
+  "lenses": [
+    { "cameraId": "0", "lensFacing": "back", "hardwareLevel": "LEVEL_3",
+      "supportsRaw": true, "supportsManualSensor": true, "supportsManualPostProcessing": true,
+      "manualControlsHonest": true,
+      "isoRange": { "min": 100, "max": 1600 },
+      "exposureRangeNs": { "min": 10436, "max": 32066993464 },
+      "maxZoomRatio": 10, "focalLengthsMm": [4.71], "sensorOrientation": 90,
+      "flashAvailable": true, "maxJpeg": { "w": 4000, "h": 3000 } },
+    { "cameraId": "1", "lensFacing": "front", "hardwareLevel": "LEVEL_3",
+      "supportsRaw": true, "supportsManualSensor": true, "supportsManualPostProcessing": true,
+      "manualControlsHonest": true,
+      "isoRange": { "min": 100, "max": 1600 },
+      "exposureRangeNs": { "min": 71111, "max": 38479133944 },
+      "maxZoomRatio": 10, "focalLengthsMm": [3.41], "sensorOrientation": 270,
+      "flashAvailable": false, "maxJpeg": { "w": 2304, "h": 1728 } }
+  ],
+  "notes": [
+    "maxJpeg 4000x3000 is a true 4:3 12 MP maximum, unlike the vivo I2203 which reported a 16:9 3840x2160. So the vivo's 8.3 MP figure is device-specific, not a universal probe bug — but the probe still cannot be trusted to report a sensor's real maximum, because high-resolution output sizes are not read.",
+    "Exposure range reaches 32.1 s on the back lens and 38.5 s on the front. The shutter UI must handle multi-second exposures, and the ISO ceiling here is 1600, half the vivo's 3200 — the ISO slider must be built from the reported range, never a hardcoded scale.",
+    "ISO floor is 100 here vs 50 on the vivo. A hardcoded ISO 50 default would be out of range on this device.",
+    "Second device confirming sensorOrientation 90 (back) / 270 (front). The rotation asymmetry is consistent across OEMs, so it is a platform rule, not an OEM quirk.",
+    "Both devices so far are LEVEL_3 with RAW. We still have no LIMITED or LEGACY data point, which is where the honest-degradation path actually gets exercised."
+  ]
+}

@@ -23,7 +23,7 @@ Single source of truth for progress. The orchestrator updates this; nobody else 
 |---|---|---|---|
 | 1 | `assembleDebug` green from a clean clone | ✅ | `BUILD SUCCESSFUL`, 208 tasks, APK 16,458,558 bytes, package `app.sightline` |
 | 2 | Capability probe runs and serialises JSON | ✅ code / ⛔ run | compiles; execution needs a camera-bearing device |
-| 3 | Probe JSON collected from ≥3 physical phones | 🟡 1 of 3 | `docs/devices/vivo-I2203-2026-12-18.json` — LEVEL_3, RAW both lenses; 2 more devices needed |
+| 3 | Probe JSON collected from ≥3 physical phones | 🟡 2 of 3 | vivo I2203 + realme RMX3461, both LEVEL_3/RAW. Still no LIMITED or LEGACY device — the tier that matters most. |
 | 4 | Design tokens committed | ✅ | `core-ui/.../theme/{Color,Dimens,Type,Theme}.kt` |
 | 5 | Name and package id locked | ✅ | `Sightline` / `app.sightline`; Play re-check deferred to release |
 
