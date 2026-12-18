@@ -86,10 +86,17 @@ object FrameMapper {
         val sensorTurns = quarterTurnsOf(sensorOrientationDegrees) ?: return DetectRect.INVALID
         val displayTurns = quarterTurnsOf(displayRotationDegrees) ?: return DetectRect.INVALID
 
-        val totalTurns = (sensorTurns + displayTurns) % DetectRect.QUARTER_TURNS
+        // Android composes these as (sensor - display) for a back camera and (sensor + display)
+        // for a front one. Getting the back-camera sign wrong is invisible in portrait (display
+        // rotation 0) and inverts every coordinate the moment the phone is turned, so the whole
+        // guidance cue points the wrong way in landscape. Verified against the platform formula.
+        val totalTurns = if (isFrontFacing) {
+            (sensorTurns + displayTurns) % DetectRect.QUARTER_TURNS
+        } else {
+            (sensorTurns - displayTurns + DetectRect.QUARTER_TURNS) % DetectRect.QUARTER_TURNS
+        }
 
-        var rect = visibleBounds.rotatedQuarterTurns(sensorTurns)
-        rect = rect.rotatedQuarterTurns(displayTurns)
+        var rect = visibleBounds.rotatedQuarterTurns(totalTurns)
         if (isFrontFacing) {
             rect = rect.flippedHorizontally()
         }
