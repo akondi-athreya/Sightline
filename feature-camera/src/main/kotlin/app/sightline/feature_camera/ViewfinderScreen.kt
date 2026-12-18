@@ -56,6 +56,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
+import app.sightline.camera.aspect.ShotAspect
 import app.sightline.camera.capabilities.CameraCapabilities
 import app.sightline.camera.session.CameraSession
 import app.sightline.core_ui.theme.MinTouchTarget
@@ -73,6 +74,8 @@ private const val TAG = "ViewfinderScreen"
 private const val FlipLensDescription = "Switch camera"
 private const val ScanPlaceholderDescription = "Scan. Not available yet."
 private const val RetryDescription = "Try opening the camera again"
+private const val ProControlsDescription = "Pro controls"
+private const val ProControlsPlaceholderDescription = "Pro controls. Not available yet."
 
 /** Opacity of the small circular buttons so the image stays readable underneath them. */
 private const val ControlScrimAlpha = 0.55f
@@ -110,7 +113,16 @@ private enum class BindingPhase {
  *   given a height budget it could exceed.
  * - The lens flip and the (disabled) scan slot are stacked on the right. The spec asks for the flip
  *   on the right and the scan slot bottom-right; stacking them keeps both on the right edge, with
- *   scan as the bottom-most element, without pushing the shutter off centre.
+ *   scan as the bottom-most element, without pushing the shutter off centre. The pro affordance
+ *   joins that stack above the flip, because it belongs with the other lens-level actions.
+ * - The flash toggle and the zoom readout share the top-left corner: both describe the lens that is
+ *   currently bound, and both disappear when the lens cannot back them.
+ *
+ * Which controls exist is decided entirely by [ViewfinderCapabilities], never by this file. The
+ * screen draws the flash toggle only when the bound lens has a flash unit, the chip row only for
+ * shapes the sensor can actually deliver, and the pro affordance only when at least one manual
+ * control can be driven. A device that can do none of those shows none of them, and that is a gate
+ * on a value read from the hardware, not a list of device names.
  *
  * Edge-to-edge: the host window is switched to draw behind the system bars from a DisposableEffect
  * and restored on dispose. Doing it here rather than in the Activity means the viewfinder is
@@ -119,9 +131,19 @@ private enum class BindingPhase {
  * @param modifier applied to the root box.
  * @param initialLensFacing lens to open with, using `CameraSelector.LENS_FACING_*`.
  * @param capabilitiesOf maps the camera module's report to the controls that may be drawn. Injectable
- *   because the report's shape is not part of this task; see [viewfinderCapabilitiesOf].
+ *   so a host or a screenshot test can substitute a profile; the default is the real mapping in
+ *   [viewfinderCapabilitiesOf].
  * @param onCapture suspends until the capture has been requested. The screen guarantees it is never
  *   invoked twice concurrently, so a double tap cannot produce two photographs.
+ * @param onAspectSelected receives the shot shape a capture should be cropped to: once with the
+ *   lens's default when the preview comes up, and again on every chip tap. The caller applies it
+ *   through `CropGeometry` at capture time. The preview is deliberately not re-shaped: `CameraSession`
+ *   has no aspect setter, the preview surface is filled and centre-cropped by `PreviewView`, and
+ *   resizing the capture use case to change a preview rectangle would make the viewfinder disagree
+ *   with the file that is actually written. Defaults to a no-op so an existing host keeps compiling;
+ *   with a no-op the crop simply stays at the lens default.
+ * @param onOpenProControls opens the manual-controls panel. When null the pro affordance is drawn
+ *   disabled and says so, rather than looking tappable and doing nothing.
  * @param onCaptureError receives anything [onCapture] throws (other than cancellation) so the caller
  *   can surface it. Kept as a callback so this screen does not own error UI it cannot describe.
  */
@@ -133,6 +155,8 @@ fun ViewfinderScreen(
     initialLensFacing: Int = CameraSelector.LENS_FACING_BACK,
     capabilitiesOf: (CameraCapabilities?) -> ViewfinderCapabilities = ::viewfinderCapabilitiesOf,
     onCapture: suspend () -> Unit,
+    onAspectSelected: (ShotAspect) -> Unit = {},
+    onOpenProControls: (() -> Unit)? = null,
     onCaptureError: (Throwable) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -180,13 +204,24 @@ fun ViewfinderScreen(
     var gridVisible by remember { mutableStateOf(false) }
     var levelVisible by remember { mutableStateOf(true) }
     var flashEnabled by remember { mutableStateOf(false) }
-    var selectedAspectRatio by remember { mutableStateOf<AspectRatioOption?>(null) }
 
     val rawCapabilities by session.capabilities.collectAsState()
     val capabilities = remember(rawCapabilities, capabilitiesOf) {
         capabilitiesOf(rawCapabilities)
     }
-    val activeAspectRatio = selectedAspectRatio ?: capabilities.supportedAspectRatios.firstOrNull()
+
+    // Keyed on `capabilities`, so switching lens re-seeds the selection: an aspect the old lens
+    // could deliver may not exist on the new one, and keeping the stale choice would leave a chip
+    // selected that is no longer drawn, or a crop the sensor cannot produce. A null default (no
+    // report yet, unknown sensor) leaves the selection null, which the effect below ignores.
+    var selectedAspect by remember(capabilities) { mutableStateOf(capabilities.defaultAspect) }
+
+    // Tells the caller which shape captures should use, including the initial default, so the
+    // capture crop and the highlighted chip can never disagree. One effect, keyed on the selection,
+    // rather than a chip-tap handler plus a separate "initial value" path.
+    LaunchedEffect(selectedAspect) {
+        selectedAspect?.let { aspect -> onAspectSelected(aspect) }
+    }
 
     // Binding lives in an effect, never in the composition body: the body can run many times per
     // frame, and binding a camera on every recomposition would be catastrophic. The keys are the
@@ -211,7 +246,16 @@ fun ViewfinderScreen(
     // Flash is a property of the capture use case, so it has to be re-applied whenever the use case
     // is rebuilt - which is what a lens switch does. Keying on the resolved capabilities gives us a
     // new value after every rebind.
+    //
+    // The first line is the gate, not a guard: a lens with no flash unit must never be left with
+    // FLASH_MODE_ON, so a stale "on" from the previous lens is cleared here rather than being
+    // carried over. Setting the state re-runs this effect once with flashEnabled = false, which
+    // then returns immediately, so there is no loop.
     LaunchedEffect(session, capabilities, flashEnabled) {
+        if (!capabilities.hasFlash) {
+            flashEnabled = false
+            return@LaunchedEffect
+        }
         val imageCapture = session.imageCapture ?: return@LaunchedEffect
         val mode = if (flashEnabled) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
         try {
@@ -282,21 +326,21 @@ fun ViewfinderScreen(
                 capabilities = capabilities,
                 flashEnabled = flashEnabled,
                 onToggleFlash = { flashEnabled = !flashEnabled },
-                aspectRatios = capabilities.supportedAspectRatios,
-                selectedAspectRatio = activeAspectRatio,
-                onSelectAspectRatio = { selectedAspectRatio = it },
+                selectedAspect = selectedAspect,
+                onSelectAspect = { selectedAspect = it },
             )
 
             BottomControlBar(
                 modifier = Modifier.align(Alignment.BottomCenter),
                 shutterEnabled = controlsEnabled && !capturing,
-                canFlipLens = capabilities.canFlipLens,
+                capabilities = capabilities,
                 onShutter = triggerShutter,
                 onFlipLens = {
                     // A device with one lens returns false and keeps the current one; there is
                     // nothing to report, because the preview simply does not change.
                     scope.launch { session.switchLens() }
                 },
+                onOpenProControls = onOpenProControls,
             )
         }
 
@@ -336,20 +380,22 @@ private fun PreviewLayer(previewView: PreviewView, modifier: Modifier = Modifier
 }
 
 /**
- * Flash on the left, aspect-ratio chips on the right.
+ * Lens state on the left, aspect-ratio chips on the right.
  *
  * A Box rather than a Row with a weight: the chip row scrolls horizontally and would otherwise claim
  * the whole width, squeezing the flash toggle to nothing. A start padding keeps the two from
  * colliding when the chip row is wide.
+ *
+ * Each child is drawn only when the bound lens supports it, and the Box collapses to nothing when
+ * none of them is supported - an empty top bar costs no space and draws no empty frame.
  */
 @Composable
 private fun TopControlBar(
     capabilities: ViewfinderCapabilities,
     flashEnabled: Boolean,
     onToggleFlash: () -> Unit,
-    aspectRatios: List<AspectRatioOption>,
-    selectedAspectRatio: AspectRatioOption?,
-    onSelectAspectRatio: (AspectRatioOption) -> Unit,
+    selectedAspect: ShotAspect?,
+    onSelectAspect: (ShotAspect) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -358,18 +404,28 @@ private fun TopControlBar(
             .statusBarsPadding()
             .padding(horizontal = Space.lg, vertical = Space.sm),
     ) {
-        if (capabilities.hasFlash) {
-            FlashToggle(
-                flashEnabled = flashEnabled,
-                onToggle = onToggleFlash,
-                modifier = Modifier.align(Alignment.CenterStart),
-            )
+        Column(
+            modifier = Modifier.align(Alignment.CenterStart),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(Space.sm),
+        ) {
+            if (capabilities.hasFlash) {
+                FlashToggle(
+                    flashEnabled = flashEnabled,
+                    onToggle = onToggleFlash,
+                )
+            }
+            if (capabilities.canZoom) {
+                ZoomReadout(
+                    label = capabilities.zoomLabel,
+                )
+            }
         }
         if (capabilities.showsAspectRatioChips) {
             AspectChipRow(
-                options = aspectRatios,
-                selected = selectedAspectRatio,
-                onSelect = onSelectAspectRatio,
+                options = capabilities.shotAspects,
+                selected = selectedAspect,
+                onSelect = onSelectAspect,
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .padding(start = MinTouchTarget + Space.sm),
@@ -383,7 +439,8 @@ private fun TopControlBar(
  *
  * Uses `toggleable` rather than `clickable` so the node reports itself as a switch with an on/off
  * state, which is what it is; TalkBack then announces "Flash, on" instead of an unlabelled button.
- * Only drawn when the bound lens actually has a flash unit.
+ * Only drawn when the bound lens actually has a flash unit - the caller checks
+ * [ViewfinderCapabilities.hasFlash], so this composable never has to guess.
  */
 @Composable
 private fun FlashToggle(
@@ -415,26 +472,57 @@ private fun FlashToggle(
 }
 
 /**
- * One chip per ratio the lens can capture.
+ * The lens's maximum zoom, as a readout rather than a control.
+ *
+ * Why not a button: `CameraSession` exposes no zoom setter, so a tappable zoom control here would be
+ * a control that does nothing - the exact defect the scan slot exists to avoid. The capability is
+ * still worth surfacing, because "this lens reaches 5x" is true and useful, so it is drawn as
+ * unstyled text with no click role and no border. When the session grows a zoom setter this becomes
+ * the control; until then it must not look like one.
+ *
+ * Drawn only when the lens reports a zoom range wider than 1x, and it says nothing at all when the
+ * lens reported no range: [ViewfinderCapabilities.zoomLabel] is null in that case, and an empty
+ * readout would be noise.
+ */
+@Composable
+private fun ZoomReadout(
+    label: String?,
+    modifier: Modifier = Modifier,
+) {
+    if (label == null) return
+    val description = String.format(Locale.ROOT, "Lens zooms up to %s", label)
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = SightlineColors.TextSecondary,
+        maxLines = 1,
+        modifier = modifier.semantics { contentDescription = description },
+    )
+}
+
+/**
+ * One chip per shot shape the lens can actually deliver.
  *
  * The row scrolls horizontally so that a long label at a 2x font scale is reachable by swiping
- * instead of being clipped by the screen edge.
+ * instead of being clipped by the screen edge. An empty list never reaches this composable - the
+ * caller checks [ViewfinderCapabilities.showsAspectRatioChips] - so an unknown sensor draws nothing
+ * rather than a row with a made-up default in it.
  */
 @Composable
 private fun AspectChipRow(
-    options: List<AspectRatioOption>,
-    selected: AspectRatioOption?,
-    onSelect: (AspectRatioOption) -> Unit,
+    options: List<ShotAspect>,
+    selected: ShotAspect?,
+    onSelect: (ShotAspect) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
         modifier = modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(Space.xs),
     ) {
-        options.forEach { option ->
+        options.forEach { aspect ->
             AspectChip(
-                option = option,
-                selected = option == selected,
+                aspect = aspect,
+                selected = aspect == selected,
                 onSelect = onSelect,
             )
         }
@@ -442,7 +530,7 @@ private fun AspectChipRow(
 }
 
 /**
- * A single ratio chip.
+ * A single shot-shape chip.
  *
  * Height is a minimum, never a maximum, so the chip grows with the font scale instead of clipping
  * its label. `selectable` is used because the chips are a single-choice group, which gives TalkBack
@@ -450,12 +538,13 @@ private fun AspectChipRow(
  */
 @Composable
 private fun AspectChip(
-    option: AspectRatioOption,
+    aspect: ShotAspect,
     selected: Boolean,
-    onSelect: (AspectRatioOption) -> Unit,
+    onSelect: (ShotAspect) -> Unit,
 ) {
     val shape = RoundedCornerShape(Radius.pill)
-    val description = String.format(Locale.ROOT, "Aspect ratio %s", option.label)
+    val label = shotAspectLabel(aspect)
+    val description = String.format(Locale.ROOT, "Aspect ratio %s", label)
     Box(
         modifier = Modifier
             .heightIn(min = MinTouchTarget)
@@ -475,14 +564,14 @@ private fun AspectChip(
             .selectable(
                 selected = selected,
                 role = Role.RadioButton,
-                onClick = { onSelect(option) },
+                onClick = { onSelect(aspect) },
             )
             .semantics { contentDescription = description }
             .padding(horizontal = Space.md),
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = option.label,
+            text = label,
             style = MaterialTheme.typography.labelSmall,
             color = if (selected) SightlineColors.TextPrimary else SightlineColors.TextSecondary,
             maxLines = 1,
@@ -491,17 +580,19 @@ private fun AspectChip(
 }
 
 /**
- * Shutter, lens flip and the reserved scan slot.
+ * Shutter, pro entry point, lens flip and the reserved scan slot.
  *
  * The bar has no height constraint: it is exactly as tall as its tallest child plus insets, which is
- * what keeps it from clipping at large font scales and on short screens.
+ * what keeps it from clipping at large font scales and on short screens. The right-hand stack simply
+ * gets shorter on a lens that offers fewer of those actions.
  */
 @Composable
 private fun BottomControlBar(
     shutterEnabled: Boolean,
-    canFlipLens: Boolean,
+    capabilities: ViewfinderCapabilities,
     onShutter: () -> Unit,
     onFlipLens: () -> Unit,
+    onOpenProControls: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -520,7 +611,13 @@ private fun BottomControlBar(
             modifier = Modifier.align(Alignment.CenterEnd),
             verticalArrangement = Arrangement.spacedBy(Space.sm),
         ) {
-            if (canFlipLens) {
+            if (capabilities.proAvailable) {
+                ProButton(
+                    onClick = onOpenProControls,
+                    enabled = shutterEnabled,
+                )
+            }
+            if (capabilities.canFlipLens) {
                 FlipLensButton(
                     onClick = onFlipLens,
                     enabled = shutterEnabled,
@@ -528,6 +625,50 @@ private fun BottomControlBar(
             }
             ScanSlotButton()
         }
+    }
+}
+
+/**
+ * Entry point to the manual controls, drawn only for a lens that can honour them.
+ *
+ * Two separate reasons to be unavailable, and they are not the same thing:
+ *  - the lens cannot drive any manual control ([ViewfinderCapabilities.proAvailable] is false), in
+ *    which case the caller does not draw this at all - there is nothing behind the door;
+ *  - the lens can, but the host has not wired a handler, in which case the button is drawn disabled
+ *    and its description says "not available yet", following the scan slot's precedent. A button
+ *    that looks live and silently swallows the tap is worse than one that admits it is inert.
+ */
+@Composable
+private fun ProButton(
+    onClick: (() -> Unit)?,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val active = enabled && onClick != null
+    val description = if (onClick == null) ProControlsPlaceholderDescription else ProControlsDescription
+    Box(
+        modifier = modifier
+            .size(MinTouchTarget)
+            .clip(CircleShape)
+            .background(SightlineColors.Surface.copy(alpha = ControlScrimAlpha))
+            .clickable(
+                enabled = active,
+                onClickLabel = ProControlsDescription,
+                role = Role.Button,
+                onClick = { onClick?.invoke() },
+            )
+            .semantics {
+                contentDescription = description
+                if (!active) disabled()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "PRO",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (active) SightlineColors.TextPrimary else SightlineColors.TextDisabled,
+            maxLines = 1,
+        )
     }
 }
 
@@ -567,7 +708,7 @@ private fun FlipLensButton(
 }
 
 /**
- * Reserved slot for the ✦ scan entry point, which arrives in P6.
+ * Reserved slot for the scan entry point, which arrives in P6.
  *
  * Deliberately inert: no click handler, `disabled()` semantics, and a description that says so. A
  * placeholder that looks tappable and then does nothing would be worse than one that announces it

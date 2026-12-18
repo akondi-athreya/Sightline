@@ -1,7 +1,9 @@
 package app.sightline.feature_camera
 
+import app.sightline.camera.aspect.ShotAspect
 import app.sightline.camera.capabilities.CameraCapabilities
 import java.util.Locale
+import kotlin.math.round
 
 /**
  * The single source of truth for what the viewfinder screen is doing.
@@ -12,7 +14,9 @@ import java.util.Locale
  * render "Ready but not permitted", because that combination does not exist as a value.
  *
  * The type is deliberately pure Kotlin. It holds no Context, no CameraX objects and no Compose
- * state, so it can be unit-tested and logged without an Android device.
+ * state, so it can be unit-tested and logged without an Android device. That property is load
+ * bearing here: [ViewfinderCapabilities] and [viewfinderCapabilitiesOf] live in this file and are
+ * exercised by a plain-JVM test, so nothing in this file may import `android.*` or `androidx.*`.
  */
 sealed interface ViewfinderState {
 
@@ -70,28 +74,56 @@ enum class ViewfinderFailure {
 }
 
 /**
- * The aspect ratios this screen knows how to offer.
+ * The order the aspect chips are shown in: the four shot shapes the product promises.
  *
- * These are the ratios CameraX's default capture pipeline can produce. The list is *offered*, not
- * *supported*: [ViewfinderCapabilities.supportedAspectRatios] decides which of them the bound lens
- * can actually honour, and the screen draws chips only for that subset.
+ * Why a fixed order rather than the order the sensor happens to report: `availableShotAspects`
+ * groups its output by *sensor* ratio (4:3 yields 3:4 then 4:5, then 16:9 yields 9:16, then 1:1),
+ * so a device that supports everything would render 3:4, 4:5, 9:16, 1:1 and the squares would sit
+ * at the far end. Users learn a chip row by position; keeping 1:1 in the third slot everywhere means
+ * the row does not reshuffle between the back and front lens. Chips for shapes the lens cannot
+ * deliver are filtered out of this list, never added to it.
  */
-enum class AspectRatioOption(val numerator: Int, val denominator: Int) {
+private val ASPECT_CHIP_ORDER: List<ShotAspect> = listOf(
+    ShotAspect.RATIO_3_4,
+    ShotAspect.RATIO_4_5,
+    ShotAspect.RATIO_1_1,
+    ShotAspect.RATIO_9_16,
+)
 
-    FourThree(4, 3),
-    SixteenNine(16, 9),
-    OneOne(1, 1),
-    ;
+/**
+ * Display label for a shot shape, e.g. "3:4".
+ *
+ * Why this lives here instead of reading a property off [ShotAspect]: the aspect type is owned by
+ * the `:camera` module and its presentation form is not part of its contract, so the UI derives the
+ * label from the case it is drawing. The `when` is exhaustive over the enum, which means adding a
+ * fifth shot shape to `:camera` fails this file at compile time instead of silently rendering a
+ * blank chip.
+ *
+ * The label is written in portrait orientation, matching the chip's meaning: 3:4 is taller than it
+ * is wide. Digits are ASCII literals, so no locale can substitute another numeral system.
+ */
+fun shotAspectLabel(aspect: ShotAspect): String = when (aspect) {
+    ShotAspect.RATIO_3_4 -> "3:4"
+    ShotAspect.RATIO_4_5 -> "4:5"
+    ShotAspect.RATIO_1_1 -> "1:1"
+    ShotAspect.RATIO_9_16 -> "9:16"
+}
 
-    /**
-     * Display label, e.g. "16:9".
-     *
-     * Formatted with [Locale.ROOT] deliberately. In a locale that uses Eastern Arabic or Devanagari
-     * digits, the default locale would render "١٦:٩" while the rest of the camera UI and every
-     * filename use ASCII digits. Root locale pins the digits and keeps the label stable.
-     */
-    val label: String
-        get() = String.format(Locale.ROOT, "%d:%d", numerator, denominator)
+/**
+ * Label for the lens's maximum optical-plus-digital zoom, e.g. "5x" or "2.5x".
+ *
+ * Formatted with [Locale.ROOT] for the same reason every other label in this module is: in a locale
+ * that uses Eastern Arabic or Devanagari digits, the default locale would render "٥x" beside ASCII
+ * text, and in a comma-decimal locale "2,5x". Root locale pins both. The trailing ".0" is dropped
+ * because "5x" is how every camera app writes it; a fractional maximum keeps one decimal.
+ */
+fun zoomLabel(maxZoomRatio: Float): String {
+    val tenths = round(maxZoomRatio * 10f) / 10f
+    return if (tenths == round(tenths)) {
+        String.format(Locale.ROOT, "%dx", tenths.toInt())
+    } else {
+        String.format(Locale.ROOT, "%.1fx", tenths)
+    }
 }
 
 /**
@@ -99,38 +131,83 @@ enum class AspectRatioOption(val numerator: Int, val denominator: Int) {
  *
  * This is a UI model, not a hardware report. The camera module's report answers "what can the
  * sensor do"; this answers "which controls should the viewfinder draw", which is the only question
- * the composables need answered.
+ * the composables need answered. Every field is derived from a [CameraCapabilities] value by
+ * [viewfinderCapabilitiesOf]; none of them is a constant, because a constant here is a promise the
+ * hardware may not keep.
+ *
+ * Why a separate type at all: the screen draws four things that can each be impossible (flash,
+ * aspect chips, zoom, pro controls), and a `false` in this object is a decision already made. A
+ * composable that gated on `CameraCapabilities` directly would have to re-derive the same gates,
+ * and the second derivation is where they drift apart.
  */
 data class ViewfinderCapabilities(
-    /** True when the bound lens has a flash unit that the app is allowed to fire. */
+    /** True when the bound lens has a flash unit the app may fire. Drives the flash toggle. */
     val hasFlash: Boolean,
-    /** True when a second lens exists to switch to. */
+    /**
+     * True when a second lens exists to switch to.
+     *
+     * Not a hardware-report field: the probe describes one lens at a time, so "is there another
+     * one" is a question only the session can answer, and it answers by trying. Flipping is left on
+     * because a failed switch is a no-op the session already handles; hiding the button would
+     * strand users on devices where the front camera exists but the report does not mention it.
+     */
     val canFlipLens: Boolean,
-    /** Ratios the bound lens can capture, in the order the chips should be shown. */
-    val supportedAspectRatios: List<AspectRatioOption>,
+    /**
+     * Shot shapes the bound lens can deliver, in chip order.
+     *
+     * Empty when the sensor size is unknown - an honest "we do not know", which the screen renders
+     * as no chips rather than as an invented 3:4.
+     */
+    val shotAspects: List<ShotAspect>,
+    /** True when the lens can honour at least one manual control, i.e. the pro panel is real. */
+    val proAvailable: Boolean,
+    /** True when the lens reports a zoom range wider than 1x. */
+    val canZoom: Boolean,
+    /** The reported maximum zoom ratio, or null when the lens did not report one. */
+    val maxZoomRatio: Float?,
 ) {
 
     /**
-     * A chip row that offers exactly one ratio is noise: it cannot change anything, and it would
-     * cover part of the image for no benefit. The row is drawn only when there is a choice.
+     * The shape a capture uses until the user picks another one.
+     *
+     * Null when nothing is known, which the screen must treat as "do not touch the crop": the
+     * caller's `CropGeometry` default is a better guess than anything this object could invent.
+     */
+    val defaultAspect: ShotAspect?
+        get() = shotAspects.firstOrNull()
+
+    /**
+     * The chip row is drawn only when there is a choice.
+     *
+     * A row of one chip cannot change anything, covers part of the image, and - because the single
+     * chip would already be selected - reads as a broken control. The one case where this matters
+     * is a square-only sensor: [defaultAspect] still reports 1:1, so the capture keeps its shape
+     * while the row stays hidden.
      */
     val showsAspectRatioChips: Boolean
-        get() = supportedAspectRatios.size > 1
+        get() = shotAspects.size > 1
+
+    /** Label for the zoom affordance, or null when the lens reports no zoom range. */
+    val zoomLabel: String?
+        get() = maxZoomRatio?.let(::zoomLabel)
 
     companion object {
         /**
-         * The profile used when nothing is known about the lens.
+         * The profile used when nothing is known about the lens: no report yet, or the probe
+         * failed.
          *
-         * It assumes the least: no flash (so the toggle is hidden rather than offered and inert) and
-         * a single 4:3 ratio (so no chip can promise a ratio the sensor might reject). Flipping is
-         * left on because a failed switch is a no-op that the session already handles; hiding the
-         * button would strand users on devices where the front camera exists but the report does
-         * not mention it.
+         * Every control is off. That is the honest reading of "no report", and it is what makes the
+         * screen safe to draw before the session has resolved a lens: no flash toggle that would
+         * fire nothing, no chip that promises a shape the sensor may reject, no pro affordance over
+         * a lens that may be LEGACY. Flipping stays on for the reason given on [canFlipLens].
          */
-        val Conservative: ViewfinderCapabilities = ViewfinderCapabilities(
+        val NothingKnown: ViewfinderCapabilities = ViewfinderCapabilities(
             hasFlash = false,
             canFlipLens = true,
-            supportedAspectRatios = listOf(AspectRatioOption.FourThree),
+            shotAspects = emptyList(),
+            proAvailable = false,
+            canZoom = false,
+            maxZoomRatio = null,
         )
     }
 }
@@ -138,17 +215,36 @@ data class ViewfinderCapabilities(
 /**
  * Maps the camera module's capability report onto the controls this screen may draw.
  *
- * IMPORTANT - this mapping is intentionally conservative and incomplete. `CameraSession` builds its
- * report with `CameraCapabilities.from(lens)`, but the `CameraCapabilities` source file was not part
- * of the attachments for this task, so the names and units of its flash and aspect-ratio properties
- * are unknown here. Guessing them would produce code that reads fields which may not exist, so this
- * function returns [ViewfinderCapabilities.Conservative] for every input and the real mapping is
- * injected by the caller through `ViewfinderScreen(capabilitiesOf = ...)` once the report's shape is
- * confirmed. Nothing else in the screen has to change when that happens.
+ * The mapping is a straight read of the report, one gate per affordance, because
+ * [CameraCapabilities] has already done the hard part: it is where an unrecognised hardware level,
+ * a malformed range and a dishonest manual-sensor claim are turned into `false`. Re-deciding any of
+ * that here would create a second, divergent opinion about the same hardware. Concretely:
+ *
+ *  - flash comes from [CameraCapabilities.flashAvailable], a fact about the lens;
+ *  - the chips come from [CameraCapabilities.availableShotAspects], which is empty when the sensor
+ *    geometry is unknown, so an unknown sensor shows no chips instead of an invented 3:4;
+ *  - zoom comes from [CameraCapabilities.canZoom], which is false for a fixed-focus, fixed-zoom
+ *    lens and for a missing range;
+ *  - the pro affordance comes from [CameraCapabilities.supportsAnyManualControl], which is true
+ *    only when a manual control can actually be driven - a LEGACY device fails it, and so does a
+ *    FULL device with unusable ISO and shutter ranges.
+ *
+ * No field of this result is hardcoded to a device class, which is the defect being fixed: the
+ * previous implementation returned a fixed "no flash, 4:3 only" profile for every input.
  *
  * @param report the raw report for the bound lens, or null when the session has not resolved one
- *   (probe failure, camera not yet bound).
+ *   (probe failure, camera not yet bound). Null maps to [ViewfinderCapabilities.NothingKnown].
  */
-@Suppress("UNUSED_PARAMETER")
-fun viewfinderCapabilitiesOf(report: CameraCapabilities?): ViewfinderCapabilities =
-    ViewfinderCapabilities.Conservative
+fun viewfinderCapabilitiesOf(report: CameraCapabilities?): ViewfinderCapabilities {
+    if (report == null) return ViewfinderCapabilities.NothingKnown
+
+    val available: Set<ShotAspect> = report.availableShotAspects.toSet()
+    return ViewfinderCapabilities(
+        hasFlash = report.flashAvailable,
+        canFlipLens = true,
+        shotAspects = ASPECT_CHIP_ORDER.filter { aspect -> aspect in available },
+        proAvailable = report.supportsAnyManualControl,
+        canZoom = report.canZoom,
+        maxZoomRatio = report.maxZoomRatio,
+    )
+}
