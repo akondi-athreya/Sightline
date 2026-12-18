@@ -52,6 +52,25 @@ jobs:
       - name: Unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
 
+      - name: Show failing tests
+        if: failure()
+        run: |
+          python3 - <<'EOS'
+          import glob, xml.etree.ElementTree as ET
+          total = 0
+          for f in glob.glob('**/build/test-results/**/*.xml', recursive=True):
+              try:
+                  root = ET.parse(f).getroot()
+              except Exception:
+                  continue
+              for tc in root.iter('testcase'):
+                  for bad in list(tc.findall('failure')) + list(tc.findall('error')):
+                      total += 1
+                      print("FAIL:", tc.get('classname') + "." + tc.get('name'))
+                      print("   ", (bad.get('message') or '')[:400].replace("\n", " "))
+          print("TOTAL FAILURES:", total)
+          EOS
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
