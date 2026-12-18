@@ -7,13 +7,13 @@ Single source of truth for progress. The orchestrator updates this; nobody else 
 | Phase | Status | Gate evidence | Notes |
 |---|---|---|---|
 | P0 Foundations | 🟢 green | assembleDebug + testDebugUnitTest, APK 16.4 MB | 1 criterion blocked on hardware |
-| P1 Camera core | ⬜ not started | — | blocked on P0 gate |
-| P2 Render engine | ⬜ not started | — | |
-| P3 Develop UI | ⬜ not started | — | |
+| P1 Camera core | 🟢 code-green, hw-pending | CI green; QA FAIL fixed; viewfinder gating wired | never run on a device |
+| P2 Render engine | 🟡 in progress | P2.1 maths + P2.2 graph done, 49 tests; GLSL validated | GL code never executed |
+| P3 Develop UI | 🟡 P3.1 only | recipe model + codec, 49 tests | UI not started |
 | P4 Finish | ⬜ not started | — | |
 | P5 Library | ⬜ not started | — | |
-| P6 Coach | ⬜ not started | — | |
-| P7 Poses | ⬜ not started | — | |
+| P6 Coach | 🟡 P6.1 only | solver, 48 tests, 25/25 mutations killed | detector/tracker/auto-scan not started |
+| P7 Poses | 🟡 P7.1 only | 244 deterministic placeholders | registry/overlay not started |
 | P8 Integration | ⬜ not started | — | |
 | P9 Hardening | ⬜ not started | — | |
 
