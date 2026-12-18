@@ -158,6 +158,7 @@ fun ViewfinderScreen(
     onAspectSelected: (ShotAspect) -> Unit = {},
     onOpenProControls: (() -> Unit)? = null,
     onCaptureError: (Throwable) -> Unit = {},
+    onSessionReady: (CameraSession) -> Unit = {},
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -197,6 +198,13 @@ fun ViewfinderScreen(
     DisposableEffect(session) {
         onDispose { session.stop() }
     }
+
+    // Hand the session to the host so it can reach the bound ImageCapture use case at shutter
+    // time. The screen still creates and destroys the session - this is a read-only seam, not a
+    // transfer of ownership. It exists because CaptureController needs the use case that is bound
+    // at the instant of capture, and only this composable knows which one that is after a lens
+    // switch.
+    LaunchedEffect(session) { onSessionReady(session) }
 
     var phase by remember(session) { mutableStateOf(BindingPhase.Idle) }
     var retryToken by remember(session) { mutableStateOf(0) }
