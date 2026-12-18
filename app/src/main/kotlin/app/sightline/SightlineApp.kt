@@ -2,6 +2,7 @@ package app.sightline
 
 import androidx.activity.compose.BackHandler
 import androidx.camera.core.ImageCapture
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -39,6 +40,7 @@ import app.sightline.core_ui.theme.MinTouchTarget
 import app.sightline.core_ui.theme.SightlineColors
 import app.sightline.core_ui.theme.Space
 import app.sightline.feature_camera.ViewfinderScreen
+import app.sightline.feature_develop.DevelopScreen
 import java.util.Locale
 import kotlinx.coroutines.launch
 
@@ -70,6 +72,7 @@ private val ProbeChipVerticalPadding = Space.sm
  * being updated, and it costs no dependency, no back-stack machinery and no saved-state graph.
  */
 private enum class SightlineDestination {
+    Develop,
     /** The live camera. The default, because the app is a camera. */
     Viewfinder,
 
@@ -105,6 +108,10 @@ fun SightlineApp(
     imageCaptureProvider: () -> ImageCapture? = ::boundImageCapture,
 ) {
     var destination by rememberSaveable { mutableStateOf(SightlineDestination.Viewfinder) }
+
+    // The photo the editor is working on. The gallery copy is preferred because it is the file the
+    // user can actually find; the private master is the fallback when publishing failed.
+    var developUri by remember { mutableStateOf<Uri?>(null) }
 
     // The shot shape the next capture should be cropped to. Recorded here rather than inside the
     // screen because the crop is applied by CropGeometry at capture time, which is the caller's
@@ -154,7 +161,11 @@ fun SightlineApp(
     // whether a shot is running, and the two can disagree after cancellation. One path, one flag.
     val onCapture: suspend () -> Unit = {
         when (val result = captureController.capture()) {
-            is CaptureResult.Success -> showMessage(savedMessage(result))
+            is CaptureResult.Success -> {
+                showMessage(savedMessage(result))
+                developUri = result.galleryUri ?: result.uri
+                destination = SightlineDestination.Develop
+            }
             is CaptureResult.Failure -> showMessage(result.reason)
         }
     }
@@ -162,7 +173,7 @@ fun SightlineApp(
     // Leaving the probe returns to the camera, which is what a back press means on a screen that
     // was opened from the viewfinder. On the viewfinder itself back is left alone so it exits the
     // activity normally.
-    BackHandler(enabled = destination == SightlineDestination.Probe) {
+    BackHandler(enabled = destination != SightlineDestination.Viewfinder) {
         destination = SightlineDestination.Viewfinder
     }
 
@@ -179,6 +190,21 @@ fun SightlineApp(
                 onCaptureError = { throwable -> showMessage(describe(throwable)) },
                 onSessionReady = { session -> readySession = session },
             )
+
+            SightlineDestination.Develop -> {
+                val uri = developUri
+                if (uri == null) {
+                    // Reachable only if the editor is entered without a photo; go back rather than
+                    // showing an empty canvas that looks like a bug.
+                    destination = SightlineDestination.Viewfinder
+                } else {
+                    DevelopScreen(
+                        modifier = Modifier.fillMaxSize(),
+                        photoUri = uri,
+                        onDone = { destination = SightlineDestination.Viewfinder },
+                    )
+                }
+            }
 
             SightlineDestination.Probe -> ProbeScreen()
         }
