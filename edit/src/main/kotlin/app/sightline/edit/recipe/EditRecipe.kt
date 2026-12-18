@@ -140,6 +140,11 @@ data class CurvePoint(
  * renderer's behaviour depend on how it interprets "no points", whereas the two-point diagonal is
  * unambiguously a no-op. List order is significant and preserved exactly: the curve is interpolated
  * along the points as given, so sorting them on read would change the picture.
+ *
+ * The type permits an empty list, and the codec preserves one: a recipe whose curve list is empty
+ * round-trips as empty rather than being "repaired" into the identity curve, while a recipe whose
+ * curve key is simply missing still decodes to the identity curve above. "The user cleared this
+ * curve" and "this file never mentioned this curve" are different states and stay different.
  */
 data class CurveSet(
     val rgb: List<CurvePoint> = listOf(CurvePoint(0f, 0f), CurvePoint(1f, 1f)),

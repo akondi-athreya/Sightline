@@ -14,7 +14,8 @@ package app.sightline.edit.recipe
  * 2. SCHEMA IS TOLERANT. Inside a syntactically valid document:
  *      - unknown keys are ignored,
  *      - missing keys fall back to the model default,
- *      - a key whose value has the wrong type falls back to the model default.
+ *      - a key whose value has the wrong type falls back to the model default,
+ *      - EXCEPT `version`, which is absent-or-unreadable-fatal (see [migrate] and [readVersion]).
  *    WHY: recipes are written by many builds of this app and read by many others. A build that adds
  *    `effects.bloom` must not break an older build reading its files, and a key that arrives as
  *    `"0.5"` instead of `0.5` (an earlier build, a hand-edited file, a schema slip) must not cost the
@@ -219,22 +220,39 @@ object RecipeCodec {
     /**
      * Reads the declared version and walks it forward to [CURRENT_VERSION].
      *
-     * A missing version means version 1: recipes predate nothing else, and defaulting to 1 is what
-     * lets a hand-written `{}` decode to the identity recipe.
+     * ABSENT AND UNREADABLE ARE DIFFERENT, AND THE DIFFERENCE IS THE WHOLE POINT
      *
-     * A version *newer* than this build throws, naming both numbers. This is the one deliberately
-     * intolerant case: we cannot represent fields we do not know about, so decoding would silently
-     * discard a newer build's edits and then re-encode the lossy result over the user's file. Failing
-     * loudly lets the caller keep the file intact and tell the user to update.
+     * An absent `version` means version 1. Recipes predate nothing else, `{}` has always meant "the
+     * identity recipe", and every file written before the key existed is a v1 file. Defaulting to 1
+     * there is not a guess: it is the only reading that keeps those files opening.
+     *
+     * A *present* `version` that is not a whole number is not a v1 file, and must not be treated as
+     * one. `{"version":"2"}`, `{"version":2.5}`, `{"version":null}` and `{"version":2147483648}` are
+     * all documents written by something that meant *some* version, and every one of them used to
+     * fall through the tolerant [intOr] reader and decode as version 1. That is the worst possible
+     * outcome: the fields a newer build wrote are dropped by the tolerant field readers (they do not
+     * exist in v1), the recipe is then re-encoded as `"version":1`, and the loss is written back over
+     * the user's file. The user sees a photo with some edits missing and no error at all. So an
+     * unreadable version throws, naming the offending value, exactly like a version that is too new.
+     * The tolerant-schema policy above is deliberately per *field*, and this field is not one of
+     * them: it is the field that tells us whether the other fields mean what we think they mean.
+     *
+     * A version *newer* than this build throws, naming both numbers, for the same reason: we cannot
+     * represent fields we do not know about, so decoding would silently discard a newer build's edits
+     * and then re-encode the lossy result over the user's file. Failing loudly lets the caller keep
+     * the file intact and tell the user to update.
      *
      * [migrateFrom1] is the seam for future hops. When version 2 arrives it will rewrite a v1 document
      * into v2 shape and call the next hop, so this function's shape never changes and v1 files keep
      * working forever.
+     *
+     * @throws RecipeFormatException if the text is not valid JSON, is not a JSON object, declares a
+     * version that is present but not a whole number, or declares one this build cannot represent.
      */
     fun migrate(json: String): EditRecipe {
         val root = Json.parse(json) as? JsonObject
             ?: throw RecipeFormatException("Recipe document must be a JSON object")
-        val version = root.intOr("version", 1)
+        val version = readVersion(root)
         if (version < 1) {
             throw RecipeFormatException("Recipe version $version is invalid; the lowest supported version is 1")
         }
@@ -245,6 +263,64 @@ object RecipeCodec {
         }
         val upgraded = migrateFrom1(root)
         return decodeCurrent(upgraded, version)
+    }
+
+    /**
+     * Reads `version` strictly: absent is 1, present must be a whole number this build can hold.
+     *
+     * This is the one reader in the file that throws, and it exists because [intOr] cannot answer the
+     * question that matters. `intOr("version", 1)` collapses "no key" and "a key holding a string, a
+     * fraction, null, a boolean, an array or an out-of-range integer" into the same answer, 1, and the
+     * second group is a document from a format we do not understand being decoded as if it were ours.
+     * [JsonObject.has] separates them: absence defaults, presence must be readable.
+     *
+     * A present value is accepted only when it is a [JsonNumber] whose literal is integral and inside
+     * Int range. `2.0` and `2e0` are accepted as 2 because they are whole numbers; `1.5`, `1e999`,
+     * `"2"`, `null`, `true` and `[2]` are rejected, and the message quotes the value so a bug report
+     * from the field says which document shape broke.
+     *
+     * @throws RecipeFormatException if the key is present but not a whole number.
+     */
+    private fun readVersion(root: JsonObject): Int {
+        if (!root.has("version")) return 1
+        val raw = root["version"]
+        val number = raw as? JsonNumber
+        val parsed = number?.toIntOrNull()
+        if (parsed == null) {
+            throw RecipeFormatException(
+                "Recipe version must be a whole number, but was " + describeValue(raw) +
+                    "; only an absent version may default to $CURRENT_VERSION"
+            )
+        }
+        return parsed
+    }
+
+    /**
+     * Renders a parsed value compactly and unambiguously for an error message.
+     *
+     * Depth is capped so that a hostile or corrupt document cannot make an error message itself the
+     * expensive part of failing, and so that no recursion here can overflow the stack on a document
+     * the parser was willing to accept.
+     */
+    private fun describeValue(value: JsonValue?, depth: Int = 0): String = when (value) {
+        null -> "absent"
+        is JsonNumber -> value.literal
+        is JsonString -> "\"" + value.value + "\""
+        is JsonBoolean -> value.value.toString()
+        JsonNull -> "null"
+        is JsonArray -> if (depth >= 2) {
+            "[...]"
+        } else {
+            "[" + value.items.joinToString(",") { describeValue(it, depth + 1) } + "]"
+        }
+
+        is JsonObject -> if (depth >= 2) {
+            "{...}"
+        } else {
+            "{" + value.fields.entries.joinToString(",") { (key, child) ->
+                "\"" + key + "\":" + describeValue(child, depth + 1)
+            } + "}"
+        }
     }
 
     /**
@@ -359,13 +435,24 @@ object RecipeCodec {
     /**
      * Reads one curve, preserving the order the points were written in.
      *
-     * A point missing either coordinate is skipped rather than defaulted, because a point at (0,0) is
-     * a meaningful curve control, not a neutral placeholder; inventing one would bend the curve. If no
-     * usable point survives, the identity curve is returned, so a corrupt curve renders as "no curve"
-     * instead of collapsing the image to black.
+     * THREE INPUTS, THREE DELIBERATELY DIFFERENT ANSWERS - the distinction is the point of this method:
+     *
+     *  - key ABSENT (or not an array): [fallback], i.e. the model's identity curve. An old file that
+     *    never mentioned curves is a file with no curve, which renders as the diagonal.
+     *  - key present as an EMPTY array `[]`: the empty list. "No curve" and "a curve with no control
+     *    points" are not the same statement, and the writer emits `[]` for an empty list, so decoding
+     *    it as the identity curve would mean `decode(encode(r)) != r` for every recipe whose curve the
+     *    user cleared. That is the fixed-point property the whole persistence layer rests on, and it
+     *    held for every field but this one.
+     *  - key present as a NON-EMPTY array: the usable points, in order. A point missing either
+     *    coordinate is skipped rather than defaulted, because (0,0) is a meaningful control point, not
+     *    a neutral placeholder, and inventing one would bend the curve. If no usable point survives
+     *    (every element was junk), the identity curve is returned so a corrupt curve renders as "no
+     *    curve" instead of collapsing the image to black.
      */
     private fun decodeCurve(value: JsonValue?, fallback: List<CurvePoint>): List<CurvePoint> {
         val items = (value as? JsonArray)?.items ?: return fallback
+        if (items.isEmpty()) return emptyList()
         val points = ArrayList<CurvePoint>(items.size)
         for (item in items) {
             val point = item as? JsonObject ?: continue
@@ -528,6 +615,10 @@ object RecipeCodec {
 // Every reader returns the supplied default when the key is absent, when the value is JSON null, or
 // when the value is of a different JSON type than the field needs. There is no throwing path here by
 // design: the only errors that abort a decode come from the syntax layer, never from a field.
+//
+// `version` is NOT read with these. It is the one field whose unreadability is fatal, and it has its
+// own reader (RecipeCodec.readVersion) precisely so that the difference between "absent" and "present
+// but unreadable" survives: intOr answers 1 to both, and answering 1 to the second is data loss.
 
 private fun JsonObject.childObject(key: String): JsonObject? = this[key] as? JsonObject
 

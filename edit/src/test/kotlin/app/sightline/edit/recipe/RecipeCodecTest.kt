@@ -1,5 +1,6 @@
 package app.sightline.edit.recipe
 
+import java.nio.charset.StandardCharsets
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -10,6 +11,12 @@ import org.junit.Test
  * These are the contract for the whole app: every later phase assumes that a recipe survives a save
  * and load unchanged, and that a damaged file degrades instead of crashing. The tests therefore come
  * in pairs: fidelity on the happy path, and explicit graceful-degradation cases for bad input.
+ *
+ * The last four sections are the regression tests for an independent QA pass that found three silent
+ * data-loss bugs in the codec: a version that could not be read decoded as version 1, a lone surrogate
+ * survived a parse but was destroyed by the UTF-8 save, and an empty curve list did not round-trip.
+ * Every one of those tests fails against the code as it was before the fix, which is the only thing
+ * that makes them worth having.
  */
 class RecipeCodecTest {
 
@@ -350,6 +357,360 @@ class RecipeCodecTest {
         assertTrue("Recipes differing in exposure must not encode identically", quietJson != loudJson)
     }
 
+    // ---- F1: the version gate: absent defaults, unreadable throws -----------------------------------
+
+    @Test
+    fun unreadableVersionIsRejectedRatherThanDowngraded() {
+        // Each document below declares *some* version. None of them is a v1 document. Each one used
+        // to fall through the tolerant intOr reader and decode as version 1, silently dropping the
+        // fields a newer build had written and then re-encoding that loss back over the user's file.
+        // The message must quote the value, so a field report identifies the document that broke.
+        expectFormatException("{\"version\":1.5}", "1.5")
+        expectFormatException("{\"version\":\"2\"}", "\"2\"")
+        expectFormatException("{\"version\":null}", "null")
+        expectFormatException("{\"version\":true}", "true")
+        expectFormatException("{\"version\":[2]}", "[2]")
+        expectFormatException("{\"version\":2147483648}", "2147483648")
+        // Overflow to infinity and a nested object are unreadable in the same way.
+        expectFormatException("{\"version\":1e999}", "1e999")
+        expectFormatException("{\"version\":{\"n\":2}}", "{\"n\":2}")
+    }
+
+    @Test
+    fun unreadableVersionMessageSaysWhyItIsFatal() {
+        val error = expectFormatException("{\"version\":\"2\"}", "\"2\"")
+        val message = error.message ?: ""
+        assertTrue("Message should name the field: $message", message.contains("version"))
+        assertTrue(
+            "Message should say an absent version is the only default: $message",
+            message.contains("absent")
+        )
+    }
+
+    @Test
+    fun unreadableVersionDoesNotDecodeAndReEncodeAsOne() {
+        // The bug's actual shape: it was not that the value was ignored, it was that the document was
+        // accepted and then rewritten with "version":1, erasing the evidence.
+        val documents = listOf(
+            "{\"version\":\"2\",\"effects\":{\"grain\":{\"amount\":0.4}}}",
+            "{\"version\":2.5,\"light\":{\"exposure\":0.4}}"
+        )
+        for (document in documents) {
+            val rejected: RecipeFormatException? = try {
+                RecipeCodec.decode(document)
+                null
+            } catch (caught: RecipeFormatException) {
+                caught
+            }
+            if (rejected == null) {
+                throw AssertionError("Unreadable version was decoded instead of rejected: $document")
+            }
+        }
+    }
+
+    @Test
+    fun absentVersionDefaultsToOne() {
+        // The other half of the rule: absence is not an error, it is the pre-versioning format.
+        assertEquals(1, RecipeCodec.decode("{}").version)
+        val noVersionKey = RecipeCodec.decode("{\"light\":{\"exposure\":0.5}}")
+        assertEquals(1, noVersionKey.version)
+        assertEquals(0.5f, noVersionKey.light.exposure, 0f)
+        // Whole numbers written in other legal spellings are still read as that version.
+        assertEquals(1, RecipeCodec.decode("{\"version\":1.0}").version)
+        assertEquals(1, RecipeCodec.decode("{\"version\":1e0}").version)
+        assertEquals(1, RecipeCodec.decode("{\"version\":1,\"light\":{\"exposure\":0.5}}").version)
+    }
+
+    @Test
+    fun outOfRangeVersionStillThrowsWithItsOwnMessage() {
+        // Range checking is unchanged by the strict read: 0 and 99 are readable numbers, just not
+        // versions this build can use, and they keep their specific messages.
+        expectFormatException("{\"version\":0}", "0")
+        expectFormatException("{\"version\":99}", "99")
+        expectFormatException("{\"version\":-1}", "-1")
+    }
+
+    // ---- F2: lone surrogates are rejected, valid pairs survive UTF-8 -------------------------------
+
+    @Test
+    fun loneHighSurrogateIsRejectedAtParseTime() {
+        // "\uD83D" is half of the camera glyph. In memory it is a 1-char String holding 0xD83D; the
+        // moment it is written as UTF-8 it becomes 0x3F, '?'. It is refused rather than repaired.
+        val error = expectJsonFormatException("\"\\uD83D\"", "surrogate")
+        val message = error.message ?: ""
+        assertTrue("Message should name the offset: $message", message.contains("index"))
+        assertTrue("Message should name the code unit: $message", message.contains("D83D"))
+    }
+
+    @Test
+    fun loneLowSurrogateIsRejectedAtParseTime() {
+        expectJsonFormatException("\"\\uDCF7\"", "surrogate")
+    }
+
+    @Test
+    fun rawLoneSurrogateInDocumentIsRejected() {
+        // Not escaped: the unpaired unit arrives literally in the text, and is caught the same way.
+        val loneHigh = "\"" + '\uD83D' + "\""
+        expectJsonFormatException(loneHigh, "surrogate")
+    }
+
+    @Test
+    fun highSurrogateFollowedByOrdinaryCharacterIsRejected() {
+        expectJsonFormatException("\"\\uD83Dabc\"", "surrogate")
+        expectJsonFormatException("\"\\uD83D\\uD83D\"", "surrogate")
+    }
+
+    @Test
+    fun loneSurrogateInARecipeIsRejectedToo() {
+        // Through the codec, not just the parser: a device name is a String like any other.
+        expectFormatException("{\"meta\":{\"device\":\"cam \\uD83D\"}}", "surrogate")
+    }
+
+    @Test
+    fun validSurrogatePairRoundTripsThroughUtf8Bytes() {
+        val text = "{\"meta\":{\"device\":\"cam \\ud83d\\udcf7\"}}"
+        val decoded = RecipeCodec.decode(text)
+        val expected = "cam " + "\uD83D\uDCF7"
+        assertEquals(expected, decoded.meta.device)
+
+        val encoded = RecipeCodec.encode(decoded)
+        val bytes = encoded.toByteArray(StandardCharsets.UTF_8)
+        val reread = RecipeCodec.decode(String(bytes, StandardCharsets.UTF_8))
+
+        assertEquals(decoded, reread)
+        // The glyph survives as its four UTF-8 bytes, not as one '?'.
+        assertTrue("The pair was mangled: $encoded", encoded.contains(expected))
+        assertTrue("The pair was mangled in the bytes", String(bytes, StandardCharsets.UTF_8).contains(expected))
+        assertEquals(encoded, RecipeCodec.encode(reread))
+    }
+
+    @Test
+    fun encodingARecipeWithALoneSurrogateIsRejected() {
+        // The parse-side fix stops a file producing this, but a tree can also be built in code. The
+        // writer must not turn it into '?' either.
+        val recipe = EditRecipe(meta = ShotMeta(device = "cam " + '\uD83D'))
+        val error = captureEncodeException(recipe)
+        assertTrue(
+            "Message should name the surrogate: " + error.message,
+            error.message?.contains("surrogate") == true
+        )
+    }
+
+    @Test
+    fun fullRecipeSurvivesTheUtf8PersistencePath() {
+        // The documented save path is encode -> UTF-8 bytes -> file -> UTF-8 string -> decode.
+        val recipe = EditRecipe(
+            look = LookRecipe(id = "caf\u00e9 " + "\uD83D\uDCF7", strength = 0.5f),
+            meta = ShotMeta(lens = "\u00b5" + "4/3 12-40", device = "Pixel 9 \u2014 \u00e9dition")
+        )
+        val bytes = RecipeCodec.encode(recipe).toByteArray(StandardCharsets.UTF_8)
+        assertEquals(recipe, RecipeCodec.decode(String(bytes, StandardCharsets.UTF_8)))
+    }
+
+    // ---- F3: an empty curve list is a value, not a fallback ----------------------------------------
+
+    @Test
+    fun emptyCurveListRoundTripsAsEmpty() {
+        val recipe = EditRecipe(
+            color = ColorRecipe(
+                curves = CurveSet(rgb = emptyList(), r = emptyList(), g = emptyList(), b = emptyList())
+            )
+        )
+        val encoded = RecipeCodec.encode(recipe)
+        assertTrue("Encoder should write an empty array: $encoded", encoded.contains("\"rgb\":[]"))
+
+        val decoded = RecipeCodec.decode(encoded)
+        assertEquals(emptyList<CurvePoint>(), decoded.color.curves.rgb)
+        assertEquals(emptyList<CurvePoint>(), decoded.color.curves.r)
+        assertEquals(emptyList<CurvePoint>(), decoded.color.curves.g)
+        assertEquals(emptyList<CurvePoint>(), decoded.color.curves.b)
+        assertEquals(recipe, decoded)
+        // Fixed point: encode -> decode -> encode is byte-identical.
+        assertEquals(encoded, RecipeCodec.encode(decoded))
+    }
+
+    @Test
+    fun absentCurveKeyGivesIdentityCurve() {
+        // The distinction the fix turns on: absent means identity, empty means empty.
+        val decoded = RecipeCodec.decode("{\"color\":{\"curves\":{}}}")
+        assertEquals(CurveSet(), decoded.color.curves)
+        assertEquals(
+            listOf(CurvePoint(0f, 0f), CurvePoint(1f, 1f)),
+            decoded.color.curves.rgb
+        )
+
+        val emptyCurves = EditRecipe(
+            color = ColorRecipe(
+                curves = CurveSet(rgb = emptyList(), r = emptyList(), g = emptyList(), b = emptyList())
+            )
+        )
+        assertTrue(
+            "An absent curve key and an empty curve list must not encode identically",
+            RecipeCodec.encode(decoded) != RecipeCodec.encode(emptyCurves)
+        )
+        assertTrue(RecipeCodec.decode(RecipeCodec.encode(decoded)) != emptyCurves)
+    }
+
+    @Test
+    fun oneEmptyCurveAmongPopulatedOnesRoundTrips() {
+        val curves = CurveSet(
+            rgb = emptyList(),
+            r = listOf(CurvePoint(0f, 0.1f), CurvePoint(1f, 0.9f)),
+            g = emptyList(),
+            b = listOf(CurvePoint(0.5f, 0.5f))
+        )
+        val recipe = EditRecipe(color = ColorRecipe(curves = curves))
+        val decoded = RecipeCodec.decode(RecipeCodec.encode(recipe))
+        assertEquals(recipe, decoded)
+        assertEquals(emptyList<CurvePoint>(), decoded.color.curves.g)
+        assertEquals(2, decoded.color.curves.r.size)
+    }
+
+    @Test
+    fun curveArrayOfUnusablePointsStillFallsBackToIdentity() {
+        // Unchanged policy, pinned here so the empty-list fix cannot be read as "any junk is empty":
+        // a non-empty array with no usable point is a corrupt curve, not a cleared one.
+        val decoded = RecipeCodec.decode("{\"color\":{\"curves\":{\"rgb\":[1,2,3]}}}")
+        assertEquals(listOf(CurvePoint(0f, 0f), CurvePoint(1f, 1f)), decoded.color.curves.rgb)
+    }
+
+    // ---- F4: non-finite floats are rejected, never written as 0 -----------------------------------
+
+    @Test
+    fun nonFiniteFloatIsRejectedAtEncode() {
+        // Writing 0 for NaN is silent data loss: the file would decode to a different recipe than the
+        // one that was encoded. Rejected at the writer, so every Float field is covered at once.
+        assertEncodeRejectsNonFinite(EditRecipe(light = LightRecipe(exposure = Float.NaN)), "NaN")
+        assertEncodeRejectsNonFinite(
+            EditRecipe(light = LightRecipe(contrast = Float.POSITIVE_INFINITY)),
+            "+Infinity"
+        )
+        assertEncodeRejectsNonFinite(
+            EditRecipe(light = LightRecipe(highlights = Float.NEGATIVE_INFINITY)),
+            "-Infinity"
+        )
+        // Not just the light block: a curve point is a Float too.
+        assertEncodeRejectsNonFinite(
+            EditRecipe(
+                color = ColorRecipe(
+                    curves = CurveSet(rgb = listOf(CurvePoint(0f, Float.NaN)))
+                )
+            ),
+            "NaN"
+        )
+    }
+
+    @Test
+    fun finiteExtremesStillEncodeAndRoundTrip() {
+        // The guard is about non-finite values only: the largest and smallest finite Floats, and a
+        // value that is merely very large, are all writable and must survive.
+        val recipe = EditRecipe(
+            light = LightRecipe(
+                exposure = Float.MAX_VALUE,
+                contrast = -Float.MAX_VALUE,
+                highlights = Float.MIN_VALUE,
+                shadows = 1.0e-38f
+            )
+        )
+        assertEquals(recipe, RecipeCodec.decode(RecipeCodec.encode(recipe)))
+    }
+
+    // ---- F5: duplicate keys are rejected (documented behaviour) -----------------------------------
+
+    @Test
+    fun duplicateKeysAreRejectedRatherThanLastWins() {
+        // DOCUMENTED BEHAVIOUR: a duplicate key in one object is a syntax error. Last-wins would be
+        // silent data loss of the exact kind this module exists to prevent - the second value would
+        // replace the first with nothing in the result to say a value was dropped. No writer in this
+        // app emits duplicates, so a document containing them was hand-edited or corrupted.
+        val error = expectFormatException("{\"version\":1,\"version\":99}", "Duplicate object key")
+        assertTrue(
+            "Message should name the key: " + error.message,
+            error.message?.contains("\"version\"") == true
+        )
+        expectFormatException("{\"light\":{\"exposure\":0.5,\"exposure\":0}}", "Duplicate")
+        expectFormatException("{\"a\":{\"b\":1,\"b\":2}}", "Duplicate")
+        expectFormatException("{\"a\":1,\"b\":2,\"a\":3}", "Duplicate")
+    }
+
+    @Test
+    fun sameKeyInDifferentObjectsIsNotADuplicate() {
+        // Only one object's own key list is checked; the same name nested elsewhere is normal.
+        val decoded = RecipeCodec.decode(
+            "{\"look\":{\"id\":\"portra\"},\"frame\":{\"id\":\"polaroid\"}}"
+        )
+        assertEquals("portra", decoded.look.id)
+        assertEquals("polaroid", decoded.frame.id)
+    }
+
+    // ---- F6: a leading BOM is stripped ------------------------------------------------------------
+
+    @Test
+    fun leadingBomIsStrippedBeforeParsing() {
+        val bom = '\uFEFF'
+        val decoded = RecipeCodec.decode(bom + "{\"version\":1,\"light\":{\"exposure\":0.25}}")
+        assertEquals(0.25f, decoded.light.exposure, 0f)
+        assertEquals(1, decoded.version)
+        assertEquals(EditRecipe(), RecipeCodec.decode(bom + "{}"))
+        // A BOM after whitespace is still a leading BOM.
+        assertEquals(EditRecipe(), RecipeCodec.decode(bom + "  {}"))
+        // Only a leading one: anywhere else it is still an error, and a document of nothing but a
+        // BOM is still empty.
+        expectFormatException("{}" + bom, "trailing")
+        expectFormatException(bom.toString())
+    }
+
+    // ---- F8: the writer's depth guard -------------------------------------------------------------
+
+    @Test
+    fun deepHandBuiltTreeFailsCleanlyInsteadOfOverflowingTheStack() {
+        // Built iteratively on purpose: the recursion under test is the writer's, not this test's.
+        var tree: JsonValue = Json.str("bottom")
+        var depth = 0
+        while (depth < 10_000) {
+            tree = Json.arr(listOf(tree))
+            depth++
+        }
+
+        val error: RecipeFormatException? = try {
+            Json.write(tree)
+            null
+        } catch (caught: RecipeFormatException) {
+            caught
+        }
+        if (error == null) {
+            throw AssertionError("Expected RecipeFormatException for a 10000-deep tree, but it was written")
+        }
+        assertTrue(
+            "Message should name the depth limit: " + error.message,
+            error.message?.contains("Nesting deeper than") == true
+        )
+    }
+
+    @Test
+    fun writerDepthLimitMatchesTheReader() {
+        // The reader has always refused to descend past its limit; the writer now agrees with it, so
+        // anything this build writes is something this build can read. Boundary pinned exactly.
+        val allowed = nest(64)
+        val written = Json.write(allowed)
+        assertEquals(64, written.count { character -> character == '[' })
+        Json.parse(written)
+
+        val tooDeep = nest(65)
+        val error: RecipeFormatException? = try {
+            Json.write(tooDeep)
+            null
+        } catch (caught: RecipeFormatException) {
+            caught
+        }
+        if (error == null) {
+            throw AssertionError("Expected RecipeFormatException at 65 levels of nesting")
+        }
+        // And the reader rejects that same depth, so the two limits really are the same number.
+        val deepText = "[".repeat(66) + "\"bottom\"" + "]".repeat(66)
+        expectJsonFormatException(deepText, "Nesting deeper than")
+    }
+
     // ---- helpers -----------------------------------------------------------------------------------
 
     /**
@@ -365,11 +726,64 @@ class RecipeCodecTest {
         mustMention: String? = null
     ): RecipeFormatException = captureFormatException("migrate", json, mustMention) { RecipeCodec.migrate(it) }
 
+    /** Asserts that parsing [text] as raw JSON throws, optionally that the message mentions [mustMention]. */
+    private fun expectJsonFormatException(text: String, mustMention: String? = null): RecipeFormatException {
+        val error: RecipeFormatException? = try {
+            Json.parse(text)
+            null
+        } catch (caught: RecipeFormatException) {
+            caught
+        }
+        if (error == null) {
+            throw AssertionError("Expected RecipeFormatException from Json.parse for [$text] but it parsed")
+        }
+        if (mustMention != null) {
+            val message = error.message ?: ""
+            assertTrue(
+                "Message for Json.parse on [$text] should mention '$mustMention' but was: $message",
+                message.contains(mustMention)
+            )
+        }
+        return error
+    }
+
+    /** Asserts that encoding [recipe] throws, and returns the exception so the message can be checked. */
+    private fun captureEncodeException(recipe: EditRecipe): RecipeFormatException {
+        val error: RecipeFormatException? = try {
+            RecipeCodec.encode(recipe)
+            null
+        } catch (caught: RecipeFormatException) {
+            caught
+        }
+        if (error == null) {
+            throw AssertionError("Expected RecipeFormatException from encode but it succeeded")
+        }
+        return error
+    }
+
+    private fun assertEncodeRejectsNonFinite(recipe: EditRecipe, mustMention: String) {
+        val error = captureEncodeException(recipe)
+        val message = error.message ?: ""
+        assertTrue(
+            "Message should name '$mustMention' but was: $message",
+            message.contains(mustMention)
+        )
+    }
+
+    /** A tree of [levels] nested single-element arrays around a string, built without recursion. */
+    private fun nest(levels: Int): JsonValue {
+        var tree: JsonValue = Json.str("bottom")
+        for (index in 0 until levels) {
+            tree = Json.arr(listOf(tree))
+        }
+        return tree
+    }
+
     private fun captureFormatException(
         label: String,
         json: String,
         mustMention: String?,
-        call: (String) -> EditRecipe
+        call: (String) -> Unit
     ): RecipeFormatException {
         // Capture rather than assert inside the catch, so the catch block does real work and the
         // happy path (no exception) is reported as a test failure instead of a swallowed error.
