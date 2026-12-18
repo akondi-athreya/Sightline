@@ -3,7 +3,7 @@ package app.sightline.feature_develop.curve
 import app.sightline.edit.recipe.CurvePoint
 import app.sightline.edit.recipe.CurveSet
 import app.sightline.edit.recipe.EditRecipe
-import app.sightline.feature_develop.DevelopState
+import app.sightline.feature_develop.RecipeChange
 
 /**
  * The four editable curves of the Color tool.
@@ -45,7 +45,7 @@ data class CurveChange(
     val channel: CurveChannel,
     val points: List<CurvePoint>,
     val pointIndex: Int? = null,
-) : DevelopState.RecipeChange {
+) : RecipeChange {
 
     override val coalesceKey: String?
         get() = if (pointIndex == null) null else "curve:${channel.key}:$pointIndex"

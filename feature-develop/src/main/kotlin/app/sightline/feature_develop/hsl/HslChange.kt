@@ -3,7 +3,7 @@ package app.sightline.feature_develop.hsl
 import app.sightline.edit.recipe.EditRecipe
 import app.sightline.edit.recipe.HslBand
 import app.sightline.edit.recipe.HslMixer
-import app.sightline.feature_develop.DevelopState
+import app.sightline.feature_develop.RecipeChange
 
 /**
  * The eight bands of the HSL mixer.
@@ -92,7 +92,7 @@ data class HslChange(
     val band: HslBandId,
     val channel: HslChannel,
     val value: Float,
-) : DevelopState.RecipeChange {
+) : RecipeChange {
 
     override val coalesceKey: String
         get() = "hsl:${band.key}:${channel.key}"
@@ -115,7 +115,7 @@ data class HslChange(
  */
 data class HslBandReset(
     val band: HslBandId,
-) : DevelopState.RecipeChange {
+) : RecipeChange {
 
     override val coalesceKey: String?
         get() = null

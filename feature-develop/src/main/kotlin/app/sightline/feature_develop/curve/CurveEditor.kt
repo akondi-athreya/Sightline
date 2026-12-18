@@ -41,7 +41,7 @@ import app.sightline.core_ui.theme.MinTouchTarget
 import app.sightline.core_ui.theme.SightlineColors
 import app.sightline.core_ui.theme.Space
 import app.sightline.edit.recipe.CurvePoint
-import app.sightline.feature_develop.DevelopState
+import app.sightline.feature_develop.RecipeChange
 
 /** Radius the control points are drawn at. Deliberately smaller than the touch target. */
 private val PointRadius: Dp = 4.dp

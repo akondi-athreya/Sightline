@@ -38,7 +38,7 @@ import androidx.compose.ui.unit.dp
 import app.sightline.core_ui.theme.MinTouchTarget
 import app.sightline.core_ui.theme.SightlineColors
 import app.sightline.core_ui.theme.Space
-import app.sightline.feature_develop.DevelopState
+import app.sightline.feature_develop.RecipeChange
 import java.util.Locale
 import kotlin.math.abs
 
