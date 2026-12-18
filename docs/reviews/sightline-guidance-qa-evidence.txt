@@ -1,0 +1,270 @@
+SIGHTLINE GUIDANCE SOLVER - QA EVIDENCE LOG
+date: 2026-12-18T12:23:59Z  host OS: Linux x86_64
+toolchain: info: kotlinc-jvm 2.5.0 (JRE 17.0.13+11)
+toolchain: info: kotlinc-jvm 2.1.0 (JRE 17.0.13+11)
+JDK: Picked up JAVA_TOOL_OPTIONS: -XX:CompressedClassSpaceSize=64m -XX:ReservedCodeCacheSize=64m
+
+== BASELINE 21-TEST RUN (kotlinc 2.1.0) ==
+TESTS_RUN=21 FAILURES=0 IGNORED=0 TIME_MS=22
+== BASELINE 21-TEST RUN (kotlinc 2.5.0) ==
+TESTS_RUN=21 FAILURES=0 IGNORED=0 TIME_MS=17
+
+================ Probe ================
+### P1 subject entirely outside target (subject cx=2.5, target cx=0.5)
+subject far RIGHT of frame                                 verb=MOVE_LEFT        aligned=false chg=true  dCx=-2.0 dCy=0.0 scale=1.0
+subject far LEFT of frame cx=-1.5                          verb=MOVE_RIGHT       aligned=false chg=true  dCx=2.0 dCy=0.0 scale=1.0
+
+### P2 subject == target identical, first 6 frames
+frame 1                                                    verb=HOLD_STILL       aligned=false chg=true  dCx=0.0 dCy=0.0 scale=1.0
+frame 2                                                    verb=HOLD_STILL       aligned=false chg=false dCx=0.0 dCy=0.0 scale=1.0
+frame 3                                                    verb=HOLD_STILL       aligned=false chg=false dCx=0.0 dCy=0.0 scale=1.0
+frame 4                                                    verb=HOLD_STILL       aligned=false chg=false dCx=0.0 dCy=0.0 scale=1.0
+frame 5                                                    verb=ALIGNED          aligned=true  chg=true  dCx=0.0 dCy=0.0 scale=1.0
+frame 6                                                    verb=ALIGNED          aligned=true  chg=false dCx=0.0 dCy=0.0 scale=1.0
+
+### P3 target with ZERO width / zero height
+target zero WIDTH (0.5,0.3..0.7)                           verb=HOLD_STILL       aligned=false chg=true  dCx=0.0 dCy=0.0 scale=1.0
+target zero HEIGHT                                         verb=ZOOM_OUT         aligned=false chg=true  dCx=0.0 dCy=0.0 scale=0.0
+target entirely degenerate (0,0,0,0)                       verb=ZOOM_OUT         aligned=false chg=true  dCx=-0.5 dCy=-0.5 scale=0.0
+
+### P4 negative coordinates (subject fully off-frame, top-left)
+subject rect(-0.4,-0.3,-0.2,-0.1)                          verb=ZOOM_IN          aligned=false chg=true  dCx=0.8 dCy=0.7 scale=1.9999998
+
+### P5 coordinates beyond 1.0
+subject rect(1.4,0.475,1.6,0.525)                          verb=ZOOM_IN          aligned=false chg=true  dCx=-1.0 dCy=0.0 scale=8.000003
+
+### P6 NaN / Inf inputs
+subject left=NaN                                           verb=HOLD_STILL       aligned=false chg=true  dCx=0.0 dCy=0.0 scale=1.0
+TARGET cx=NaN                                              verb=HOLD_STILL       aligned=false chg=true  dCx=NaN dCy=0.0 scale=1.0
+TARGET height=NaN                                          verb=HOLD_STILL       aligned=false chg=true  dCx=0.0 dCy=NaN scale=NaN
+roll=NaN, highlights=NaN, shadows=NaN                      verb=MOVE_RIGHT       aligned=false chg=true  dCx=0.3 dCy=0.0 scale=1.0
+subject width=+Inf                                         verb=MOVE_LEFT        aligned=false chg=true  dCx=-Infinity dCy=0.0 scale=1.0
+subject height=+Inf (scale->0)                             verb=ZOOM_OUT         aligned=false chg=true  dCx=0.0 dCy=-Infinity scale=0.0
+zero-HEIGHT subject (w=0.8)                                verb=HOLD_STILL       aligned=false chg=true  dCx=0.0 dCy=0.0 scale=1.0
+
+### P7 subject larger than the frame
+subject rect(-0.5,-0.5,1.5,1.5)                            verb=ZOOM_OUT         aligned=false chg=true  dCx=0.0 dCy=0.0 scale=0.19999999
+
+### P8 20 repeated identical off-centre frames (converge or oscillate?)
+  sequence: MOVE_RIGHT  (distinct count=1)
+  full: MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT
+
+### P9 alternating frames that jitter by 0.001 (cx 0.569 <-> 0.571, tol edge 0.07)
+  HOLD_STILL/-0.069000 | HOLD_STILL/-0.069700 | HOLD_STILL/-0.069455 | HOLD_STILL/-0.069996 | ALIGNED/-0.069647 | ALIGNED/-0.070121 | ALIGNED/-0.069728 | ALIGNED/-0.070174 | ALIGNED/-0.069763 | ALIGNED/-0.070196 | ALIGNED/-0.069777 | ALIGNED/-0.070205 | ALIGNED/-0.069783 | ALIGNED/-0.070209 | ALIGNED/-0.069786 | ALIGNED/-0.070211 | ALIGNED/-0.069787 | ALIGNED/-0.070212 | ALIGNED/-0.069788 | ALIGNED/-0.070212 | ALIGNED/-0.069788 | ALIGNED/-0.070212 | ALIGNED/-0.069788 | ALIGNED/-0.070212 | ALIGNED/-0.069788 | ALIGNED/-0.070212 | ALIGNED/-0.069788 | ALIGNED/-0.070212 | ALIGNED/-0.069788 | ALIGNED/-0.070212
+  distinct verbs = [HOLD_STILL, ALIGNED]
+  cx 0.570/0.5702 (dCx sits ON the 0.07 edge): HOLD_STILL,HOLD_STILL,HOLD_STILL,HOLD_STILL,HOLD_STILL,HOLD_STILL,HOLD_STILL,HOLD_STILL,HOLD_STILL,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT,MOVE_LEFT
+
+### P10 clock returns the SAME value every call (frozen time)
+t=1000 frame1 (MOVE_RIGHT)                                 verb=MOVE_RIGHT       aligned=false chg=true  dCx=0.3 dCy=0.0 scale=1.0
+  10 frames of blown highlights at frozen t=1000 -> MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT
+  t=1249 -> MOVE_RIGHT
+  t=1250 -> REDUCE_EXPOSURE
+
+### P11 clock goes BACKWARDS
+t=1000 MOVE_RIGHT                                          verb=MOVE_RIGHT       aligned=false chg=true  dCx=0.3 dCy=0.0 scale=1.0
+  t=5000, first blown frame -> MOVE_RIGHT (candidate pending since 5000)
+  clock jumps back to 10 and stays: 6 frames -> MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT,MOVE_RIGHT
+  clock recovers to t=5250 -> REDUCE_EXPOSURE
+
+### P12 ONE degenerate frame after an established verb
+MOVE_RIGHT frame                                           verb=MOVE_RIGHT       aligned=false chg=true  dCx=0.3 dCy=0.0 scale=1.0
+MOVE_RIGHT frame                                           verb=MOVE_RIGHT       aligned=false chg=false dCx=0.3 dCy=0.0 scale=1.0
+MOVE_RIGHT frame                                           verb=MOVE_RIGHT       aligned=false chg=false dCx=0.3 dCy=0.0 scale=1.0
+zero-area subject (detector lost it)                       verb=MOVE_RIGHT       aligned=false chg=false dCx=0.195 dCy=0.0 scale=1.5384614
+
+### P13 ONE degenerate frame while ALIGNED (does the latch survive?)
+latched                                                    verb=ALIGNED          aligned=true  chg=false dCx=0.0 dCy=0.0 scale=1.0
+ONE zero-area frame                                        verb=ALIGNED          aligned=true  chg=false dCx=0.0 dCy=0.0 scale=1.5384614
+back to perfect framing                                    verb=ALIGNED          aligned=true  chg=false dCx=0.0 dCy=0.0 scale=1.2944982
+
+### P14 can HOLD_STILL be skipped? (established MOVE_RIGHT -> 5 good frames)
+frame1 MOVE_RIGHT                                          verb=MOVE_RIGHT       aligned=false chg=true  dCx=0.3 dCy=0.0 scale=1.0
+good frame 2 (candidate HOLD_STILL)                        verb=MOVE_RIGHT       aligned=false chg=false dCx=0.195 dCy=0.0 scale=1.0
+good frame 3 (candidate HOLD_STILL)                        verb=MOVE_RIGHT       aligned=false chg=false dCx=0.12674999 dCy=0.0 scale=1.0
+good frame 4 (candidate HOLD_STILL)                        verb=MOVE_RIGHT       aligned=false chg=false dCx=0.08238751 dCy=0.0 scale=1.0
+good frame 5 (candidate HOLD_STILL)                        verb=MOVE_RIGHT       aligned=false chg=false dCx=0.053551883 dCy=0.0 scale=1.0
+good frame 6 (candidate HOLD_STILL)                        verb=MOVE_RIGHT       aligned=false chg=false dCx=0.034808725 dCy=0.0 scale=1.0
+
+### P15 MOVE_RIGHT -> HOLD_STILL persistence timing (how long is the old verb shown?)
+  good frames starting at t=1000, now t=1000+0 -> MOVE_RIGHT
+  good frames starting at t=1000, now t=1000+100 -> MOVE_RIGHT
+  good frames starting at t=1000, now t=1000+200 -> MOVE_RIGHT
+  good frames starting at t=1000, now t=1000+249 -> MOVE_RIGHT
+  good frames starting at t=1000, now t=1000+250 -> MOVE_RIGHT
+  good frames starting at t=1000, now t=1000+251 -> MOVE_RIGHT
+
+### P16 ALIGNED -> correction: how many frames, any 250 ms gate?
+  latched -> ALIGNED
+  bad frame 1 (t=+33ms) -> ALIGNED
+  bad frame 2 (t=+66ms) -> ALIGNED
+  bad frame 3 (t=+99ms) -> MOVE_LEFT
+  bad frame 4 (t=+132ms) -> MOVE_LEFT
+
+### P17 ALIGNED + a GOOD frame in between bad ones (badStreak reset?)
+  bad->ALIGNED, good->ALIGNED, bad->MOVE_LEFT, good->MOVE_LEFT, bad->MOVE_LEFT, good->MOVE_LEFT
+
+================ Probe2 ================
+### Q1 What really happens when the detector LOSTS the subject mid-stream (zero-area box every frame)
+  established: verb=MOVE_RIGHT  smoothed=99 NormRect(left=0.1, top=0.3, right=0.3, bottom=0.7)
+  zero-frame 1: verb=MOVE_RIGHT smoothedW=0.13 smoothedH=0.26 isValid=true dCx=0.195 scale=1.5384614
+  zero-frame 2: verb=MOVE_RIGHT smoothedW=0.084500015 smoothedH=0.169 isValid=true dCx=0.12674999 scale=2.3668637
+  zero-frame 3: verb=MOVE_RIGHT smoothedW=0.054924995 smoothedH=0.10985002 isValid=true dCx=0.08238751 scale=3.6413283
+  zero-frame 4: verb=MOVE_RIGHT smoothedW=0.035701245 smoothedH=0.07140252 isValid=true dCx=0.053551853 scale=5.6020427
+  zero-frame 5: verb=MOVE_RIGHT smoothedW=0.023205817 smoothedH=0.046411633 isValid=true dCx=0.034808725 scale=8.618528
+  zero-frame 6: verb=MOVE_RIGHT smoothedW=0.01508376 smoothedH=0.03016758 isValid=true dCx=0.022625685 scale=13.259267
+  zero-frame 20: verb=ZOOM_IN smoothedW=3.6269426E-5 smoothedH=7.247925E-5 isValid=true dCx=5.4359436E-5 scale=5518.821
+  guard fired on frame 38 (smoothed=null)
+  zero-frame 50: verb=HOLD_STILL smoothedW=null smoothedH=null isValid=null dCx=0.0 scale=1.0
+  zero-frame 100: verb=HOLD_STILL smoothedW=null smoothedH=null isValid=null dCx=0.0 scale=1.0
+  zero-frame 200: verb=HOLD_STILL smoothedW=null smoothedH=null isValid=null dCx=0.0 scale=1.0
+  zero-frame 400: verb=HOLD_STILL smoothedW=null smoothedH=null isValid=null dCx=0.0 scale=1.0
+  distinct verbs over 400 lost-subject frames = [MOVE_RIGHT, ZOOM_IN, HOLD_STILL]
+  firstGuardFrame = 38 (of 400)
+
+### Q2 verb held while the MEASUREMENTS say the opposite (pending-window inconsistency)
+  t=1000 subject left  -> MOVE_RIGHT dCx=0.3
+  t=1000+100 subject now far RIGHT -> verb=MOVE_RIGHT  dCx=0.055000007  (sign of dCx says the opposite of the verb)
+  t=1000+200 subject now far RIGHT -> verb=MOVE_RIGHT  dCx=-0.104249954  (sign of dCx says the opposite of the verb)
+  t=1000+249 subject now far RIGHT -> verb=MOVE_RIGHT  dCx=-0.20776248  (sign of dCx says the opposite of the verb)
+  t=1000+260 subject now far RIGHT -> verb=MOVE_RIGHT  dCx=-0.27504563  (sign of dCx says the opposite of the verb)
+
+### Q3 how long until MOVE_RIGHT -> HOLD_STILL -> ALIGNED, in frames and ms (33 ms/frame)
+  f2:MOVE_RIGHT f3:MOVE_RIGHT f4:MOVE_RIGHT f5:MOVE_RIGHT f6:MOVE_RIGHT f7:MOVE_RIGHT f8:MOVE_RIGHT f9:ALIGNED f10:ALIGNED f11:ALIGNED f12:ALIGNED f13:ALIGNED f14:ALIGNED f15:ALIGNED f16:ALIGNED f17:ALIGNED f18:ALIGNED f19:ALIGNED f20:ALIGNED
+
+### Q4 exact 250 ms boundary for a correction verb (pendingSince anchored at first sighting)
+  first blown frame at t=1000 -> MOVE_RIGHT (REDUCE_EXPOSURE pending since 1000)
+  t=1249 -> MOVE_RIGHT
+  t=1250 -> REDUCE_EXPOSURE
+
+### Q5 clock that jumps FORWARD by >=250 ms in one step (does one frame fake the window?)
+  blown frame at t=0 -> MOVE_RIGHT
+  ONE frame later at t=400 (single glitch frame, clock jumped) -> REDUCE_EXPOSURE
+
+### Q6 timestampMs is ignored (sanity: same behaviour with a wild timestamp)
+  timestampMs=Long.MAX_VALUE -> MOVE_RIGHT (clock=0); no crash
+
+### Q7 ALIGNED then ONE bad frame then good frames: does ALIGNED re-latch cleanly?
+  latched -> ALIGNED
+  one bad -> ALIGNED
+  then good frames: ALIGNED,ALIGNED,ALIGNED,ALIGNED,ALIGNED,ALIGNED,ALIGNED,ALIGNED,ALIGNED,ALIGNED
+
+### Q8 negative zero / -0.0f and exact-boundary comparisons
+  subject exactly on target centre, zero area, first frame -> HOLD_STILL
+  dCx exactly 0.07 (subject cx=0.43) -> HOLD_STILL dCx=0.06999999
+  dCx just over 0.07 (subject cx=0.4299) -> MOVE_RIGHT dCx=0.07010001
+
+================ Probe3 ================
+### R1 SIGN CONVENTION: closed loop, 40 frames, step 0.1 of frame per emitted verb
+  (a) NAIVE UI: user pans the phone IN THE DIRECTION THE VERB NAMES
+  naive controller (phone moves toward MOVE_RIGHT/MOVE_LEFT)
+    trace: 0.200:MOVE_RIGHT 0.100:MOVE_RIGHT 0.000:MOVE_RIGHT -0.100:MOVE_RIGHT -0.200:MOVE_RIGHT -0.300:MOVE_RIGHT -0.400:MOVE_RIGHT -0.500:MOVE_RIGHT -0.600:MOVE_RIGHT -0.700:MOVE_RIGHT -0.800:MOVE_RIGHT -0.900:MOVE_RIGHT -1.000:MOVE_RIGHT -1.100:MOVE_RIGHT -1.200:MOVE_RIGHT -1.300:MOVE_RIGHT -1.400:MOVE_RIGHT -1.500:MOVE_RIGHT -1.600:MOVE_RIGHT -1.700:MOVE_RIGHT -1.800:MOVE_RIGHT -1.900:MOVE_RIGHT -2.000:MOVE_RIGHT -2.100:MOVE_RIGHT -2.200:MOVE_RIGHT -2.300:MOVE_RIGHT -2.400:MOVE_RIGHT -2.500:MOVE_RIGHT -2.600:MOVE_RIGHT -2.700:MOVE_RIGHT -2.800:MOVE_RIGHT -2.900:MOVE_RIGHT -3.000:MOVE_RIGHT -3.100:MOVE_RIGHT -3.200:MOVE_RIGHT -3.300:MOVE_RIGHT -3.400:MOVE_RIGHT -3.500:MOVE_RIGHT -3.600:MOVE_RIGHT -3.700:MOVE_RIGHT
+    final subject cx = -3.7999985  (target 0.5)  | error at start 0.300 -> error at end 4.300
+  (b) SUBJECT-TRAVEL UI: the verb names where the SUBJECT must slide, so the phone pans the OPPOSITE way
+  subject-travel controller (phone pans opposite to the verb)
+    trace: 0.200:MOVE_RIGHT 0.300:MOVE_RIGHT 0.400:MOVE_RIGHT 0.500:MOVE_RIGHT 0.600:MOVE_RIGHT 0.700:MOVE_RIGHT 0.800:MOVE_RIGHT 0.900:MOVE_RIGHT 1.000:MOVE_RIGHT 1.100:MOVE_RIGHT 1.200:MOVE_RIGHT 1.300:MOVE_RIGHT 1.400:MOVE_RIGHT 1.500:MOVE_RIGHT 1.600:MOVE_LEFT 1.500:MOVE_LEFT 1.400:MOVE_LEFT 1.300:MOVE_LEFT 1.200:MOVE_LEFT 1.100:MOVE_LEFT 1.000:MOVE_LEFT 0.900:MOVE_LEFT 0.800:MOVE_LEFT 0.700:MOVE_LEFT 0.600:MOVE_LEFT 0.500:MOVE_LEFT 0.400:MOVE_LEFT 0.300:MOVE_LEFT 0.200:MOVE_LEFT 0.100:MOVE_LEFT 0.000:MOVE_LEFT -0.100:MOVE_LEFT -0.200:MOVE_LEFT -0.300:MOVE_LEFT -0.400:MOVE_LEFT -0.500:MOVE_LEFT -0.600:MOVE_RIGHT -0.500:MOVE_RIGHT -0.400:MOVE_RIGHT -0.300:MOVE_RIGHT
+    final subject cx = -0.19999999  (target 0.5)  | error at start 0.300 -> error at end 0.700
+
+### R2 the same for the vertical axis (subject above target -> verb?)
+  subject cy=0.2, target cy=0.5 -> dCy=0.3 verb=MOVE_DOWN
+  y grows DOWNWARD in this coordinate space, so dCy>0 = subject is ABOVE the target.
+  The subject must travel DOWN in frame to reach the target; the phone must tilt UP.
+
+### R3 what a naive UI would print from GuidanceState for subject cx=0.2 (verb + raw numbers)
+  verb=MOVE_RIGHT  deltaCx=0.3 (positive)  scaleRatio=1.0
+  -> a UI that draws an arrow from deltaCx points RIGHT, and a UI that labels the verb with 'Move right'
+     also points RIGHT. Both are self-consistent with the verb, and BOTH are wrong as a phone-motion cue.
+
+================ Probe4 ================
+### R1b closed loop, realistic pan step (a human pans a little per frame)
+  step   | naive (phone follows verb)        | subject-travel (phone opposite to verb)
+  0.005  | cx=  -0.400 final=MOVE_RIGHT     | cx=   0.460 final=ALIGNED
+  0.010  | cx=  -1.000 final=MOVE_RIGHT     | cx=   0.490 final=ALIGNED
+  0.020  | cx=  -2.200 final=MOVE_RIGHT     | cx=   0.560 final=ALIGNED
+  0.050  | cx=  -5.800 final=MOVE_RIGHT     | cx=   0.800 final=MOVE_LEFT
+  0.100  | cx= -11.800 final=MOVE_RIGHT     | cx=  -0.200 final=MOVE_LEFT
+  (start cx=0.2, target 0.5; converged means cx -> 0.5 and final verb ALIGNED/HOLD_STILL)
+
+================ Probe5 ================
+### Q9 how long until the zero-area guard fires when the detector LOSTS the subject (depends on where the box sits)
+  subject cx=0.02 -> guard fires at lost-frame  -1 (-0.03 s @30fps); verbs shown meanwhile=[MOVE_RIGHT, ZOOM_IN]; peak scaleRatio=4473924
+  subject cx=0.05 -> guard fires at lost-frame  -1 (-0.03 s @30fps); verbs shown meanwhile=[MOVE_RIGHT, ZOOM_IN]; peak scaleRatio=4473924
+  subject cx=0.10 -> guard fires at lost-frame  -1 (-0.03 s @30fps); verbs shown meanwhile=[MOVE_RIGHT, ZOOM_IN]; peak scaleRatio=4473924
+  subject cx=0.30 -> guard fires at lost-frame  -1 (-0.03 s @30fps); verbs shown meanwhile=[MOVE_RIGHT, ZOOM_IN]; peak scaleRatio=4473924
+  subject cx=0.50 -> guard fires at lost-frame  -1 (-0.03 s @30fps); verbs shown meanwhile=[HOLD_STILL, ZOOM_IN]; peak scaleRatio=4473924
+  subject cx=0.70 -> guard fires at lost-frame  -1 (-0.03 s @30fps); verbs shown meanwhile=[MOVE_LEFT, ZOOM_IN]; peak scaleRatio=4473924
+  subject cx=0.90 -> guard fires at lost-frame  -1 (-0.03 s @30fps); verbs shown meanwhile=[MOVE_LEFT, ZOOM_IN]; peak scaleRatio=4473924
+  subject cx=0.97 -> guard fires at lost-frame  -1 (-0.03 s @30fps); verbs shown meanwhile=[MOVE_LEFT, ZOOM_IN]; peak scaleRatio=4473924
+
+================ Probe6 ================
+### Q9b lost-subject behaviour over 400 frames (13.3 s at 30 fps)
+  seed cx=0.20, lost box at cx=0.50 -> guard fired: frame 38 (1.27 s) | smoothed=null | FINAL verb=HOLD_STILL scaleRatio=1.0
+  seed cx=0.20, lost box at cx=0.20 -> guard fired: NEVER in 400 frames | smoothed=NormRect(left=0.19999999, top=0.49999997, right=0.20000002, bottom=0.50000006) | FINAL verb=ZOOM_IN scaleRatio=4473924.0
+  seed cx=0.50, lost box at cx=0.50 -> guard fired: NEVER in 400 frames | smoothed=NormRect(left=0.49999997, top=0.49999997, right=0.50000006, bottom=0.50000006) | FINAL verb=ZOOM_IN scaleRatio=4473924.0
+  seed cx=0.90, lost box at cx=0.50 -> guard fired: frame 36 (1.20 s) | smoothed=null | FINAL verb=HOLD_STILL scaleRatio=1.0
+  seed cx=0.20, lost box at cx=0.21 -> guard fired: NEVER in 400 frames | smoothed=NormRect(left=0.20999998, top=0.49999997, right=0.21000001, bottom=0.50000006) | FINAL verb=ZOOM_IN scaleRatio=4473924.0
+  seed cx=0.50, lost box at cx=0.50 -> guard fired: NEVER in 400 frames | smoothed=NormRect(left=0.50009996, top=0.49999997, right=0.5001001, bottom=0.50000006) | FINAL verb=ZOOM_IN scaleRatio=4473924.0
+
+================ MUTATION MATRIX, kotlinc 2.1.0 (7 required mutations) ================
+=== BASELINE (unmutated copy, same harness) ===
+M0_baseline: TESTS_RUN=21 FAILURES=0 IGNORED=0 TIME_MS=17 | killed=NO
+    failing: 
+=== M1_invert_horizontal_sign ===
+M1_invert_horizontal_sign: TESTS_RUN=21 FAILURES=8 IGNORED=0 TIME_MS=20 | killed=YES
+    failing: resetRestoresTheInitialState; subjectLeftOfTargetEmitsMoveRight; changedThisFrameIsTrueOnlyOnARealTransition; alignedExitsOnlyAfterThreeBadFrames; aSingleJitteryFrameDoesNotChangeTheEmittedVerb; rollWinsOverAPositionError; subjectRightOfTargetEmitsMoveLeft; aPersistentChangeDoesEventuallyReplaceTheVerb
+=== M2_invert_vertical_sign ===
+M2_invert_vertical_sign: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=21 | killed=YES
+    failing: subjectAboveTargetEmitsMoveDownAndBelowEmitsMoveUp
+=== M3_disable_ema_alpha_1 ===
+M3_disable_ema_alpha_1: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=19 | killed=YES
+    failing: smoothingHoldsAConstantRectExactlyAndOnlyPartWayOnAStep
+=== M4_persist_window_0ms ===
+M4_persist_window_0ms: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=21 | killed=YES
+    failing: aPersistentChangeDoesEventuallyReplaceTheVerb
+=== M5_aligned_enter_4 ===
+M5_aligned_enter_4: TESTS_RUN=21 FAILURES=3 IGNORED=0 TIME_MS=22 | killed=YES
+    failing: resetRestoresTheInitialState; alignedStreakRestartsWhenASingleBadFrameInterruptsIt; alignedArrivesOnTheFifthFrameAndNotBefore
+=== M6_aligned_exit_5_symmetric ===
+M6_aligned_exit_5_symmetric: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=23 | killed=YES
+    failing: alignedExitsOnlyAfterThreeBadFrames
+=== M7_remove_div_by_zero_guard ===
+M7_remove_div_by_zero_guard: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=18 | killed=YES
+    failing: zeroAreaSubjectHoldsStillAndNeverDividesByZero
+
+================ MUTATION MATRIX, kotlinc 2.5.0 (7 required mutations) ================
+=== BASELINE (unmutated copy, same harness) ===
+M0_baseline: TESTS_RUN=21 FAILURES=0 IGNORED=0 TIME_MS=20 | killed=NO
+    failing: 
+=== M1_invert_horizontal_sign ===
+M1_invert_horizontal_sign: TESTS_RUN=21 FAILURES=8 IGNORED=0 TIME_MS=20 | killed=YES
+    failing: resetRestoresTheInitialState; subjectLeftOfTargetEmitsMoveRight; changedThisFrameIsTrueOnlyOnARealTransition; alignedExitsOnlyAfterThreeBadFrames; aSingleJitteryFrameDoesNotChangeTheEmittedVerb; rollWinsOverAPositionError; subjectRightOfTargetEmitsMoveLeft; aPersistentChangeDoesEventuallyReplaceTheVerb
+=== M2_invert_vertical_sign ===
+M2_invert_vertical_sign: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=21 | killed=YES
+    failing: subjectAboveTargetEmitsMoveDownAndBelowEmitsMoveUp
+=== M3_disable_ema_alpha_1 ===
+M3_disable_ema_alpha_1: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=27 | killed=YES
+    failing: smoothingHoldsAConstantRectExactlyAndOnlyPartWayOnAStep
+=== M4_persist_window_0ms ===
+M4_persist_window_0ms: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=18 | killed=YES
+    failing: aPersistentChangeDoesEventuallyReplaceTheVerb
+=== M5_aligned_enter_4 ===
+M5_aligned_enter_4: TESTS_RUN=21 FAILURES=3 IGNORED=0 TIME_MS=24 | killed=YES
+    failing: resetRestoresTheInitialState; alignedStreakRestartsWhenASingleBadFrameInterruptsIt; alignedArrivesOnTheFifthFrameAndNotBefore
+=== M6_aligned_exit_5_symmetric ===
+M6_aligned_exit_5_symmetric: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=21 | killed=YES
+    failing: alignedExitsOnlyAfterThreeBadFrames
+=== M7_remove_div_by_zero_guard ===
+M7_remove_div_by_zero_guard: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=22 | killed=YES
+    failing: zeroAreaSubjectHoldsStillAndNeverDividesByZero
+
+================ MUTATION MATRIX 2: boundary constants and untested paths, kotlinc 2.1.0 ================
+S1_tol_0.07_to_0.05: TESTS_RUN=21 FAILURES=0 IGNORED=0 TIME_MS=21 | *** SURVIVED *** 
+S2_roll_1.5_to_2.0: TESTS_RUN=21 FAILURES=0 IGNORED=0 TIME_MS=16 | *** SURVIVED *** 
+S3_shadow_0.20_to_0.15: TESTS_RUN=21 FAILURES=0 IGNORED=0 TIME_MS=21 | *** SURVIVED *** 
+S4_scale_in_1.25_to_1.30: TESTS_RUN=21 FAILURES=0 IGNORED=0 TIME_MS=14 | *** SURVIVED *** 
+S5_scale_out_0.80_to_0.55: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=26 | KILLED -> largeSubjectZoomsOutOrStepsBack
+S6_no_badstreak_reset: TESTS_RUN=21 FAILURES=0 IGNORED=0 TIME_MS=15 | *** SURVIVED *** 
+S7_guard_keeps_smoothed: TESTS_RUN=21 FAILURES=0 IGNORED=0 TIME_MS=20 | *** SURVIVED *** 
+S8_changed_needs_prev: TESTS_RUN=21 FAILURES=2 IGNORED=0 TIME_MS=21 | KILLED -> resetRestoresTheInitialState; changedThisFrameIsTrueOnlyOnARealTransition
+S9_persist_gt_not_gte: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=24 | KILLED -> aPersistentChangeDoesEventuallyReplaceTheVerb
+S10_shadows_before_highlights: TESTS_RUN=21 FAILURES=1 IGNORED=0 TIME_MS=14 | KILLED -> clippedHighlightsWinsOverEverythingElse
+S11_guard_on_RAW_not_smoothed: TESTS_RUN=21 FAILURES=0 IGNORED=0 TIME_MS=16 | *** SURVIVED *** 
