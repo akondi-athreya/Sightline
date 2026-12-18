@@ -42,12 +42,24 @@ import kotlin.coroutines.resume
  *  - **Then a copy to the gallery**, through [GalleryPublisher] ([MediaStoreWriter] by default),
  *    which is what makes the shot appear in `Pictures/Sightline`. This step can fail and the
  *    capture is still a success: the result carries the master plus a null
- *    [CaptureResult.Success.galleryUri], and the UI says "saved to app only". A publish failure
- *    must never cost the user the photo.
+ *    [CaptureResult.Success.galleryUri]. A publish failure must never cost the user the photo.
+ *
+ * ## Diagnostics
+ *
+ * Since the vivo report ("the shutter fires, the toast appears, no photo in the gallery") this
+ * controller also carries the *publish* result, not just its URI. [captureDetailed] returns a
+ * [CaptureOutcome] holding both the [CaptureResult] and the [GalleryPublishResult]: which attempt
+ * won, whether EXIF was copied, the absolute path and, on failure, both attempt failures. The
+ * confirmation string is derived from that by [CaptureOutcome.userMessage], which is the truthful
+ * replacement for the old "Saved" toast.
+ *
+ * Every log line here and in [MediaStoreWriter] uses the tag [TAG], so
+ * `adb logcat -s SightlineCapture` shows the whole story of one shutter press: the private write,
+ * the publish attempt number, the URI, the path and the outcome of each step.
  *
  * [uriForFile] and [galleryPublisher] are parameters with defaults and the provider lambda stays
  * last, so the existing `CaptureController(context) { imageCapture }` call sites keep meaning what
- * they meant, and a test can substitute a publisher that throws.
+ * they meant, and a test can substitute a publisher that fails.
  *
  * Separately: [capture] never throws a capture failure. Every failure path, including bugs inside
  * CameraX, comes back as [CaptureResult.Failure] so the viewfinder cannot be taken down by a failed
@@ -72,41 +84,59 @@ class CaptureController(
     /**
      * Captures one JPEG and returns where it landed.
      *
-     * Suspends until CameraX reports saved or failed. Safe to call repeatedly and safe to call
-     * while the session is being rebound; it reports a failure instead of throwing in that case.
+     * The gallery detail is dropped here; [captureDetailed] keeps it. This overload exists because
+     * the viewfinder only needs the [CaptureResult], and changing every call site to a new type for
+     * a diagnostic it does not read yet would be churn.
+     */
+    suspend fun capture(): CaptureResult = captureDetailed().result
+
+    /**
+     * Captures one JPEG and returns the result *and* what happened on the gallery side.
+     *
+     * Use this where the confirmation text matters: [CaptureOutcome.userMessage] distinguishes
+     * "Saved to gallery", "Saved to gallery, metadata incomplete" and "Saved to app only" from the
+     * publish result instead of guessing from a null URI.
+     *
      * Cancellation of the calling coroutine is the only thing that propagates as an exception,
      * because swallowing it would break structured concurrency - and a cancelled capture deletes the
-     * JPEG it had begun writing, so cancellation cannot leave an orphan file behind. The same holds
-     * on the publish side: a cancellation that lands while the gallery row exists deletes that row
-     * (see [publishToGallery]), because a pending row that is never un-pended is an invisible, empty
-     * entry in the user's gallery forever.
+     * JPEG it had begun writing, so cancellation cannot leave an orphan file behind.
      */
-    suspend fun capture(): CaptureResult = try {
+    suspend fun captureDetailed(): CaptureOutcome = try {
         captureInternal()
     } catch (cancellation: CancellationException) {
         throw cancellation
     } catch (throwable: Throwable) {
-        CaptureResult.Failure("Capture failed unexpectedly: ${describe(throwable)}", throwable)
+        Log.w(TAG, "Capture failed unexpectedly: ${describe(throwable)}", throwable)
+        CaptureOutcome(
+            result = CaptureResult.Failure(
+                "Capture failed unexpectedly: ${describe(throwable)}",
+                throwable,
+            ),
+            galleryPublish = null,
+        )
     }
 
-    private suspend fun captureInternal(): CaptureResult {
+    private suspend fun captureInternal(): CaptureOutcome {
         val providedUseCase = try {
             imageCaptureProvider()
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (throwable: Throwable) {
-            return CaptureResult.Failure("Camera is not available: ${describe(throwable)}", throwable)
+            Log.w(TAG, "The camera use case could not be provided: ${describe(throwable)}", throwable)
+            return failed("Camera is not available: ${describe(throwable)}", throwable)
         }
         val imageCapture = providedUseCase
-            ?: return CaptureResult.Failure("Camera is not ready yet; no image capture use case is bound.", null)
+            ?: return failed("Camera is not ready yet; no image capture use case is bound.", null)
 
         val outputFile = try {
             withContext(Dispatchers.IO) { createOutputFile() }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (throwable: Throwable) {
-            return CaptureResult.Failure("Could not create the output file: ${describe(throwable)}", throwable)
+            Log.w(TAG, "Could not create the output file: ${describe(throwable)}", throwable)
+            return failed("Could not create the output file: ${describe(throwable)}", throwable)
         }
+        Log.i(TAG, "Capture start: master=${outputFile.absolutePath}")
 
         val capturedAt = System.currentTimeMillis()
         // Throws CancellationException if the caller is cancelled. takePicture's own cancellation
@@ -127,7 +157,8 @@ class CaptureController(
             // directly rather than inside a coroutine context: a cleanup that can be cancelled is a
             // cleanup that does not happen.
             deleteQuietly(outputFile)
-            return CaptureResult.Failure("Camera reported an error while saving: ${describe(failure)}", failure)
+            Log.w(TAG, "Camera reported an error while saving: ${describe(failure)}", failure)
+            return failed("Camera reported an error while saving: ${describe(failure)}", failure)
         }
 
         val dimensions = try {
@@ -141,8 +172,10 @@ class CaptureController(
             // the caller something that divides by zero in layout and cannot be displayed, so the
             // file is discarded and the capture fails instead.
             deleteQuietly(outputFile)
-            return CaptureResult.Failure("The captured JPEG could not be read back; the file was discarded.", null)
+            Log.w(TAG, "The captured JPEG could not be read back; the file was discarded")
+            return failed("The captured JPEG could not be read back; the file was discarded.", null)
         }
+        Log.i(TAG, "Master written: ${outputFile.absolutePath} (${dimensions.first}x${dimensions.second})")
 
         // The master is on disk and readable. Publish a *copy* now; the master stays put whatever
         // happens below, which is why a publish failure is reported as a field and not as a
@@ -150,34 +183,39 @@ class CaptureController(
         val gallery = publishToGallery(outputFile, capturedAt)
 
         val uri = outcome.uri ?: uriForFile(outputFile)
-        return CaptureResult.Success(
-            uri = uri,
-            width = dimensions.first,
-            height = dimensions.second,
-            capturedAt = capturedAt,
-            galleryUri = gallery.uri,
-            galleryPublishFailure = gallery.failure,
+        return CaptureOutcome(
+            result = CaptureResult.Success(
+                uri = uri,
+                width = dimensions.first,
+                height = dimensions.second,
+                capturedAt = capturedAt,
+                galleryUri = gallery?.uri,
+                galleryPublishFailure = gallery?.failure,
+            ),
+            galleryPublish = gallery,
         )
     }
 
     /**
-     * Publishes the private master as a copy in the shared gallery, returning where it landed or
-     * why it did not.
+     * Publishes the private master as a copy in the shared gallery, returning what happened or null
+     * when the publisher itself could not be driven.
      *
      * Never throws for a publish failure: the photo already exists on disk, and turning a failed
      * publish into a failed capture would delete a perfectly good JPEG because the gallery refused
-     * a copy of it. Cancellation still propagates.
+     * a copy of it. [GalleryPublisher.publish] returns its failure as a value; the catch below is
+     * only for a publisher that misbehaves and throws anyway (a test double, or a future
+     * implementation that has not read the interface). Cancellation still propagates.
      *
-     * Cancellation: [GalleryPublisher.publish] reports the row it inserted through a callback
-     * before it streams any bytes, so the row is known here while the write is still in flight. The
-     * handler registered on this block's job deletes that row if the job completes cancelled -
-     * otherwise a cancelled capture would leave an `IS_PENDING` row that nothing ever un-pends. The
-     * private master is not touched by any of this.
+     * Cancellation: [GalleryPublisher.publish] reports each row it inserts through a callback before
+     * it streams any bytes, so the row is known here while the write is still in flight. The handler
+     * registered on this block's job deletes that row if the job completes cancelled - otherwise a
+     * cancelled capture would leave an `IS_PENDING` row that nothing ever un-pends. The private
+     * master is not touched by any of this.
      */
-    private suspend fun publishToGallery(source: File, capturedAt: Long): PublishOutcome {
+    private suspend fun publishToGallery(source: File, capturedAt: Long): GalleryPublishResult? {
         val insertedRow = AtomicReference<Uri?>(null)
         return try {
-            val uri = withContext(Dispatchers.IO) {
+            val result = withContext(Dispatchers.IO) {
                 // Attached to the IO block's own job: that job completes only after the blocking
                 // publish has returned or thrown, so the row is either finished (flag cleared, a
                 // real gallery photo) or already deleted by the publisher's own failure handling.
@@ -192,14 +230,26 @@ class CaptureController(
                 }
                 galleryPublisher.publish(source, capturedAt) { row -> insertedRow.set(row) }
             }
-            PublishOutcome(uri = uri, failure = null)
+            Log.i(TAG, "Gallery publish finished: ${result.summary()}")
+            if (!result.succeeded) {
+                // Logged rather than surfaced raw: the caller's message is "saved to app only", and
+                // the cause belongs in the log, not in a toast a user cannot act on.
+                Log.w(
+                    TAG,
+                    "The capture was saved privately but could not be published to the gallery",
+                    result.failure,
+                )
+            }
+            result
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (throwable: Throwable) {
-            // Logged rather than surfaced: the caller's message is "saved to app only", and the
-            // cause belongs in the log, not in a toast a user cannot act on.
-            Log.w(TAG, "The capture was saved privately but could not be published to the gallery", throwable)
-            PublishOutcome(uri = null, failure = throwable)
+            Log.w(
+                TAG,
+                "The publisher threw instead of reporting a failure; the photo is still on disk",
+                throwable,
+            )
+            GalleryPublishResult.invalidSource(throwable)
         }
     }
 
@@ -322,6 +372,9 @@ class CaptureController(
         }
     }
 
+    private fun failed(reason: String, cause: Throwable?): CaptureOutcome =
+        CaptureOutcome(result = CaptureResult.Failure(reason, cause), galleryPublish = null)
+
     private fun describe(throwable: Throwable): String =
         throwable.message ?: throwable::class.java.simpleName
 
@@ -331,15 +384,68 @@ class CaptureController(
         val error: Throwable?,
     )
 
-    /** Where the gallery copy went, or why it did not. Never both. */
-    private data class PublishOutcome(
-        val uri: Uri?,
-        val failure: Throwable?,
-    )
-
     private companion object {
         const val ORIGINALS_DIRECTORY = "originals"
         const val MAX_NAME_ATTEMPTS = 8
-        const val TAG = "CaptureController"
+
+        /**
+         * One tag for the whole capture-and-publish story, shared with [MediaStoreWriter] so that a
+         * single `adb logcat -s SightlineCapture` shows the shutter, the private write, both publish
+         * attempts and the outcome. Two tags would force whoever debugs the next report to guess
+         * which one to filter.
+         */
+        const val TAG = "SightlineCapture"
     }
+}
+
+/**
+ * A capture result plus the gallery publish detail behind it.
+ *
+ * Why this exists instead of a field on [CaptureResult.Success]: the confirmation has three states
+ * ("Saved to gallery", "Saved to gallery, metadata incomplete", "Saved to app only") and the third
+ * piece of information - whether the EXIF came with the photo - is only known to the publisher.
+ * [CaptureResult.Success] carries a URI and a failure, which is two of the three answers; this type
+ * carries the third so [userMessage] can be truthful instead of inferring from a null URI.
+ *
+ * @param result what [CaptureController.capture] would have returned.
+ * @param galleryPublish the publish detail, or null when no publish was attempted (the capture
+ *   failed before the master existed).
+ */
+data class CaptureOutcome(
+    val result: CaptureResult,
+    val galleryPublish: GalleryPublishResult?,
+) {
+
+    /**
+     * What the user should be told, or null when there is nothing to confirm (a failed capture has
+     * a [CaptureResult.Failure.reason] instead).
+     */
+    val confirmation: CaptureConfirmation?
+        get() = when (result) {
+            is CaptureResult.Failure -> null
+            is CaptureResult.Success -> galleryPublish?.confirmation
+                ?: if (result.galleryUri != null) {
+                    CaptureConfirmation.SavedToGallery
+                } else {
+                    CaptureConfirmation.SavedToAppOnly
+                }
+        }
+
+    /**
+     * A ready-made confirmation string for the UI.
+     *
+     * The name is included because "Saved to gallery" alone does not tell the user *which* photo,
+     * and the gallery copy's name is the one they will see in the file manager. On a failed capture
+     * this returns the failure reason, so a caller can use one string for both branches.
+     */
+    val userMessage: String
+        get() = when (val outcome = result) {
+            is CaptureResult.Failure -> outcome.reason
+            is CaptureResult.Success -> {
+                val message = confirmation?.message ?: CaptureConfirmation.SavedToAppOnly.message
+                val name = outcome.galleryUri?.lastPathSegment?.substringAfterLast('/')
+                    ?: outcome.uri.lastPathSegment?.substringAfterLast('/')
+                if (name == null) message else "$message - $name"
+            }
+        }
 }

@@ -3,6 +3,8 @@ package app.sightline.camera.session
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -15,31 +17,66 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.text.SimpleDateFormat
+import java.util.ArrayList
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
- * Publishes a captured JPEG into the shared gallery.
+ * Publishes a captured JPEG into the shared gallery, with a documented fallback chain.
  *
  * Why this exists: a file in `filesDir/originals` is invisible to every other app on the device.
- * The shutter fired, the toast said "Saved ...", and the photo was nowhere in the gallery - that is
- * the defect this class closes. [MediaStore] is the only supported way to put an image where the
+ * The shutter fires, the toast says "Saved", and the photo is nowhere in the gallery - that is the
+ * defect this class closes. [MediaStore] is the only supported way to put an image where the
  * gallery, the share sheet and the user's file manager can see it.
  *
- * Two protocol details matter more than the plumbing:
+ * ## What changed after the vivo I2203 (Android 14) report
  *
- *  - **`IS_PENDING`** (API 29+). The row is inserted with `IS_PENDING = 1`, the bytes are streamed
- *    into it, the EXIF is written, and only then is the flag cleared to `0`. While it is `1` no
- *    other app sees the row, so nothing can read a half-written JPEG. Clearing the flag is the
- *    publish: it is the last statement of the success path, never earlier.
- *  - **EXIF is copied, not dropped.** Streaming the bytes is not enough: the gallery copy has to
- *    carry orientation, capture time, ISO, exposure, f-number, focal length and the device model,
- *    because the Specs frame reads them back. A publish that cannot carry the metadata fails
- *    loudly ([MediaStoreWriteException]) instead of quietly producing a photo with no metadata.
- *    The caller ([CaptureController]) treats that failure as "saved to app only", so a photo is
- *    never lost to it - but it is never silently de-specced either.
+ * The first version of this class treated a metadata problem as a publish failure: if the EXIF
+ * segment could not be read, carried over or saved, it threw [MediaStoreWriteException] and the
+ * photo never reached the gallery at all. On real hardware that is the wrong trade in the wrong
+ * direction - the photo matters, the metadata is a bonus - and it is consistent with the report:
+ * a toast, no photo. Three structural fixes follow from that:
+ *
+ *  1. **EXIF can no longer abort a publish.** The metadata copy is wrapped in its own handler and
+ *     reports `exifCopied = false` on any failure, with a warning that names the exception class.
+ *     Only the *write* is strict now.
+ *  2. **Every step is on one log tag, [TAG].** `adb logcat -s SightlineCapture` shows the whole
+ *     story for a single shutter press: attempt number, URI, absolute path, and the outcome of each
+ *     step, including which attempt won.
+ *  3. **A pending row is always released or deleted.** [MediaStore.Images.Media.IS_PENDING] is
+ *     cleared in the success path and the row is deleted in a `finally` block on every other path.
+ *     A row left at `IS_PENDING = 1` is invisible to the gallery forever, which is exactly the
+ *     symptom the user reported - so it is now structurally impossible to leave one behind.
+ *
+ * ## The fallback chain
+ *
+ * The chain is pure data ([PublishPolicy.fallbackChain]) so it can be asserted in a JVM test, and
+ * it is run in order:
+ *
+ *  - **Attempt 1 - [PublishAttempt.MediaStoreInsert]**. API 29+: insert with `IS_PENDING = 1`,
+ *    stream the bytes, copy EXIF best-effort, then clear the flag. Below 29: insert with the
+ *    `DATA` column and stage the bytes under a dot-prefixed name before renaming them into place.
+ *  - **Attempt 2 - [PublishAttempt.DirectFileWithMediaScan]**. Write the JPEG to
+ *    `Environment.getExternalStoragePublicDirectory(DIRECTORY_PICTURES)/Sightline` (on API 29+ the
+ *    file is created through a MediaStore insert that carries `DATA`, because a plain `File` write
+ *    into the public Pictures directory is refused under scoped storage; below 29 it is a direct
+ *    `File` write), then call [MediaScannerConnection.scanFile] and wait for the scan callback
+ *    before reporting success. vivo's gallery is one of the OEM galleries that indexes on a media
+ *    scan rather than by observing MediaStore inserts, which is why this fallback exists at all.
+ *  - **Both fail**: the returned [GalleryPublishResult] carries the failure of each attempt, named,
+ *    with the second attached as a suppressed exception of the first.
+ *
+ * ## How to check this worked
+ *
+ *  - `adb shell ls -l /sdcard/Pictures/Sightline/` - the JPEG should be listed with a non-zero size.
+ *  - `adb logcat -s SightlineCapture` - the whole publish, attempt by attempt.
+ *  - A success line looks like: `Attempt 1: cleared IS_PENDING on content://media/external/images/media/1234; published (exifCopied=true)`.
  *
  * API levels:
  *  - **29+ (Q and above)**: [MediaStore.Images.Media.getContentUri] on
@@ -50,13 +87,11 @@ import java.util.concurrent.atomic.AtomicInteger
  *    [MediaStore.Images.Media.DATA] pointing at a real file in the public `Pictures/Sightline`
  *    directory, which is created first. This path *does* need
  *    `android.permission.WRITE_EXTERNAL_STORAGE`, declared in the manifest with
- *    `android:maxSdkVersion="28"`. For this build that permission is granted at install time; if a
- *    device refuses it, [publish] throws and the caller still returns the private original. Adding
- *    a permission-request UI is out of scope for this change, on purpose: it would put a dialog in
- *    front of the shutter for the small pre-Q slice of devices.
+ *    `android:maxSdkVersion="28"`.
  *
  * Threading: every method blocks on disk or on the content provider and must be called off the
- * main thread. [CaptureController] calls it inside `Dispatchers.IO`.
+ * main thread. [CaptureController] calls it inside `Dispatchers.IO`. The media-scan wait in attempt
+ * 2 is a bounded [CountDownLatch] await on that same IO thread, never on the main thread.
  *
  * @param context any context; the application context is retained, so holding a writer does not
  *   hold an activity.
@@ -65,57 +100,162 @@ import java.util.concurrent.atomic.AtomicInteger
  * @param timeZone the zone the file name's timestamp is rendered in. UTC by default so a name is
  *   reproducible from `capturedAt` alone; the *authoritative* capture time is the EXIF tag and the
  *   `DATE_TAKEN` column, not the name.
+ * @param scanTimeoutSeconds how long attempt 2 waits for the media-scan callback. A scan that does
+ *   not call back is not treated as a failure: the bytes are already in `Pictures/Sightline`, and
+ *   most galleries index the directory on their next pass.
  */
 class MediaStoreWriter(
     context: Context,
     private val apiLevel: Int = Build.VERSION.SDK_INT,
     private val timeZone: TimeZone = TimeZone.getTimeZone("UTC"),
+    private val scanTimeoutSeconds: Long = DEFAULT_SCAN_TIMEOUT_SECONDS,
 ) : GalleryPublisher {
 
     private val appContext: Context = context.applicationContext ?: context
 
     /**
      * Makes the display name unique within this writer's lifetime. MediaStore appends its own
-     * numeric suffix on collision (Q+), and [claimLegacyFile] claims the name atomically (pre-Q),
-     * so the sequence only has to cover the same-millisecond case cheaply.
+     * numeric suffix on collision (Q+), and the legacy paths claim the name on disk, so the sequence
+     * only has to cover the same-millisecond case cheaply.
      */
     private val sequence = AtomicInteger(0)
 
     /**
-     * Writes [source] into the gallery and returns the `content://` URI of the new row.
+     * Writes [source] into the gallery and returns what happened, in full.
      *
      * [source] is only read. The caller's private master is never moved, renamed or deleted - that
      * file is what the recipe model replays edits from.
      *
-     * [onRowInserted] is invoked with the new row's URI as soon as the row exists and before any
-     * bytes are streamed, so a caller that is cancelled mid-publish can delete a row that would
-     * otherwise sit in the gallery as a permanently pending, empty image.
+     * This method does not throw for a publish failure: it returns a [GalleryPublishResult] whose
+     * `failure` is non-null and whose `attemptFailures` names each attempt that lost. Cancellation
+     * of the calling coroutine is the one exception and propagates, after the pending row has been
+     * deleted by the `finally` in [attemptMediaStoreInsert].
      *
-     * @throws MediaStoreWriteException when the row cannot be created, the bytes cannot be
-     *   streamed, the EXIF cannot be carried over, or the pending flag cannot be cleared. The row
-     *   is deleted before the exception is thrown, so a failed publish leaves nothing behind.
+     * [onRowInserted] is invoked with each row's URI as soon as the row exists and before any bytes
+     * are streamed, so a caller that is cancelled mid-publish can delete a row that would otherwise
+     * sit in the gallery as a permanently pending, empty image.
      */
-    override fun publish(source: File, capturedAt: Long, onRowInserted: (Uri) -> Unit): Uri {
+    override fun publish(
+        source: File,
+        capturedAt: Long,
+        onRowInserted: (Uri) -> Unit,
+    ): GalleryPublishResult {
         if (!source.isFile) {
-            throw MediaStoreWriteException(
+            val failure = MediaStoreWriteException(
                 "Cannot publish ${source.absolutePath}: the file does not exist or is not a file.",
             )
+            Log.w(TAG, failure.message ?: "The captured file is missing; nothing to publish")
+            return GalleryPublishResult.invalidSource(failure)
         }
         if (source.length() <= 0L) {
-            throw MediaStoreWriteException(
+            val failure = MediaStoreWriteException(
                 "Cannot publish ${source.name}: the file is empty, so there is no JPEG to publish.",
             )
+            Log.w(TAG, failure.message ?: "The captured file is empty; nothing to publish")
+            return GalleryPublishResult.invalidSource(failure)
         }
+
         val displayName = MediaStoreNaming.buildDisplayName(
             capturedAt = capturedAt,
             sequence = sequence.incrementAndGet(),
             timeZone = timeZone,
         )
-        return if (MediaStoreNaming.isPendingSupported(apiLevel)) {
-            publishWithPendingFlag(source, capturedAt, displayName, onRowInserted)
-        } else {
-            publishWithDataColumn(source, capturedAt, displayName, onRowInserted)
+        val chain = PublishPolicy.fallbackChain(apiLevel)
+        Log.i(
+            TAG,
+            "Publish start: source=${source.absolutePath} (${source.length()} bytes), " +
+                "capturedAt=$capturedAt, apiLevel=$apiLevel, displayName=$displayName, " +
+                "chain=${chain.joinToString(" -> ") { it.logName }}",
+        )
+
+        val attemptFailures = ArrayList<AttemptFailure>(chain.size)
+        for (attempt in chain) {
+            Log.i(
+                TAG,
+                "Attempt ${attempt.ordinal + 1} of ${chain.size} (${attempt.logName}): " +
+                    "${PublishPolicy.describeAttempt(attempt, apiLevel)}",
+            )
+            val outcome = try {
+                when (attempt) {
+                    PublishAttempt.MediaStoreInsert -> attemptMediaStoreInsert(
+                        source = source,
+                        capturedAt = capturedAt,
+                        displayName = displayName,
+                        onRowInserted = onRowInserted,
+                    )
+
+                    PublishAttempt.DirectFileWithMediaScan -> attemptDirectFileWithMediaScan(
+                        source = source,
+                        capturedAt = capturedAt,
+                        displayName = displayName,
+                        onRowInserted = onRowInserted,
+                    )
+                }
+            } catch (cancellation: CancellationException) {
+                // Structured concurrency: the row is already deleted by the attempt's own
+                // finally block, so rethrowing here cannot leave a pending row behind.
+                Log.w(TAG, "Attempt ${attempt.ordinal + 1} (${attempt.logName}) was cancelled")
+                throw cancellation
+            } catch (throwable: Throwable) {
+                AttemptOutcome.Failed(
+                    throwable = MediaStoreWriteException(
+                        "Attempt ${attempt.ordinal + 1} (${attempt.logName}) threw unexpectedly: " +
+                            describe(throwable),
+                        throwable,
+                    ),
+                    absolutePath = null,
+                )
+            }
+
+            when (outcome) {
+                is AttemptOutcome.Published -> {
+                    Log.i(
+                        TAG,
+                        "Attempt ${attempt.ordinal + 1} (${attempt.logName}) succeeded: " +
+                            "uri=${outcome.uri}, path=${outcome.absolutePath}, " +
+                            "exifCopied=${outcome.exifCopied}",
+                    )
+                    return GalleryPublishResult(
+                        uri = outcome.uri,
+                        absolutePath = outcome.absolutePath,
+                        attempt = attempt,
+                        exifCopied = outcome.exifCopied,
+                        failure = null,
+                        attemptFailures = ArrayList(attemptFailures),
+                    )
+                }
+
+                is AttemptOutcome.Failed -> {
+                    Log.w(
+                        TAG,
+                        "Attempt ${attempt.ordinal + 1} (${attempt.logName}) failed: " +
+                            "${describe(outcome.throwable)} (path=${outcome.absolutePath})",
+                        outcome.throwable,
+                    )
+                    attemptFailures.add(AttemptFailure(attempt = attempt, throwable = outcome.throwable))
+                }
+            }
         }
+
+        val combined = MediaStoreWriteException(
+            "Every publish attempt failed for $displayName. " +
+                attemptFailures.joinToString(separator = " | ") { failed ->
+                    "${failed.attempt.logName}: ${describe(failed.throwable)}"
+                },
+            attemptFailures.firstOrNull()?.throwable,
+        )
+        for (extra in attemptFailures.drop(1)) {
+            combined.addSuppressed(extra.throwable)
+        }
+        Log.e(TAG, "Publish failed for $displayName after ${attemptFailures.size} attempts: ${combined.message}")
+        return GalleryPublishResult(
+            uri = null,
+            absolutePath = null,
+            attempt = null,
+            exifCopied = false,
+            failure = combined,
+            attemptFailures = ArrayList(attemptFailures),
+        )
     }
 
     /**
@@ -130,16 +270,36 @@ class MediaStoreWriter(
     }
 
     // ---------------------------------------------------------------------------------------
-    // API 29+ : RELATIVE_PATH + IS_PENDING
+    // Attempt 1 : MediaStore insert (+ IS_PENDING on API 29+)
     // ---------------------------------------------------------------------------------------
 
-    @RequiresApi(Build.VERSION_CODES.Q)
-    private fun publishWithPendingFlag(
+    private fun attemptMediaStoreInsert(
         source: File,
         capturedAt: Long,
         displayName: String,
         onRowInserted: (Uri) -> Unit,
-    ): Uri {
+    ): AttemptOutcome = if (MediaStoreNaming.isPendingSupported(apiLevel)) {
+        attemptMediaStoreInsertWithPendingFlag(source, capturedAt, displayName, onRowInserted)
+    } else {
+        attemptMediaStoreInsertWithDataColumn(source, capturedAt, displayName, onRowInserted)
+    }
+
+    /**
+     * API 29+: insert `IS_PENDING = 1`, stream, copy EXIF best-effort, clear the flag.
+     *
+     * The `finally` block is the single most important line in this file. [released] is set only
+     * after `IS_PENDING = 0` has been accepted by the provider, so *every* other exit - a throw, an
+     * unexpected error, a cancellation - deletes the row instead. A row left at `IS_PENDING = 1` is
+     * invisible to the gallery forever and cannot be recovered by the user, which is exactly the
+     * "shutter fired, no photo" report this change fixes.
+     */
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun attemptMediaStoreInsertWithPendingFlag(
+        source: File,
+        capturedAt: Long,
+        displayName: String,
+        onRowInserted: (Uri) -> Unit,
+    ): AttemptOutcome {
         val resolver = appContext.contentResolver
         val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
 
@@ -154,69 +314,104 @@ class MediaStoreWriter(
 
         val uri = try {
             resolver.insert(collection, pendingValues)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
         } catch (throwable: Throwable) {
-            throw MediaStoreWriteException(
-                "Could not insert a pending gallery row for $displayName: ${describe(throwable)}",
-                throwable,
+            return AttemptOutcome.Failed(
+                MediaStoreWriteException(
+                    "Attempt 1 could not insert a pending gallery row for $displayName: " +
+                        describe(throwable),
+                    throwable,
+                ),
+                absolutePath = null,
             )
-        } ?: throw MediaStoreWriteException(
-            "MediaStore refused to insert a pending row for $displayName in " +
-                "${MediaStoreNaming.relativePathFor(apiLevel)}; the volume may be unavailable.",
+        } ?: return AttemptOutcome.Failed(
+            MediaStoreWriteException(
+                "Attempt 1: MediaStore refused to insert a pending row for $displayName in " +
+                    "${MediaStoreNaming.relativePathFor(apiLevel)}; the volume may be unavailable.",
+            ),
+            absolutePath = null,
         )
 
-        onRowInserted(uri)
+        Log.i(TAG, "Attempt 1: inserted pending row $uri for $displayName")
 
+        var released = false
         try {
+            // Reported from inside the try so a throwing callback cannot escape past the finally
+            // below: the row would then stay at IS_PENDING = 1, invisible to the gallery forever.
+            onRowInserted(uri)
             streamInto(resolver, uri, source)
-            copyExifThroughDescriptor(source, resolver, uri)
-            val published = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, NOT_PENDING) }
-            val updated = try {
-                resolver.update(uri, published, null, null)
-            } catch (throwable: Throwable) {
-                throw MediaStoreWriteException(
-                    "Could not clear IS_PENDING on $uri; the photo would stay invisible: ${describe(throwable)}",
-                    throwable,
-                )
-            }
-            if (updated == 0) {
-                throw MediaStoreWriteException(
-                    "The gallery row $uri disappeared before IS_PENDING could be cleared.",
-                )
-            }
+            Log.i(TAG, "Attempt 1: streamed ${source.length()} bytes into $uri")
+            val exifCopied = copyExifThroughDescriptorOrWarn(source, resolver, uri)
+            clearPendingFlag(resolver, uri)
+            released = true
+            Log.i(TAG, "Attempt 1: cleared IS_PENDING on $uri; published (exifCopied=$exifCopied)")
+            return AttemptOutcome.Published(uri = uri, absolutePath = null, exifCopied = exifCopied)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
         } catch (throwable: Throwable) {
-            // A half-written or still-pending row is worse than no row: it is invisible but present,
-            // and it blocks the name. Remove it before reporting the failure.
-            deleteRowQuietly(resolver, uri)
-            throw asWriteException("Could not publish $displayName to the gallery", throwable)
+            return AttemptOutcome.Failed(
+                MediaStoreWriteException(
+                    "Attempt 1 could not publish $displayName to the gallery: ${describe(throwable)}",
+                    throwable,
+                ),
+                absolutePath = null,
+            )
+        } finally {
+            if (!released) {
+                Log.w(
+                    TAG,
+                    "Attempt 1: releasing the pending row $uri so no invisible row is left behind " +
+                        "(IS_PENDING was never cleared)",
+                )
+                deleteRowQuietly(resolver, uri)
+            }
         }
-
-        return uri
     }
 
-    // ---------------------------------------------------------------------------------------
-    // API 26-28 : EXTERNAL_CONTENT_URI + DATA
-    // ---------------------------------------------------------------------------------------
-
+    /**
+     * API 26-28: insert with the `DATA` column and write the bytes to that path.
+     *
+     * There is no `IS_PENDING` below Q, so nothing hides a half-written file: the bytes go to a
+     * dot-prefixed sibling and are renamed into place, so a reader listing the album never sees a
+     * partial JPEG under its final name. The `finally` block removes both the row and the file when
+     * the attempt does not complete, which is the pre-Q equivalent of releasing the pending flag.
+     */
     @Suppress("DEPRECATION")
-    private fun publishWithDataColumn(
+    private fun attemptMediaStoreInsertWithDataColumn(
         source: File,
         capturedAt: Long,
         displayName: String,
         onRowInserted: (Uri) -> Unit,
-    ): Uri {
+    ): AttemptOutcome {
         val resolver = appContext.contentResolver
         val picturesRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
         val album = MediaStoreNaming.legacyAlbumDirectory(picturesRoot)
 
         if (!album.isDirectory && !album.mkdirs() && !album.isDirectory) {
-            throw MediaStoreWriteException(
-                "Could not create the gallery album at ${album.absolutePath}. " +
-                    "Below API 29 this needs WRITE_EXTERNAL_STORAGE; without it the photo stays in " +
-                    "app-private storage only.",
+            return AttemptOutcome.Failed(
+                MediaStoreWriteException(
+                    "Attempt 1 could not create the gallery album at ${album.absolutePath}. " +
+                        "Below API 29 this needs WRITE_EXTERNAL_STORAGE.",
+                ),
+                absolutePath = null,
             )
         }
 
-        val destination = claimLegacyFile(album, displayName)
+        val destination = try {
+            claimLegacyFile(album, displayName)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            return AttemptOutcome.Failed(
+                MediaStoreWriteException(
+                    "Attempt 1 could not claim a gallery file name in ${album.absolutePath}: " +
+                        describe(throwable),
+                    throwable,
+                ),
+                absolutePath = null,
+            )
+        }
 
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, destination.name)
@@ -228,83 +423,299 @@ class MediaStoreWriter(
 
         val uri = try {
             resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        } catch (cancellation: CancellationException) {
+            deleteQuietly(destination)
+            throw cancellation
         } catch (throwable: Throwable) {
             deleteQuietly(destination)
-            throw MediaStoreWriteException(
-                "Could not insert a gallery row for ${destination.absolutePath}: ${describe(throwable)}",
-                throwable,
+            return AttemptOutcome.Failed(
+                MediaStoreWriteException(
+                    "Attempt 1 could not insert a gallery row for ${destination.absolutePath}: " +
+                        describe(throwable),
+                    throwable,
+                ),
+                absolutePath = null,
             )
         } ?: run {
             deleteQuietly(destination)
-            throw MediaStoreWriteException(
-                "MediaStore refused to insert a row for ${destination.absolutePath}; " +
-                    "the external volume may be unavailable.",
+            return AttemptOutcome.Failed(
+                MediaStoreWriteException(
+                    "Attempt 1: MediaStore refused to insert a row for ${destination.absolutePath}; " +
+                        "the external volume may be unavailable.",
+                ),
+                absolutePath = null,
             )
         }
 
-        onRowInserted(uri)
+        Log.i(TAG, "Attempt 1: inserted legacy row $uri for ${destination.absolutePath}")
 
+        var published = false
         try {
-            // On this path there is no pending flag to hide a partial file, so the bytes are
-            // written to a dot-prefixed sibling and renamed into place. A reader that lists the
-            // album can then never see a half-written JPEG under its final name.
+            // Inside the try for the same reason as the pending branch: the finally below is what
+            // removes the row and the file when this attempt does not complete.
+            onRowInserted(uri)
             val staging = File(album, STAGING_PREFIX + destination.name)
+            val exifCopied: Boolean
             try {
                 staging.outputStream().use { output ->
                     source.inputStream().use { input -> copyChunked(input, output) }
                 }
-                // Read from the private master, never from the staging copy: the master is the
-                // file that carries CameraX's EXIF, and it is not being rewritten here.
-                copyExifThroughFile(source, staging)
+                Log.i(TAG, "Attempt 1: staged ${staging.absolutePath}")
+                // Read from the private master, never from the staging copy: the master is the file
+                // that carries CameraX's EXIF, and it is not being rewritten here.
+                exifCopied = copyExifThroughFileOrWarn(source, staging)
                 if (!staging.renameTo(destination)) {
                     throw MediaStoreWriteException(
-                        "Could not move the finished JPEG into place at ${destination.absolutePath}.",
+                        "Attempt 1 could not move the finished JPEG into place at " +
+                            "${destination.absolutePath}.",
                     )
                 }
             } catch (throwable: Throwable) {
                 deleteQuietly(staging)
-                deleteQuietly(destination)
                 throw throwable
             }
+            published = true
+            Log.i(
+                TAG,
+                "Attempt 1: wrote ${destination.absolutePath}; published (exifCopied=$exifCopied)",
+            )
+            return AttemptOutcome.Published(
+                uri = uri,
+                absolutePath = destination.absolutePath,
+                exifCopied = exifCopied,
+            )
+        } catch (cancellation: CancellationException) {
+            throw cancellation
         } catch (throwable: Throwable) {
-            deleteRowQuietly(resolver, uri)
-            deleteQuietly(destination)
-            throw asWriteException("Could not publish $displayName to ${album.absolutePath}", throwable)
+            return AttemptOutcome.Failed(
+                MediaStoreWriteException(
+                    "Attempt 1 could not publish $displayName to ${album.absolutePath}: " +
+                        describe(throwable),
+                    throwable,
+                ),
+                absolutePath = destination.absolutePath,
+            )
+        } finally {
+            if (!published) {
+                Log.w(TAG, "Attempt 1: removing the legacy row $uri and ${destination.absolutePath}")
+                deleteRowQuietly(resolver, uri)
+                deleteQuietly(destination)
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Attempt 2 : direct file write + MediaScannerConnection
+    // ---------------------------------------------------------------------------------------
+
+    /**
+     * Attempt 2: put the bytes in `Pictures/Sightline` without the `IS_PENDING` protocol, then ask
+     * the media scanner to index the file, and wait for it to call back.
+     *
+     * Why this exists: some OEM galleries (vivo's among them) index on a media scan rather than by
+     * observing MediaStore inserts, and some OEM providers refuse the `openFileDescriptor(uri, "rw")`
+     * + `saveAttributes()` sequence on a pending row. Both failure modes are invisible from the
+     * app's side except as "no photo in the gallery", so the fallback is a plain file in the public
+     * album plus an explicit scan.
+     *
+     * On API 29+ the file is created through a MediaStore insert that carries `DATA`, because a
+     * plain `File` write into the public Pictures directory is refused under scoped storage. Below
+     * 29 it is a direct `File` write, which is what `WRITE_EXTERNAL_STORAGE` buys.
+     *
+     * A scan that does not call back within [scanTimeoutSeconds] is logged and *not* treated as a
+     * failure: the bytes are already in the public album, so the photo is not lost.
+     */
+    @Suppress("DEPRECATION")
+    private fun attemptDirectFileWithMediaScan(
+        source: File,
+        capturedAt: Long,
+        displayName: String,
+        onRowInserted: (Uri) -> Unit,
+    ): AttemptOutcome {
+        val resolver = appContext.contentResolver
+        val picturesRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+        val album = MediaStoreNaming.legacyAlbumDirectory(picturesRoot)
+
+        if (!album.isDirectory && !album.mkdirs() && !album.isDirectory) {
+            return AttemptOutcome.Failed(
+                MediaStoreWriteException(
+                    "Attempt 2 could not create ${album.absolutePath}; on API 29+ the public " +
+                        "Pictures directory is only writable through MediaStore, and below 29 this " +
+                        "needs WRITE_EXTERNAL_STORAGE.",
+                ),
+                absolutePath = null,
+            )
         }
 
-        return uri
+        val pendingSupport = MediaStoreNaming.isPendingSupported(apiLevel)
+        val destination = if (pendingSupport) {
+            chooseLegacyPath(album, displayName)
+        } else {
+            try {
+                claimLegacyFile(album, displayName)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (throwable: Throwable) {
+                return AttemptOutcome.Failed(
+                    MediaStoreWriteException(
+                        "Attempt 2 could not create a file in ${album.absolutePath}: " +
+                            describe(throwable),
+                        throwable,
+                    ),
+                    absolutePath = null,
+                )
+            }
+        }
+        Log.i(TAG, "Attempt 2: target ${destination.absolutePath} (directFileWrite=${!pendingSupport})")
+
+        var row: Uri? = null
+        var published = false
+        try {
+            val exifCopied: Boolean
+            var actualPath = destination.absolutePath
+            if (pendingSupport) {
+                val insertedRow = insertRowWithDataColumn(resolver, destination, capturedAt)
+                row = insertedRow
+                Log.i(TAG, "Attempt 2: inserted row $insertedRow for ${destination.absolutePath}")
+                onRowInserted(insertedRow)
+                streamInto(resolver, insertedRow, source)
+                Log.i(TAG, "Attempt 2: streamed ${source.length()} bytes into $insertedRow")
+                exifCopied = copyExifThroughDescriptorOrWarn(source, resolver, insertedRow)
+                // MediaStore is free to place the bytes somewhere other than the requested DATA
+                // path, so ask where they actually landed instead of assuming.
+                actualPath = queryDataPath(resolver, insertedRow) ?: destination.absolutePath
+                Log.i(TAG, "Attempt 2: bytes are at $actualPath")
+            } else {
+                source.inputStream().use { input ->
+                    destination.outputStream().use { output -> copyChunked(input, output) }
+                }
+                exifCopied = copyExifThroughFileOrWarn(source, destination)
+                Log.i(TAG, "Attempt 2: wrote ${destination.absolutePath}")
+            }
+
+            val scanned = scanAndAwait(actualPath)
+            published = true
+            Log.i(
+                TAG,
+                "Attempt 2: published at $actualPath (scannedUri=$scanned, exifCopied=$exifCopied)",
+            )
+            return AttemptOutcome.Published(
+                uri = scanned ?: row,
+                absolutePath = actualPath,
+                exifCopied = exifCopied,
+            )
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            return AttemptOutcome.Failed(
+                MediaStoreWriteException(
+                    "Attempt 2 could not write ${destination.absolutePath}: ${describe(throwable)}",
+                    throwable,
+                ),
+                absolutePath = destination.absolutePath,
+            )
+        } finally {
+            if (!published) {
+                Log.w(
+                    TAG,
+                    "Attempt 2: removing the partial output (row=$row, path=${destination.absolutePath})",
+                )
+                row?.let { deleteRowQuietly(resolver, it) }
+                deleteQuietly(destination)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun insertRowWithDataColumn(
+        resolver: ContentResolver,
+        destination: File,
+        capturedAt: Long,
+    ): Uri {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, destination.name)
+            put(MediaStore.Images.Media.MIME_TYPE, MIME_TYPE_JPEG)
+            put(MediaStore.Images.Media.DATA, destination.absolutePath)
+            put(MediaStore.Images.Media.RELATIVE_PATH, MediaStoreNaming.relativePathFor(apiLevel))
+            put(MediaStore.Images.Media.DATE_TAKEN, capturedAt)
+            put(MediaStore.Images.Media.DATE_ADDED, capturedAt / MILLIS_PER_SECOND)
+        }
+        return try {
+            resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            throw MediaStoreWriteException(
+                "Attempt 2 could not insert a row for ${destination.absolutePath}: " +
+                    describe(throwable),
+                throwable,
+            )
+        } ?: throw MediaStoreWriteException(
+            "Attempt 2: MediaStore refused to insert a row for ${destination.absolutePath}.",
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun queryDataPath(resolver: ContentResolver, uri: Uri): String? = try {
+        resolver.query(uri, arrayOf(MediaStore.Images.Media.DATA), null, null, null)?.use { cursor: Cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (throwable: Throwable) {
+        Log.w(TAG, "Could not read the DATA column of $uri: ${describe(throwable)}")
+        null
     }
 
     /**
-     * Claims [displayName] inside [album] with `createNewFile`, which is atomic on the filesystem,
-     * and falls back to numbered names if the name is already taken. Mirrors
-     * [CaptureController]'s own claiming loop so a publish can never overwrite an earlier photo.
+     * Asks the media scanner to index [path] and blocks until it calls back or the timeout expires.
+     *
+     * The callback arrives on a scanner-owned thread, so the result is published through an
+     * [AtomicReference] rather than a captured local. A timeout returns null instead of throwing:
+     * the JPEG is already in the public album, and treating "the scanner was slow" as a publish
+     * failure would throw away a photo that the user can already see in a file manager.
      */
-    private fun claimLegacyFile(album: File, displayName: String): File {
-        val base = displayName.removeSuffix(MediaStoreNaming.JPEG_SUFFIX)
-        repeat(MAX_NAME_ATTEMPTS) { attempt ->
-            val candidate = File(
-                album,
-                if (attempt == 0) displayName else "$base${MediaStoreNaming.DEDUPE_INFIX}$attempt${MediaStoreNaming.JPEG_SUFFIX}",
-            )
-            try {
-                if (candidate.createNewFile()) return candidate
-            } catch (throwable: IOException) {
-                throw MediaStoreWriteException(
-                    "Could not create ${candidate.absolutePath}: ${describe(throwable)}",
-                    throwable,
-                )
-            } catch (throwable: SecurityException) {
-                throw MediaStoreWriteException(
-                    "Could not create ${candidate.absolutePath}; WRITE_EXTERNAL_STORAGE is missing " +
-                        "or the volume is read-only: ${describe(throwable)}",
-                    throwable,
-                )
-            }
+    private fun scanAndAwait(path: String): Uri? {
+        val latch = CountDownLatch(1)
+        val scanned = AtomicReference<Uri?>(null)
+        val listener = MediaScannerConnection.OnScanCompletedListener { _, uri ->
+            scanned.set(uri)
+            latch.countDown()
         }
-        throw MediaStoreWriteException(
-            "Could not claim a unique gallery file name for $displayName in ${album.absolutePath}.",
-        )
+        try {
+            MediaScannerConnection.scanFile(
+                appContext,
+                arrayOf(path),
+                arrayOf(MIME_TYPE_JPEG),
+                listener,
+            )
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Log.w(TAG, "Attempt 2: the media scan of $path could not be started: ${describe(throwable)}")
+            return null
+        }
+
+        val completed = try {
+            latch.await(scanTimeoutSeconds, TimeUnit.SECONDS)
+        } catch (interrupted: InterruptedException) {
+            // Restore the flag rather than swallowing it: the IO thread that called this must not
+            // silently lose an interrupt. Logged because the interrupt is the reason we stopped.
+            Thread.currentThread().interrupt()
+            Log.w(TAG, "Attempt 2: the media scan of $path was interrupted; not waiting further", interrupted)
+            false
+        }
+        if (!completed) {
+            Log.w(
+                TAG,
+                "Attempt 2: the media scan of $path did not call back within " +
+                    "${scanTimeoutSeconds}s; the file is on disk and the gallery may index it later",
+            )
+            return null
+        }
+        val uri = scanned.get()
+        Log.i(TAG, "Attempt 2: media scan of $path completed, uri=$uri")
+        return uri
     }
 
     // ---------------------------------------------------------------------------------------
@@ -314,13 +725,16 @@ class MediaStoreWriter(
     private fun streamInto(resolver: ContentResolver, uri: Uri, source: File) {
         val output = try {
             resolver.openOutputStream(uri)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
         } catch (throwable: Throwable) {
-            throw MediaStoreWriteException("Could not open an output stream for $uri: ${describe(throwable)}", throwable)
+            throw MediaStoreWriteException(
+                "Could not open an output stream for $uri: ${describe(throwable)}",
+                throwable,
+            )
         } ?: throw MediaStoreWriteException("MediaStore returned no output stream for $uri.")
 
-        output.use { out ->
-            source.inputStream().use { input -> copyChunked(input, out) }
-        }
+        output.use { out -> source.inputStream().use { input -> copyChunked(input, out) } }
     }
 
     /**
@@ -350,21 +764,30 @@ class MediaStoreWriter(
      * Copies the source's EXIF onto the destination row, through a writable file descriptor.
      *
      * The descriptor is opened `rw` and closed by `use { }`. This runs *before* `IS_PENDING` is
-     * cleared, because `saveAttributes` rewrites the file; publishing first and patching the
-     * metadata afterwards would expose a moment where another app can read the photo without its
-     * orientation and capture time.
+     * cleared so the metadata is in place before any other app can read the photo - but a failure
+     * here is a warning, not a publish failure (see [copyExifThroughDescriptorOrWarn]).
+     *
+     * @return true when at least one tag was carried over and saved, false when the source carried
+     *   none of the tags this app reads.
      */
-    private fun copyExifThroughDescriptor(source: File, resolver: ContentResolver, uri: Uri) {
+    private fun copyExifThroughDescriptor(source: File, resolver: ContentResolver, uri: Uri): Boolean {
         val sourceExif = openSourceExif(source)
         val descriptor = try {
             resolver.openFileDescriptor(uri, "rw")
+        } catch (cancellation: CancellationException) {
+            throw cancellation
         } catch (throwable: Throwable) {
-            throw MediaStoreWriteException("Could not open $uri for EXIF writing: ${describe(throwable)}", throwable)
+            throw MediaStoreWriteException(
+                "Could not open $uri for EXIF writing: ${describe(throwable)}",
+                throwable,
+            )
         } ?: throw MediaStoreWriteException("MediaStore returned no file descriptor for $uri.")
 
-        descriptor.use { parcel ->
+        return descriptor.use { parcel ->
             val destinationExif = try {
                 ExifInterface(parcel.fileDescriptor)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
             } catch (throwable: Throwable) {
                 throw MediaStoreWriteException(
                     "Could not read the destination EXIF segment of $uri: ${describe(throwable)}",
@@ -375,25 +798,88 @@ class MediaStoreWriter(
         }
     }
 
-    private fun copyExifThroughFile(source: File, destination: File) {
+    private fun copyExifThroughFile(source: File, destination: File): Boolean {
         val sourceExif = openSourceExif(source)
         val destinationExif = try {
             ExifInterface(destination.absolutePath)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
         } catch (throwable: Throwable) {
             throw MediaStoreWriteException(
-                "Could not read the destination EXIF segment of ${destination.absolutePath}: ${describe(throwable)}",
+                "Could not read the destination EXIF segment of ${destination.absolutePath}: " +
+                    describe(throwable),
                 throwable,
             )
         }
-        transferExif(sourceExif, destinationExif, source, destination.absolutePath)
+        return transferExif(sourceExif, destinationExif, source, destination.absolutePath)
+    }
+
+    /**
+     * The descriptor variant, with EXIF failure demoted to a warning.
+     *
+     * This is the change that makes the vivo report go away. The previous version let any EXIF
+     * problem (zero tags, an unreadable source, a refused `saveAttributes`) throw, which aborted the
+     * publish and left the photo in app-private storage - so a metadata quirk cost the user the
+     * photograph. A missing tag is now classified by [PublishPolicy.classifyExifOutcome] as a
+     * [PublishSeverity.WARNING]: logged with the exception class, reported as `exifCopied = false`,
+     * and the publish continues.
+     *
+     * @return true when the metadata was carried over, false when it was skipped.
+     */
+    private fun copyExifThroughDescriptorOrWarn(
+        source: File,
+        resolver: ContentResolver,
+        uri: Uri,
+    ): Boolean = try {
+        val copied = copyExifThroughDescriptor(source, resolver, uri)
+        if (copied) {
+            Log.i(TAG, "EXIF copied onto $uri")
+        }
+        copied
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (throwable: Throwable) {
+        logExifWarning(throwable, uri.toString())
+        false
+    }
+
+    private fun copyExifThroughFileOrWarn(source: File, destination: File): Boolean = try {
+        val copied = copyExifThroughFile(source, destination)
+        if (copied) {
+            Log.i(TAG, "EXIF copied onto ${destination.absolutePath}")
+        }
+        copied
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (throwable: Throwable) {
+        logExifWarning(throwable, destination.absolutePath)
+        false
+    }
+
+    /**
+     * Logs an EXIF failure at the severity the policy assigns to it.
+     *
+     * The exception class is logged explicitly because that is the one thing a logcat reader needs
+     * to tell "this device's provider refuses `saveAttributes`" (a `SecurityException` or
+     * `UnsupportedOperationException`) from "the captured file had no EXIF at all" (`IOException`).
+     */
+    private fun logExifWarning(throwable: Throwable, destinationDescription: String) {
+        val severity = PublishPolicy.classifyExifOutcome(threw = true)
+        Log.w(
+            TAG,
+            "EXIF copy onto $destinationDescription failed with ${throwable.javaClass.name} " +
+                "(severity=$severity, photo still published): ${describe(throwable)}",
+            throwable,
+        )
     }
 
     private fun openSourceExif(source: File): ExifInterface = try {
         ExifInterface(source.absolutePath)
+    } catch (cancellation: CancellationException) {
+        throw cancellation
     } catch (throwable: Throwable) {
         throw MediaStoreWriteException(
-            "Could not read the EXIF of the captured file ${source.name}: ${describe(throwable)}. " +
-                "Publishing a copy without its metadata would break the Specs frame.",
+            "Could not read the EXIF of the captured file ${source.name}: ${describe(throwable)}",
             throwable,
         )
     }
@@ -403,19 +889,24 @@ class MediaStoreWriter(
      * so a rational such as `1/125` is preserved exactly rather than round-tripped through a double.
      *
      * Every value is read before anything is written: an `ExifInterface` reads its segments lazily,
-     * so a read issued after `saveAttributes` could come from a segment that had just been rewritten.
-     * Reading the whole set first also means a half-copied tag set is never committed.
+     * so a read issued after `saveAttributes` could come from a segment that had just been
+     * rewritten. Reading the whole set first also means a half-copied tag set is never committed.
+     *
+     * @return false when the source carried none of [COPIED_EXIF_TAGS]. That is a warning, not a
+     *   failure: a photo without specs is still the user's photo.
      */
     private fun transferExif(
         sourceExif: ExifInterface,
         destinationExif: ExifInterface,
         source: File,
         destinationDescription: String,
-    ) {
+    ): Boolean {
         val copied = ArrayList<Pair<String, String>>(COPIED_EXIF_TAGS.size)
         for (tag in COPIED_EXIF_TAGS) {
             val value = try {
                 sourceExif.getAttribute(tag)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
             } catch (throwable: Throwable) {
                 throw MediaStoreWriteException(
                     "Could not read EXIF tag $tag from ${source.name}: ${describe(throwable)}",
@@ -425,23 +916,111 @@ class MediaStoreWriter(
             copied.add(tag to value)
         }
         if (copied.isEmpty()) {
-            throw MediaStoreWriteException(
-                "The captured JPEG carried none of the EXIF tags this app needs (orientation, " +
-                    "capture time, ISO, exposure, f-number, focal length, model), so the gallery " +
-                    "copy would be metadata-free. Refusing to publish it to $destinationDescription.",
+            Log.w(
+                TAG,
+                "The captured JPEG ${source.name} carried none of the EXIF tags this app reads; " +
+                    "$destinationDescription will be metadata-free (severity=" +
+                    "${PublishPolicy.classifyExifOutcome(threw = true)}, publish continues)",
             )
+            return false
         }
         for ((tag, value) in copied) {
             destinationExif.setAttribute(tag, value)
         }
         try {
             destinationExif.saveAttributes()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
         } catch (throwable: Throwable) {
             throw MediaStoreWriteException(
                 "Could not write the copied EXIF to $destinationDescription: ${describe(throwable)}",
                 throwable,
             )
         }
+        return true
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Naming helpers
+    // ---------------------------------------------------------------------------------------
+
+    private fun clearPendingFlag(resolver: ContentResolver, uri: Uri) {
+        val published = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, NOT_PENDING) }
+        val updated = try {
+            resolver.update(uri, published, null, null)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            throw MediaStoreWriteException(
+                "Could not clear IS_PENDING on $uri; the photo would stay invisible: " +
+                    describe(throwable),
+                throwable,
+            )
+        }
+        if (updated == 0) {
+            throw MediaStoreWriteException(
+                "The gallery row $uri disappeared before IS_PENDING could be cleared.",
+            )
+        }
+    }
+
+    /**
+     * Claims [displayName] inside [album] with `createNewFile`, which is atomic on the filesystem,
+     * and falls back to numbered names if the name is already taken.
+     */
+    private fun claimLegacyFile(album: File, displayName: String): File {
+        val base = displayName.removeSuffix(MediaStoreNaming.JPEG_SUFFIX)
+        repeat(MAX_NAME_ATTEMPTS) { attempt ->
+            val candidate = File(
+                album,
+                if (attempt == 0) {
+                    displayName
+                } else {
+                    "$base${MediaStoreNaming.DEDUPE_INFIX}$attempt${MediaStoreNaming.JPEG_SUFFIX}"
+                },
+            )
+            try {
+                if (candidate.createNewFile()) return candidate
+            } catch (throwable: IOException) {
+                throw MediaStoreWriteException(
+                    "Could not create ${candidate.absolutePath}: ${describe(throwable)}",
+                    throwable,
+                )
+            } catch (throwable: SecurityException) {
+                throw MediaStoreWriteException(
+                    "Could not create ${candidate.absolutePath}; WRITE_EXTERNAL_STORAGE is missing " +
+                        "or the volume is read-only: ${describe(throwable)}",
+                    throwable,
+                )
+            }
+        }
+        throw MediaStoreWriteException(
+            "Could not claim a unique gallery file name for $displayName in ${album.absolutePath}.",
+        )
+    }
+
+    /**
+     * Picks a path for [displayName] inside [album] *without* creating it.
+     *
+     * Used on API 29+, where the file is created by MediaStore from the `DATA` column: pre-creating
+     * it would make MediaStore see a zero-byte file already sitting at the destination. The check is
+     * a plain `exists()` rather than an atomic claim, which is acceptable here because MediaStore
+     * de-duplicates the name itself on this path.
+     */
+    private fun chooseLegacyPath(album: File, displayName: String): File {
+        val base = displayName.removeSuffix(MediaStoreNaming.JPEG_SUFFIX)
+        repeat(MAX_NAME_ATTEMPTS) { attempt ->
+            val candidate = File(
+                album,
+                if (attempt == 0) {
+                    displayName
+                } else {
+                    "$base${MediaStoreNaming.DEDUPE_INFIX}$attempt${MediaStoreNaming.JPEG_SUFFIX}"
+                },
+            )
+            if (!candidate.exists()) return candidate
+        }
+        return File(album, displayName)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -453,8 +1032,12 @@ class MediaStoreWriter(
             val deleted = resolver.delete(uri, null, null)
             if (deleted == 0) {
                 Log.w(TAG, "No gallery row was deleted for $uri; it may already be gone")
+            } else {
+                Log.i(TAG, "Deleted gallery row $uri")
             }
         } catch (throwable: Throwable) {
+            // Cleanup runs from a `finally` block, so nothing may propagate from here: a throw would
+            // replace the attempt's own result. Logged, and left to MediaStore's own cleanup.
             Log.w(TAG, "Could not delete the gallery row $uri", throwable)
         }
     }
@@ -464,25 +1047,49 @@ class MediaStoreWriter(
             if (file.exists() && !file.delete()) {
                 Log.w(TAG, "Could not delete ${file.absolutePath}")
             }
-        } catch (throwable: SecurityException) {
-            Log.w(TAG, "Could not delete ${file.absolutePath}", throwable)
+        } catch (security: SecurityException) {
+            Log.w(TAG, "Could not delete ${file.absolutePath}", security)
         }
     }
-
-    private fun asWriteException(message: String, throwable: Throwable): MediaStoreWriteException =
-        throwable as? MediaStoreWriteException
-            ?: MediaStoreWriteException("$message: ${describe(throwable)}", throwable)
 
     private fun describe(throwable: Throwable): String =
         throwable.message ?: throwable::class.java.simpleName
 
+    /** What one attempt produced. Never both. */
+    private sealed class AttemptOutcome {
+
+        /**
+         * @param uri the row or scanned URI, null when only a file path is known (a scan that did
+         *   not call back in time).
+         * @param absolutePath the path the bytes landed at, null when only a MediaStore URI is known.
+         */
+        data class Published(
+            val uri: Uri?,
+            val absolutePath: String?,
+            val exifCopied: Boolean,
+        ) : AttemptOutcome()
+
+        data class Failed(
+            val throwable: Throwable,
+            val absolutePath: String?,
+        ) : AttemptOutcome()
+    }
+
     private companion object {
-        const val TAG = "MediaStoreWriter"
+        /**
+         * One tag for the whole capture-and-publish story, so a single
+         * `adb logcat -s SightlineCapture` shows the shutter, both attempts and the outcome.
+         * [CaptureController] logs under the same tag for the same reason.
+         */
+        const val TAG = "SightlineCapture"
         const val MIME_TYPE_JPEG = "image/jpeg"
         const val PENDING = 1
         const val NOT_PENDING = 0
         const val MILLIS_PER_SECOND = 1_000L
         const val MAX_NAME_ATTEMPTS = 8
+
+        /** How long attempt 2 waits for `MediaScannerConnection` to call back. */
+        const val DEFAULT_SCAN_TIMEOUT_SECONDS = 10L
 
         /** 64 KiB: large enough to keep the syscall count low, small enough to stay off the heap. */
         const val COPY_BUFFER_BYTES = 64 * 1024
@@ -526,13 +1133,77 @@ class MediaStoreWriter(
 }
 
 /**
- * Thrown when a capture could not be published to the shared gallery.
+ * Thrown when a capture could not be published to the shared gallery, or when one step of a
+ * publish failed and a later attempt had to cover for it.
  *
  * An [IOException] because it is a storage failure: callers that already handle I/O failures keep
- * working, and the message names the step that failed (insert, stream, EXIF, un-pend) rather than
- * saying "publish failed".
+ * working, and the message names the step that failed (insert, stream, EXIF, un-pend, scan) rather
+ * than saying "publish failed". Note that an EXIF problem is *not* thrown from [MediaStoreWriter]
+ * any more - it is a logged warning carried as `exifCopied = false` on [GalleryPublishResult].
  */
 class MediaStoreWriteException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+/** One attempt that lost, kept so the next failure explains itself. */
+data class AttemptFailure(
+    val attempt: PublishAttempt,
+    val throwable: Throwable,
+)
+
+/**
+ * Everything the caller needs to say something truthful about a publish.
+ *
+ * Why this is a value and not a thrown exception: a capture can be saved and still not be in the
+ * gallery, can be in the gallery with incomplete metadata, or can be in neither place. Those are
+ * three different things to tell the user, and a boolean "did it work" cannot distinguish them. The
+ * per-attempt failures are kept because "both attempts failed" is useless in a bug report without
+ * the two reasons.
+ *
+ * @param uri the `content://` URI of the published row, or null when only a file path is known.
+ * @param absolutePath the path the bytes landed at, when one is known. Set on the fallback path even
+ *   when the media scan did not call back, because the file is still there and still the user's.
+ * @param attempt which attempt succeeded, or null when every attempt failed.
+ * @param exifCopied whether the metadata was carried over. False is a warning, never a failure.
+ * @param failure the combined failure when nothing was published, null on success.
+ * @param attemptFailures each attempt that lost, in the order they ran.
+ */
+data class GalleryPublishResult(
+    val uri: Uri?,
+    val absolutePath: String?,
+    val attempt: PublishAttempt?,
+    val exifCopied: Boolean,
+    val failure: Throwable?,
+    val attemptFailures: List<AttemptFailure>,
+) {
+
+    /** True when the photo reached the gallery, by either route. */
+    val succeeded: Boolean get() = attempt != null
+
+    /** What the confirmation should say. See [PublishPolicy.confirmationFor]. */
+    val confirmation: CaptureConfirmation
+        get() = PublishPolicy.confirmationFor(published = succeeded, exifCopied = exifCopied)
+
+    /** One line for the log, so a single grep answers "what happened to this shot". */
+    fun summary(): String = if (succeeded) {
+        "published via ${attempt?.logName}: uri=$uri, path=$absolutePath, exifCopied=$exifCopied"
+    } else {
+        "not published: " + attemptFailures.joinToString(separator = " | ") { failed ->
+            "${failed.attempt.logName}: ${failed.throwable.javaClass.name}: ${failed.throwable.message}"
+        }
+    }
+
+    companion object {
+
+        /** The source file was missing or empty: no attempt was made, so there is nothing to name. */
+        fun invalidSource(failure: Throwable): GalleryPublishResult = GalleryPublishResult(
+            uri = null,
+            absolutePath = null,
+            attempt = null,
+            exifCopied = false,
+            failure = failure,
+            attemptFailures = emptyList(),
+        )
+    }
+}
 
 /**
  * The seam [CaptureController] uses to publish, so the controller can be tested without a
@@ -542,14 +1213,14 @@ class MediaStoreWriteException(message: String, cause: Throwable? = null) : IOEx
 interface GalleryPublisher {
 
     /**
-     * Publishes [source] and returns the new gallery URI.
+     * Publishes [source] and reports where it landed and why it did not.
      *
-     * @param onRowInserted called with the row URI as soon as the row exists, before any bytes are
+     * Never throws for a publish failure - the result carries it. Cancellation propagates.
+     *
+     * @param onRowInserted called with each row URI as soon as the row exists, before any bytes are
      *   streamed, so a cancelled caller can [abandon] it.
-     * @throws MediaStoreWriteException when the copy could not be published. The row is removed
-     *   before the exception is thrown.
      */
-    fun publish(source: File, capturedAt: Long, onRowInserted: (Uri) -> Unit): Uri
+    fun publish(source: File, capturedAt: Long, onRowInserted: (Uri) -> Unit): GalleryPublishResult
 
     /**
      * Deletes a row previously reported through [onRowInserted]. Default is a no-op so a test
@@ -561,8 +1232,9 @@ interface GalleryPublisher {
 }
 
 // -----------------------------------------------------------------------------------------------
-// PURE NAMING AND PATH RULES - no android.* references, so MediaStoreNamingTest runs on a plain JVM.
-// Kept in this file because the rules only make sense next to the writer that applies them.
+// PURE NAMING, PATH AND PUBLISH POLICY RULES - no android.* references, so MediaStoreNamingTest
+// runs on a plain JVM. Kept in this file because the rules only make sense next to the writer that
+// applies them.
 // -----------------------------------------------------------------------------------------------
 
 /**
@@ -673,4 +1345,154 @@ object MediaStoreNaming {
 
     /** Millisecond resolution: `yyyyMMdd_HHmmss_SSS`, the smallest stamp `SimpleDateFormat` gives. */
     private const val NAME_TIMESTAMP_PATTERN = "yyyyMMdd_HHmmss_SSS"
+}
+
+/**
+ * One step of the publish fallback chain, in the order it is tried.
+ *
+ * Why an enum and not a lambda list: the chain is a *policy*, and policy that can be asserted
+ * without a device is policy that cannot silently regress. The writer executes
+ * [PublishPolicy.fallbackChain] in order, so the order asserted in `MediaStoreNamingTest` is
+ * literally the order the device runs.
+ */
+enum class PublishAttempt(val logName: String) {
+
+    /**
+     * Attempt 1: a MediaStore row with the pending protocol on API 29+ (insert pending, stream,
+     * copy EXIF, clear the flag), or a `DATA`-column row plus a staged file write below 29.
+     */
+    MediaStoreInsert("attempt1:mediastore-insert"),
+
+    /**
+     * Attempt 2: a plain file in `Pictures/Sightline` followed by
+     * `MediaScannerConnection.scanFile`, waited on before success is reported. Reaches galleries
+     * that index on a media scan instead of observing MediaStore inserts.
+     */
+    DirectFileWithMediaScan("attempt2:direct-file+media-scan"),
+}
+
+/**
+ * How bad a step failure is.
+ *
+ * The whole vivo fix is one line of policy: an EXIF problem is a [WARNING], a write problem is
+ * [FATAL]. Encoding that as a decision function means the rule is checked by a test instead of
+ * being a comment somebody can contradict later.
+ */
+enum class PublishSeverity {
+
+    /** The step completed; nothing to report. */
+    OK,
+
+    /** The step failed but the photo can still be published. Logged, never thrown. */
+    WARNING,
+
+    /** The step failed and this publish cannot continue. Thrown or turned into a result failure. */
+    FATAL,
+}
+
+/**
+ * What the confirmation to the user should say.
+ *
+ * Three states, because "did the photo land" has three answers a user cares about, and the old
+ * single boolean produced the misleading "Saved" toast that started this bug report.
+ */
+enum class CaptureConfirmation(val message: String) {
+
+    /** The photo is in the gallery with its metadata. */
+    SavedToGallery("Saved to gallery"),
+
+    /** The photo is in the gallery but its EXIF could not be carried over. */
+    SavedToGalleryMetadataIncomplete("Saved to gallery, metadata incomplete"),
+
+    /** The photo exists in app storage only; the gallery has nothing. */
+    SavedToAppOnly("Saved to app only"),
+}
+
+/**
+ * The publish policy: which attempts run, in what order, and how severe each kind of failure is.
+ *
+ * Everything here is a pure function of its arguments, so `MediaStoreNamingTest` can assert the
+ * fallback order and the severity classification on a plain JVM - the two decisions that, when they
+ * were wrong, produced a shutter that fired with no photo to show for it.
+ */
+object PublishPolicy {
+
+    /**
+     * The attempts to run, in order, for [apiLevel].
+     *
+     * Both attempts exist at every supported API level: the *mechanism* of attempt 1 differs below
+     * Q (no `IS_PENDING`), and the mechanism of attempt 2 differs too (direct `File` write below Q,
+     * `DATA`-column insert above it), but the *policy* - try the MediaStore protocol, then fall back
+     * to a file plus a media scan - is identical, and a device should never be left without the
+     * fallback because of its API level.
+     */
+    fun fallbackChain(apiLevel: Int): List<PublishAttempt> = ATTEMPT_ORDER
+
+    /** The attempt to run after [failed], or null when the chain is exhausted. */
+    fun nextAttemptAfter(failed: PublishAttempt): PublishAttempt? {
+        val index = ATTEMPT_ORDER.indexOf(failed)
+        if (index < 0) return null
+        return ATTEMPT_ORDER.getOrNull(index + 1)
+    }
+
+    /** True when [attempt] is the last one available, i.e. a failure there ends the publish. */
+    fun isLastAttempt(attempt: PublishAttempt): Boolean = nextAttemptAfter(attempt) == null
+
+    /**
+     * How severe an EXIF copy failure is. Always [PublishSeverity.WARNING] when it threw, and
+     * [PublishSeverity.OK] when it did not.
+     *
+     * This is the rule the previous implementation got backwards: it treated a metadata problem as
+     * [PublishSeverity.FATAL], which aborted the publish and lost the photo.
+     */
+    fun classifyExifOutcome(threw: Boolean): PublishSeverity =
+        if (threw) PublishSeverity.WARNING else PublishSeverity.OK
+
+    /**
+     * How severe a *write* failure is. Always [PublishSeverity.FATAL]: the bytes are the point, and
+     * a write that did not happen cannot be downgraded to a warning.
+     */
+    fun classifyWriteOutcome(threw: Boolean): PublishSeverity =
+        if (threw) PublishSeverity.FATAL else PublishSeverity.OK
+
+    /**
+     * The confirmation for a finished publish.
+     *
+     * @param published whether the photo reached the gallery by either attempt.
+     * @param exifCopied whether the metadata came with it. Ignored when [published] is false.
+     */
+    fun confirmationFor(published: Boolean, exifCopied: Boolean): CaptureConfirmation = when {
+        !published -> CaptureConfirmation.SavedToAppOnly
+        exifCopied -> CaptureConfirmation.SavedToGallery
+        else -> CaptureConfirmation.SavedToGalleryMetadataIncomplete
+    }
+
+    /**
+     * A one-line description of what [attempt] does on [apiLevel], used as the log line that opens
+     * each attempt so a logcat reader knows which mechanism was in play on this device.
+     */
+    fun describeAttempt(attempt: PublishAttempt, apiLevel: Int): String {
+        val pendingSupported = MediaStoreNaming.isPendingSupported(apiLevel)
+        return when (attempt) {
+            PublishAttempt.MediaStoreInsert -> if (pendingSupported) {
+                "MediaStore insert with IS_PENDING=1 into " + MediaStoreNaming.relativePathFor(apiLevel)
+            } else {
+                "MediaStore insert with DATA into " + MediaStoreNaming.relativePathFor(apiLevel)
+            }
+
+            PublishAttempt.DirectFileWithMediaScan -> if (pendingSupported) {
+                "MediaStore insert with DATA + MediaScannerConnection scan of " +
+                    MediaStoreNaming.relativePathFor(apiLevel)
+            } else {
+                "direct file write into " + MediaStoreNaming.relativePathFor(apiLevel) +
+                    " + MediaScannerConnection scan"
+            }
+        }
+    }
+
+    /** The fixed order. A list, not a set: the order is the contract. */
+    private val ATTEMPT_ORDER: List<PublishAttempt> = listOf(
+        PublishAttempt.MediaStoreInsert,
+        PublishAttempt.DirectFileWithMediaScan,
+    )
 }

@@ -7,6 +7,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -342,5 +343,195 @@ class MediaStoreNamingTest {
                     .endsWith("/${MediaStoreNaming.relativePathFor(apiLevel)}/$name"),
             )
         }
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // The publish fallback chain, described as pure data
+    // -------------------------------------------------------------------------------------------
+
+    @Test
+    fun theFallbackChainIsTwoAttemptsInAFixedOrder() {
+        // The order is the contract: the MediaStore protocol first, the file-plus-scan fallback
+        // second. If these ever swap, a device with a working MediaStore would be pushed onto the
+        // cruder path, and the log would no longer explain which mechanism produced a photo.
+        for (apiLevel in listOf(26, 28, 29, 33, 34, 36)) {
+            assertEquals(
+                "API $apiLevel must try the MediaStore insert first and the file+scan fallback second",
+                listOf(PublishAttempt.MediaStoreInsert, PublishAttempt.DirectFileWithMediaScan),
+                PublishPolicy.fallbackChain(apiLevel),
+            )
+        }
+    }
+
+    @Test
+    fun theFallbackChainNeverDependsOnTheApiLevelForItsLength() {
+        // Both attempts exist on every supported level. Below Q the *mechanism* of each attempt
+        // differs (no IS_PENDING, a direct File write instead of a DATA insert), but a pre-Q device
+        // must not be left without the fallback: that is exactly the device slice nobody tests.
+        for (apiLevel in listOf(26, 27, 28, 29, 30, 31, 33, 34, 35, 36)) {
+            assertEquals(
+                "API $apiLevel must have the same two-step chain",
+                2,
+                PublishPolicy.fallbackChain(apiLevel).size,
+            )
+        }
+    }
+
+    @Test
+    fun attemptTwoIsReachedWhenAttemptOneFails() {
+        // The vivo report is the case where attempt 1 fails on hardware. The fallback must be the
+        // next thing that runs, not a dead branch that only exists in the documentation.
+        assertEquals(
+            PublishAttempt.DirectFileWithMediaScan,
+            PublishPolicy.nextAttemptAfter(PublishAttempt.MediaStoreInsert),
+        )
+    }
+
+    @Test
+    fun theChainEndsAfterTheSecondAttempt() {
+        assertNull(
+            "A third attempt does not exist; a failure at attempt 2 must end the publish",
+            PublishPolicy.nextAttemptAfter(PublishAttempt.DirectFileWithMediaScan),
+        )
+        assertFalse(PublishPolicy.isLastAttempt(PublishAttempt.MediaStoreInsert))
+        assertTrue(PublishPolicy.isLastAttempt(PublishAttempt.DirectFileWithMediaScan))
+    }
+
+    @Test
+    fun walkingTheChainFromAFailedFirstAttemptVisitsBothAttemptsExactlyOnce() {
+        val visited = ArrayList<PublishAttempt>()
+        var current: PublishAttempt? = PublishPolicy.fallbackChain(34).first()
+        while (current != null) {
+            visited.add(current)
+            current = PublishPolicy.nextAttemptAfter(current)
+        }
+
+        assertEquals(
+            "A failed attempt 1 must lead to attempt 2 and then stop",
+            PublishPolicy.fallbackChain(34),
+            visited,
+        )
+        assertEquals(2, visited.size)
+    }
+
+    @Test
+    fun everyAttemptHasADistinctLogName() {
+        // The log name is what `adb logcat -s SightlineCapture` is read for, so two attempts that
+        // log the same token would make the log ambiguous about which mechanism produced a photo.
+        val names = PublishAttempt.values().map { attempt -> attempt.logName }
+        assertEquals("Each attempt needs its own log token", names.size, names.toSet().size)
+        for (name in names) {
+            assertFalse("No spaces in a log token: $name", name.contains(' '))
+            assertTrue("A log token must name its position: $name", name.startsWith("attempt"))
+        }
+    }
+
+    @Test
+    fun eachAttemptIsDescribedDifferentlyPerApiLevel() {
+        val pendingDescription = PublishPolicy.describeAttempt(PublishAttempt.MediaStoreInsert, 34)
+        val legacyDescription = PublishPolicy.describeAttempt(PublishAttempt.MediaStoreInsert, 28)
+
+        assertNotEquals(
+            "The log line must say which mechanism ran, and it differs across Q",
+            pendingDescription,
+            legacyDescription,
+        )
+        assertTrue(
+            "On API 29+ the first attempt is the pending-flag protocol: $pendingDescription",
+            pendingDescription.contains("IS_PENDING"),
+        )
+        assertTrue(
+            "Below Q the first attempt is the DATA column: $legacyDescription",
+            legacyDescription.contains("DATA"),
+        )
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Severity: an EXIF failure is a warning, a write failure is fatal
+    // -------------------------------------------------------------------------------------------
+
+    @Test
+    fun anExifFailureIsAWarningAndNeverFatal() {
+        // This is the bug: the previous writer threw on any EXIF problem, which aborted the publish
+        // and cost the user the photograph. A metadata problem must not be able to do that.
+        val severity = PublishPolicy.classifyExifOutcome(threw = true)
+
+        assertEquals(PublishSeverity.WARNING, severity)
+        assertNotEquals(
+            "An EXIF failure must never be classified as fatal: that is what lost the photo",
+            PublishSeverity.FATAL,
+            severity,
+        )
+    }
+
+    @Test
+    fun aSuccessfulExifCopyIsNotAProblem() {
+        assertEquals(PublishSeverity.OK, PublishPolicy.classifyExifOutcome(threw = false))
+    }
+
+    @Test
+    fun aWriteFailureIsFatal() {
+        // The strictness that belongs to the write stays on the write: bytes that did not land
+        // cannot be downgraded, or a publish would report success with no photo behind it.
+        assertEquals(PublishSeverity.FATAL, PublishPolicy.classifyWriteOutcome(threw = true))
+        assertEquals(PublishSeverity.OK, PublishPolicy.classifyWriteOutcome(threw = false))
+    }
+
+    @Test
+    fun theTwoClassificationsAreNeverTheSameSeverityForTheSameOutcome() {
+        assertNotEquals(
+            "A failed metadata copy and a failed write must not be treated alike",
+            PublishPolicy.classifyExifOutcome(threw = true),
+            PublishPolicy.classifyWriteOutcome(threw = true),
+        )
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Confirmation: three states, three honest messages
+    // -------------------------------------------------------------------------------------------
+
+    @Test
+    fun theConfirmationDistinguishesTheThreeOutcomes() {
+        assertEquals(
+            CaptureConfirmation.SavedToGallery,
+            PublishPolicy.confirmationFor(published = true, exifCopied = true),
+        )
+        assertEquals(
+            CaptureConfirmation.SavedToGalleryMetadataIncomplete,
+            PublishPolicy.confirmationFor(published = true, exifCopied = false),
+        )
+        assertEquals(
+            CaptureConfirmation.SavedToAppOnly,
+            PublishPolicy.confirmationFor(published = false, exifCopied = false),
+        )
+    }
+
+    @Test
+    fun aPublishThatNeverHappenedIsNeverDescribedAsPublished() {
+        // exifCopied is meaningless when nothing was published: an unpublished capture is "saved to
+        // app only" whether or not the metadata could have been copied.
+        assertEquals(
+            CaptureConfirmation.SavedToAppOnly,
+            PublishPolicy.confirmationFor(published = false, exifCopied = true),
+        )
+    }
+
+    @Test
+    fun theThreeMessagesAreDistinctAndSaySomethingTruthful() {
+        val messages = CaptureConfirmation.values().map { confirmation -> confirmation.message }
+
+        assertEquals("Each state needs its own message", messages.size, messages.toSet().size)
+        assertTrue(
+            "The gallery messages must name the gallery: $messages",
+            CaptureConfirmation.SavedToGallery.message.contains("gallery"),
+        )
+        assertTrue(
+            "The degraded gallery state must say the metadata is incomplete: $messages",
+            CaptureConfirmation.SavedToGalleryMetadataIncomplete.message.contains("metadata"),
+        )
+        assertTrue(
+            "The app-only state must not claim the gallery: $messages",
+            CaptureConfirmation.SavedToAppOnly.message.contains("app only"),
+        )
     }
 }
