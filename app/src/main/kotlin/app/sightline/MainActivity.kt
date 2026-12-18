@@ -41,7 +41,7 @@ class MainActivity : ComponentActivity() {
     private fun reportProbeForAutomation() {
         if (!BuildConfig.DEBUG) return
         runCatching {
-            val json = CameraProbe.probe(applicationContext).toJsonString()
+            val json = CameraProbe.probe(applicationContext).toJson()
             Log.i(PROBE_LOG_TAG, json)
             val dir = getExternalFilesDir(null) ?: filesDir
             File(dir, "probe.json").writeText(json)
