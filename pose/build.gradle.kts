@@ -5,6 +5,7 @@ plugins {
 }
 
 android {
+    testOptions { unitTests.all { it.useJUnitPlatform() } }
     namespace = "app.sightline.pose"
     compileSdk = 36
     defaultConfig { minSdk = 26 }
@@ -25,6 +26,10 @@ dependencies {
     implementation(libs.compose.ui.tooling.preview)
     debugImplementation(libs.compose.ui.tooling)
     testImplementation(libs.junit)
+    testImplementation(libs.junit.jupiter)
+    testRuntimeOnly(libs.junit.vintage)
+    testRuntimeOnly(libs.junit.platform.launcher)
+    testImplementation(platform(libs.junit.bom))
 }
 
 kotlin {
