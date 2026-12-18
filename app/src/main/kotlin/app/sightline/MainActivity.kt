@@ -1,6 +1,9 @@
 package app.sightline
 
 import android.os.Bundle
+import android.util.Log
+import app.sightline.camera.probe.CameraProbe
+import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -14,6 +17,7 @@ import app.sightline.core_ui.theme.SightlineTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        reportProbeForAutomation()
         setContent {
             SightlineTheme {
                 Box(modifier = Modifier.fillMaxSize().background(SightlineColors.Ink)) {
@@ -21,5 +25,30 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * Writes the capability probe to logcat and to external app storage on every launch.
+     *
+     * Why: the probe's value is the data, and the data is worthless if collecting it needs a
+     * human to tap a button. Firebase Test Lab, a Play pre-launch report, or any scripted
+     * device run can capture this without anyone in the loop, which is how a device matrix
+     * gets filled by people who do not own the phones.
+     *
+     * Debug builds only: this is diagnostics, not a feature, and a release build has no
+     * business writing hardware fingerprints to disk unprompted.
+     */
+    private fun reportProbeForAutomation() {
+        if (!BuildConfig.DEBUG) return
+        runCatching {
+            val json = CameraProbe.probe(applicationContext).toJsonString()
+            Log.i(PROBE_LOG_TAG, json)
+            val dir = getExternalFilesDir(null) ?: filesDir
+            File(dir, "probe.json").writeText(json)
+        }.onFailure { Log.w(PROBE_LOG_TAG, "probe failed: " + it.javaClass.simpleName) }
+    }
+
+    private companion object {
+        const val PROBE_LOG_TAG = "SIGHTLINE_PROBE"
     }
 }
