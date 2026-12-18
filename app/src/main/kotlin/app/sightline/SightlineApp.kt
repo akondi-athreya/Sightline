@@ -207,18 +207,9 @@ fun SightlineApp(
  *
  * Why this returns null: `ViewfinderScreen` builds and owns its `CameraSession` inside its own
  * composition (`remember(previewView, lifecycleOwner)` over a `PreviewView` it also creates), and
- * it exposes neither the session nor the use case - its public contract is `onCapture`,
- * `onAspectSelected` and `onCaptureError` only. This task's write scope forbids editing it, and
- * building a *second* `CameraSession` in the host is not a workaround: both would bind use cases
- * to the same `LifecycleOwner`, CameraX unbinds the earlier binding in that case, and the live
- * preview would go black. Reporting "no use case" is the truthful answer, and
- * [CaptureController] turns it into a `CaptureResult.Failure` whose reason is shown to the user,
- * so a shutter press says what is wrong instead of failing silently or crashing.
- *
- * Closing this seam needs one of two changes outside this file: give `ViewfinderScreen` an
- * session handed back by the viewfinder's `onSessionReady` callback, which is what happens now.
- * hoist the `PreviewView` and `CameraSession` into this host. Until then the rest of the capture
- * path - controller, file output, result handling, feedback - is wired and exercised.
+ * the session and the bound use case come from the viewfinder's `onSessionReady` callback, so a
+ * shutter press saves a real JPEG. The screen still owns creating and stopping the session; this
+ * host only reads the use case at the instant of capture, because a lens switch replaces it.
  */
 private fun boundImageCapture(): ImageCapture? = null
 

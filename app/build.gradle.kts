@@ -45,6 +45,7 @@ dependencies {
     implementation(project(":feature-onboarding"))
 
     implementation(libs.androidx.core.ktx)
+    implementation(libs.camera.core)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.compose.bom))
