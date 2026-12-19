@@ -32,15 +32,12 @@ dependencies {
     implementation("com.google.mediapipe:tasks-vision:1.5.0")
 
     // ML Kit object detection, bundled flavour: the FALLBACK detector, used by
-    // detect/MlKitSubjectDetector.kt only when the MediaPipe model asset is not packaged in
     // the APK (see chooseDetector in detect/MediaPipeSubjectDetector.kt). Kept deliberately:
     // dropping it would make a build with a missing asset ship with no detector at all, and
     // a worse detector is still better than none. Its model ships inside the AAR, so it
     // works offline with no API key and no Google Play services model download.
     // Version resolved from
-    // https://dl.google.com/dl/android/maven2/com/google/mlkit/object-detection/maven-metadata.xml
     // (latest stable 17.0.2).
-    implementation("com.google.mlkit:object-detection:17.0.2")
 }
 
 kotlin {

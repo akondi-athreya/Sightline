@@ -12,6 +12,9 @@ android {
         applicationId = "app.sightline"
         minSdk = 28
         targetSdk = 36
+        // Real phones are arm; the x86 emulator images add ~28 MB of native libraries to
+        // every install for no user benefit. A debug build for an emulator can re-enable them.
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         versionCode = 1
         versionName = "0.1.0-p0"
     }

@@ -44,9 +44,6 @@ enum class DetectorKind {
     /** MediaPipe Tasks Vision person segmentation: bundled, offline, real person class. */
     MEDIAPIPE_PERSON,
 
-    /** ML Kit bundled object detection: no person class, largest-object heuristic. */
-    MLKIT_OBJECT,
-
     /** No detector at all: the coach runs, but [SubjectDetector.detect] is never consulted. */
     NONE,
 }
@@ -62,56 +59,32 @@ enum class DetectorKind {
  */
 val DETECTOR_PREFERENCE_ORDER: List<DetectorKind> = listOf(
     DetectorKind.MEDIAPIPE_PERSON,
-    DetectorKind.MLKIT_OBJECT,
     DetectorKind.NONE,
 )
 
 /**
- * Picks the detector to build from what the build and the device actually offer.
+ * Picks the detector to build.
  *
- * Pure by construction: two booleans in, one enum out, no clock, no I/O, no Android type in
- * the signature. That is what lets `DetectorSelectionTest` run on a plain JVM.
+ * WHY there are only two outcomes: MediaPipe is bundled, offline, and has a real person
+ * class, so it is the product. The ML Kit object-detection fallback was removed because it
+ * ships ~44 MB of native libraries for a detector with no person class - paying a third of
+ * the APK for a worse answer is not a trade worth making. [DetectorKind.NONE] remains a
+ * legitimate answer: a build without the model asset still runs the camera, it just runs it
+ * without a subject finder, which is strictly better than refusing to open.
  *
- * The rule, in [DETECTOR_PREFERENCE_ORDER] order:
- *
- * 1. **[DetectorKind.MEDIAPIPE_PERSON] whenever [hasMediaPipeAssets]** - the model asset is
- *    packaged in the APK, so this path needs no network, no Play services and no first-run
- *    download, and it is the only path that segments *people* rather than guessing at
- *    "prominent object". Nothing outranks it.
- * 2. **[DetectorKind.MLKIT_OBJECT] otherwise, when [hasPlayServices]** - degraded, but
- *    still a detector: the bundled object-detection model has no person class, so this is
- *    the largest-prominent-object heuristic. It exists so that a build missing the
- *    MediaPipe asset degrades to a worse detector rather than to no detector.
- * 3. **[DetectorKind.NONE] otherwise.**
- *
- * WHY [hasPlayServices] gates the ML Kit branch at all, given that the bundled
- * `com.google.mlkit:object-detection` artifact does not itself need Google Play services:
- * the flag is a deliberate over-requirement. The only ML Kit path that could *replace*
- * object detection is subject segmentation, and that flavour is unbundled and does need
- * Play services plus a model download. Requiring the flag here means the fallback can
- * never silently start depending on an unbundled model, and it leaves the call site one
- * boolean to flip if the fallback is ever upgraded. The cost is that a device without Play
- * services loses the object detector too; that is the conservative direction, because a
- * Play-services-less device is exactly where an unbundled download would fail at runtime
- * rather than at build time.
- *
- * @param hasMediaPipeAssets true when `assets/selfie_segmenter.tflite` is packaged in the
- *   APK (see [MediaPipeSubjectDetector.MODEL_ASSET_PATH]).
- * @param hasPlayServices true when the app may rely on an ML Kit runtime on this device.
+ * @param hasMediaPipeAssets true when `assets/selfie_segmenter.tflite` is packaged in the APK.
  * @return the detector to build.
  */
-fun chooseDetector(hasMediaPipeAssets: Boolean, hasPlayServices: Boolean): DetectorKind = when {
+fun chooseDetector(hasMediaPipeAssets: Boolean): DetectorKind = when {
     hasMediaPipeAssets -> DetectorKind.MEDIAPIPE_PERSON
-    hasPlayServices -> DetectorKind.MLKIT_OBJECT
     else -> DetectorKind.NONE
 }
 
 /**
  * The real subject detector: MediaPipe Tasks Vision person segmentation, throttled, fail-soft.
  *
- * This is the default detector for Sightline; [MlKitSubjectDetector] is kept as the fallback
- * for a build or device where this one cannot run. [chooseDetector] is the decision, and it
- * prefers this class unconditionally when the model asset is packaged.
+ * This is the only detector in Sightline. [chooseDetector] is the decision: this class when the
+ * model asset is packaged, nothing otherwise.
  *
  * ## Which MediaPipe API, and why this one
  *
@@ -177,7 +150,7 @@ fun chooseDetector(hasMediaPipeAssets: Boolean, hasPlayServices: Boolean): Detec
  * not block, but `ImageSegmenter.segment` is synchronous. So [detect] never calls it: it
  * decides whether a run is allowed, takes a *copy* of the frame's pixels, hands the copy to
  * a single background thread, and returns the previous rectangle. Results therefore lag the
- * frame by at most one throttle interval, exactly as [MlKitSubjectDetector] does.
+ * frame by at most one throttle interval, exactly as the previous detector did.
  *
  * The copy is necessary, not defensive: [CoachFrame.luma] is borrowed and the camera module
  * may reuse or release it as soon as the analysis callback returns, so a worker thread that
@@ -205,7 +178,7 @@ fun chooseDetector(hasMediaPipeAssets: Boolean, hasPlayServices: Boolean): Detec
  * the current display. This class applies it *itself*, with an `android.graphics.Matrix`,
  * before handing the image to MediaPipe - so MediaPipe always sees an upright image and
  * never applies a rotation of its own. Two consequences, and both are the same convention
- * [MlKitSubjectDetector] ends up with through [normaliseUpright]:
+ * the upright-mask convention this class uses through [normaliseUpright]:
  *
  *  1. The mask comes back in the upright image's space, with the upright image's aspect, so
  *     its pixel coordinates are normalised by the *mask's* own width and height
@@ -213,12 +186,12 @@ fun chooseDetector(hasMediaPipeAssets: Boolean, hasPlayServices: Boolean): Detec
  *     swapped dimensions, which is exactly what [normaliseUpright] does for the ML Kit path.
  *  2. The returned rectangle is therefore in the upright frame's normalised space - the
  *     same space as [app.sightline.coach.score.SceneFeatures.subjectBounds] and the scanned
- *     target box, and the same space [MlKitSubjectDetector] reports in. Nothing downstream
+ *     target box, and the same space this detector reports in. Nothing downstream
  *     can tell the two detectors apart, which is the point.
  *
  * Mirroring is not applied. [CoachFrame] carries no front-camera flag, so there is nothing
  * to key it on; the previous detector made the same choice. If a mirror flag is added to
- * the frame, this class and [MlKitSubjectDetector] must both apply it, or neither.
+ * the frame, the coach and this class must agree on it, or neither.
  *
  * ## What is deliberately not closed
  *
@@ -716,7 +689,7 @@ class MediaPipeSubjectDetector(
         /**
          * Default throttle interval: 10 detections per second.
          *
-         * Shared with [MlKitSubjectDetector] rather than restated, so the two detectors cannot
+         * Named once, so a future detector cannot
          * drift into different cadences - the controller's smoothing is tuned against one
          * interval, and it should not have to know which detector produced the box.
          */
