@@ -5,6 +5,7 @@ import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.util.Size
 import android.view.Surface
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -12,6 +13,7 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraInfoUnavailableException
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.Preview
 import androidx.camera.core.ZoomState
@@ -21,6 +23,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import app.sightline.camera.analysis.AnalysisController
+import app.sightline.camera.analysis.AnalysisFrame
 import app.sightline.camera.capabilities.CameraCapabilities
 import app.sightline.camera.probe.CameraProbe
 import app.sightline.camera.probe.LensCapabilities
@@ -78,6 +82,23 @@ import kotlin.coroutines.resumeWithException
  * would kill the UI. What [stop] does release is the camera binding, the provider, the use cases and
  * every reference that keeps the sensor open, and it cancels the pending work it owns by
  * invalidating the generation.
+ *
+ * Analysis: the session binds a third use case, [ImageAnalysis], so the coach can actually see the
+ * scene through [setAnalyzer]. It is configured at 640x480 with
+ * `STRATEGY_KEEP_ONLY_LATEST` - a full-resolution analyser is how a phone overheats, and a blocking
+ * strategy is how the preview stutters - and it is driven by [AnalysisController] on its own
+ * single-thread executor, never on the camera's executor and never on main.
+ *
+ * That third use case is not free on every device. camera2 LIMITED hardware can run preview plus a
+ * still capture but not a third concurrent surface, so a bind of all three can be rejected. That is
+ * handled as a degraded mode rather than a failure: the session unbinds and retries with preview
+ * plus capture, [analysisAvailable] stays false for the life of that binding, and the app keeps
+ * taking photos on a device that cannot coach. The coach renders nothing when the flag is false.
+ *
+ * The analysis thread participates in the same lifecycle as the binding: it is created with a
+ * successful bind, its use case follows the display rotation like the other two, it is stopped and
+ * its thread shut down by [teardown], and it is cleared under [stateLock] so a teardown can never
+ * leave a live analyser behind a cleared binding.
  */
 class CameraSession(
     private val context: Context,
@@ -116,6 +137,47 @@ class CameraSession(
 
     @Volatile
     private var imageCaptureUseCase: ImageCapture? = null
+
+    /**
+     * The bound analysis use case, or null while stopped and on a device that could not bind it.
+     *
+     * Kept so [applyTargetRotation] can keep its target rotation in step with the display: the
+     * rotation a delivered frame reports is derived from it, so a stale value means the detector
+     * starts seeing sideways frames the moment the user turns the phone.
+     */
+    @Volatile
+    private var imageAnalysisUseCase: ImageAnalysis? = null
+
+    /**
+     * The frame pipeline for the bound analysis use case, or null when analysis is unavailable.
+     *
+     * Owns the dedicated analysis thread, which is why it is created per bind and shut down by
+     * [teardown] instead of being reused: a rebind must never inherit a thread whose use case has
+     * just been unbound.
+     */
+    @Volatile
+    private var analysisController: AnalysisController? = null
+
+    /**
+     * The coach's consumer, held on the session rather than only inside the pipeline.
+     *
+     * This is what makes [setAnalyzer] safe before [start]: the subscription is stored here and
+     * handed to the pipeline the moment one is created, so a caller never has to sequence its
+     * subscription against the camera lifecycle.
+     */
+    @Volatile
+    private var pendingAnalyzer: ((AnalysisFrame) -> Unit)? = null
+
+    private val mutableAnalysisAvailable = MutableStateFlow(false)
+
+    /**
+     * True while the bound camera is delivering analysis frames.
+     *
+     * False before the first [start], after [stop], and - importantly - for the whole lifetime of a
+     * binding on a device that cannot run three use cases at once. The coach observes this and
+     * renders nothing rather than waiting for frames that will never arrive.
+     */
+    val analysisAvailable: StateFlow<Boolean> = mutableAnalysisAvailable.asStateFlow()
 
     @Volatile
     private var lensFacing: Int = initialLensFacing
@@ -341,6 +403,25 @@ class CameraSession(
     }
 
     /**
+     * Subscribes the coach to the analysis pipeline, or detaches it with null.
+     *
+     * Safe to call at any time: before [start], between binds, and after [stop]. The consumer is
+     * stored on the session and pushed into the pipeline whenever a binding creates one, so the
+     * coach does not have to race the camera lifecycle - it is created before the viewfinder starts
+     * and it survives a lens switch, which rebinds the pipeline underneath it.
+     *
+     * The consumer is invoked on the dedicated analysis thread with a frame the caller owns; it
+     * must not touch views directly. A consumer that throws is logged and skipped, not propagated
+     * into CameraX's pipeline.
+     *
+     * @param analyzer the frame consumer, or null to detach.
+     */
+    fun setAnalyzer(analyzer: ((AnalysisFrame) -> Unit)?) {
+        pendingAnalyzer = analyzer
+        analysisController?.setAnalyzer(analyzer)
+    }
+
+    /**
      * Claims the transition slot, or returns null when this call must not proceed.
      *
      * Refused when the host is destroyed and when another transition is in flight - that second
@@ -494,10 +575,13 @@ class CameraSession(
         val imageCapture = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .build()
+        val imageAnalysis = buildImageAnalysis()
         preview.setSurfaceProvider(previewView.surfaceProvider)
 
         val mainBind = try {
-            onMainThread { bindOnMainThread(provider, selector, preview, imageCapture) }
+            onMainThread {
+                bindOnMainThread(provider, selector, preview, imageCapture, imageAnalysis)
+            }
         } catch (cancellation: CancellationException) {
             // Cancelled at the bind hop. The bind may already have run on the main thread even
             // though this coroutine will never see its result (resuming a cancelled continuation is
@@ -544,6 +628,21 @@ class CameraSession(
                 previewUseCase = preview
                 imageCaptureUseCase = imageCapture
                 boundCamera = camera
+                // The pipeline is built here, inside the lock, so it can never be published behind
+                // a teardown that has already cleared the binding: either this block wins and the
+                // controller is visible to setAnalyzer and to teardown, or the generation check
+                // above refuses and no analysis thread is ever started.
+                val analysis = mainBind.imageAnalysis
+                if (analysis != null) {
+                    val controller = AnalysisController(analysis, mainBind.sensorOrientation)
+                    controller.setAnalyzer(pendingAnalyzer)
+                    analysisController = controller
+                    imageAnalysisUseCase = analysis
+                } else {
+                    analysisController = null
+                    imageAnalysisUseCase = null
+                }
+                mutableAnalysisAvailable.value = analysis != null
                 // Published inside the lock so a concurrent stop() cannot leave a stale non-null
                 // capability set behind a cleared binding.
                 mutableCapabilities.value = resolved
@@ -576,27 +675,157 @@ class CameraSession(
         selector: CameraSelector,
         preview: Preview,
         imageCapture: ImageCapture,
+        imageAnalysis: ImageAnalysis,
     ): MainBind {
         // Refuse before touching the binding: bindToLifecycle on a DESTROYED owner throws, and a
         // bind that throws after unbindAll has already run would leave the previous lens dead.
         if (lifecycleOwner.lifecycle.currentState == Lifecycle.State.DESTROYED) {
-            return MainBind(camera = null, exposureSteps = null, ownerDestroyed = true)
+            return MainBind(
+                camera = null,
+                exposureSteps = null,
+                ownerDestroyed = true,
+                imageAnalysis = null,
+                sensorOrientation = 0,
+            )
         }
         if (!hasCamera(provider, selector)) {
-            return MainBind(camera = null, exposureSteps = null, ownerDestroyed = false)
+            return MainBind(
+                camera = null,
+                exposureSteps = null,
+                ownerDestroyed = false,
+                imageAnalysis = null,
+                sensorOrientation = 0,
+            )
         }
 
         val rotation = currentDisplayRotation()
         preview.targetRotation = rotation
         imageCapture.targetRotation = rotation
+        // The analysis use case needs the rotation too. ImageProxy.imageInfo.rotationDegrees is
+        // composed from this target rotation and the sensor orientation, so leaving it at
+        // ROTATION_0 would hand the detector frames that claim to be upright in every orientation -
+        // and the detector's boxes would then be mapped onto the preview at the wrong angle.
+        imageAnalysis.targetRotation = rotation
 
         provider.unbindAll()
-        val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
+        val bound = bindThreeUseCases(provider, selector, preview, imageCapture, imageAnalysis)
+        val camera = bound.camera
         return MainBind(
             camera = camera,
             exposureSteps = exposureCompensationSteps(camera.cameraInfo),
             ownerDestroyed = false,
+            imageAnalysis = if (bound.analysisBound) imageAnalysis else null,
+            // Only resolved when analysis is actually bound: the interop read is a binder call that
+            // is not worth paying for on a device that will never analyse a frame.
+            sensorOrientation = if (bound.analysisBound) {
+                sensorOrientationOf(camera.cameraInfo)
+            } else {
+                0
+            },
         )
+    }
+
+    /**
+     * Builds the analysis use case: keep-only-latest backpressure, a 640x480 target and a YUV plane.
+     *
+     * Why `STRATEGY_KEEP_ONLY_LATEST` and not the default: the default blocks the producer when the
+     * analyser falls behind, and the analyser *will* fall behind because it runs a detector rather
+     * than nothing. A blocked producer is a blocked camera pipeline, and the preview shares that
+     * pipeline - the visible symptom is a stuttering viewfinder, not a slow coach. Keep-only-latest
+     * drops superseded frames before they are ever delivered, so a slow analyser costs dropped
+     * frames instead of a stuttering preview, and the coach always works on the freshest frame,
+     * which is what a live guidance cue needs.
+     *
+     * Why 640x480: analysis buffers come out of the camera pipeline's memory pool, and a
+     * full-resolution YUV frame per frame at 30fps is tens of megabytes a second of copy traffic.
+     * That is the mechanism behind the phone getting hot and then throttling the camera. 640x480 is
+     * ample for a scene-level cue (and for a luma histogram), and it keeps the per-frame copy in
+     * [AnalysisController] small.
+     *
+     * Why YUV_420_888 explicitly: the Y plane of a YUV frame *is* the luma buffer this pipeline
+     * wants, one byte per pixel with no conversion. It is also CameraX's default, and it is stated
+     * here so that a future change of default - or a future `setOutputImageRotationEnabled` style
+     * feature - cannot silently hand this pipeline an RGBA buffer whose first plane is not luma.
+     *
+     * `setTargetResolution` is deprecated in CameraX 1.7 in favour of `ResolutionSelector`; it is
+     * used here because it states the requirement exactly and is still honoured in 1.7.0. Moving to
+     * `ResolutionSelector` is a mechanical swap and changes nothing about this pipeline.
+     */
+    @Suppress("DEPRECATION")
+    private fun buildImageAnalysis(): ImageAnalysis = ImageAnalysis.Builder()
+        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+        .setTargetResolution(ANALYSIS_RESOLUTION)
+        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+        .build()
+
+    /**
+     * Binds preview, capture and analysis, falling back to preview plus capture when the device
+     * refuses the three-use-case combination.
+     *
+     * Why the fallback exists: CameraX rejects a combination the device cannot run concurrently by
+     * throwing [IllegalArgumentException] from `bindToLifecycle`, and that is a real device class -
+     * camera2 LIMITED hardware can run preview plus one still capture, and the third surface exceeds
+     * what its pipeline supports. Letting that reach the caller would mark the whole bind as failed,
+     * so a phone that takes perfectly good photos would show no camera at all because it also cannot
+     * coach. Degrading to two use cases and reporting analysis as unavailable is the honest outcome:
+     * the shutter keeps working and the coach shows nothing.
+     *
+     * The failed attempt is unbound before the retry because a partially applied bind leaves the
+     * camera open on some devices, which then refuses the second bind with "camera in use".
+     *
+     * Every other failure - notably [IllegalStateException] for a camera already in use - is not a
+     * combination problem and is deliberately not caught here: the caller treats it as a failed bind
+     * and tears the session down, which is what it already did for two use cases.
+     */
+    private fun bindThreeUseCases(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        preview: Preview,
+        imageCapture: ImageCapture,
+        imageAnalysis: ImageAnalysis,
+    ): BoundUseCases {
+        try {
+            val camera = provider.bindToLifecycle(
+                lifecycleOwner,
+                selector,
+                preview,
+                imageCapture,
+                imageAnalysis,
+            )
+            return BoundUseCases(camera = camera, analysisBound = true)
+        } catch (illegalArgument: IllegalArgumentException) {
+            Log.w(
+                TAG,
+                "Three use cases cannot be bound on this device; continuing with preview and " +
+                    "capture, analysis unavailable",
+                illegalArgument,
+            )
+        }
+        provider.unbindAll()
+        val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
+        return BoundUseCases(camera = camera, analysisBound = false)
+    }
+
+    /**
+     * The bound lens's sensor orientation in degrees, or 0 when it cannot be read.
+     *
+     * Why this is carried separately from `ImageProxy.imageInfo.rotationDegrees`: CameraX has
+     * already composed the display rotation into that number, which is what a detector wants, but
+     * FrameMapper has to reconstruct the whole composition - sensor angle, display rotation, lens
+     * facing - to map a detection back onto the screen, and only camera2 interop exposes the raw
+     * angle. On a non-camera2 backend the value is unavailable; 0 is then a stated unknown, not a
+     * claim that the sensor is mounted straight.
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun sensorOrientationOf(cameraInfo: CameraInfo): Int = try {
+        Camera2CameraInfo.from(cameraInfo).sensorOrientation
+    } catch (illegalArgument: IllegalArgumentException) {
+        Log.w(
+            TAG,
+            "Sensor orientation unavailable for the bound camera; analysis frames report 0",
+            illegalArgument,
+        )
+        0
     }
 
     private fun hasCamera(provider: ProcessCameraProvider, selector: CameraSelector): Boolean = try {
@@ -696,7 +925,7 @@ class CameraSession(
     }
 
     /**
-     * Copies the current display rotation onto both use cases.
+     * Copies the current display rotation onto all three use cases.
      *
      * Preview needs it so the viewfinder is not sideways; ImageCapture needs it so the JPEG's EXIF
      * orientation and the actual pixel buffer match what the user saw. They are set together, on
@@ -711,6 +940,10 @@ class CameraSession(
         val rotation = currentDisplayRotation()
         previewUseCase?.targetRotation = rotation
         imageCaptureUseCase?.targetRotation = rotation
+        // Analysis last, and only if it is bound: this is what keeps `ImageProxy.rotationDegrees`
+        // honest after the user turns the phone, so the detector's boxes stay aligned with what is
+        // on screen instead of drifting by a quarter turn.
+        imageAnalysisUseCase?.targetRotation = rotation
     }
 
     /**
@@ -763,6 +996,7 @@ class CameraSession(
      *   release whatever this session currently holds.
      */
     private fun teardown(providerToRelease: ProcessCameraProvider? = null) {
+        var controllerToShutdown: AnalysisController? = null
         val provider = synchronized(stateLock) {
             generation++
             running = false
@@ -771,9 +1005,20 @@ class CameraSession(
             boundCamera = null
             previewUseCase = null
             imageCaptureUseCase = null
+            imageAnalysisUseCase = null
+            // Taken out of the field here, under the lock, so nothing can subscribe to a pipeline
+            // that is about to be shut down; the shutdown itself happens below, outside the lock.
+            controllerToShutdown = analysisController
+            analysisController = null
+            mutableAnalysisAvailable.value = false
             mutableCapabilities.value = null
             providerToRelease ?: held
         }
+        // Shut the analysis thread down before the unbind. This is graceful, so at most the one
+        // in-flight frame finishes and closes its own ImageProxy - and it happens outside
+        // stateLock, because that frame must never need the lock the teardown holds. Skipping this
+        // would leave a live daemon thread per stop/start cycle.
+        controllerToShutdown?.shutdown()
         releaseProviderBinding(provider)
     }
 
@@ -868,6 +1113,21 @@ class CameraSession(
         val camera: Camera?,
         val exposureSteps: IntRange?,
         val ownerDestroyed: Boolean,
+        /** The analysis use case that was actually bound, or null when the device refused it. */
+        val imageAnalysis: ImageAnalysis?,
+        /** `SENSOR_ORIENTATION` of the bound lens in degrees, 0 when unknown or not bound. */
+        val sensorOrientation: Int,
+    )
+
+    /**
+     * What a bind attempt actually produced: the camera, and whether the third use case survived.
+     *
+     * `analysisBound` is not derived from [camera] because a degraded bind still returns a fully
+     * usable camera - that is the whole point of the fallback.
+     */
+    private data class BoundUseCases(
+        val camera: Camera,
+        val analysisBound: Boolean,
     )
 
     /** Whether the session could be armed after binding. */
@@ -881,5 +1141,15 @@ class CameraSession(
 
     private companion object {
         const val TAG = "CameraSession"
+
+        /**
+         * Analysis target resolution, 640x480.
+         *
+         * Why not the sensor's own size: see [buildImageAnalysis]. The analyser must never see a
+         * full-resolution frame - that is the copy traffic, and the heat, that makes a phone
+         * throttle its camera. 4:3 also matches the preview and capture aspect, so a detection box
+         * maps onto the viewfinder without a letterbox correction.
+         */
+        val ANALYSIS_RESOLUTION: Size = Size(640, 480)
     }
 }
