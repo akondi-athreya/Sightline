@@ -73,7 +73,12 @@ android {
         // Real phones are arm. The x86_64 emulator library is added back in the debug build type
         // below; adding it here would put ~16 MB of native code no phone uses into every release.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
-        versionCode = 1
+        // versionCode is the commit count: monotonic, collision-free, no manual bump.
+        // versionName lives in gradle.properties so a release is a one-line change.
+        versionCode = providers.exec {
+            commandLine("git", "rev-list", "--count", "HEAD")
+        }.standardOutput.asText.get().trim().toIntOrNull() ?: 1
+        versionName = providers.gradleProperty("sightline.versionName").getOrElse("0.9.0")
         versionName = "0.1.0-p0"
     }
 
