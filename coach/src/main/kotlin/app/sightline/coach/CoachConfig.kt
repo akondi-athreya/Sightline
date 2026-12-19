@@ -140,4 +140,90 @@ data class CoachConfig(
             "minSubjectAreaFraction must not be negative, was $minSubjectAreaFraction"
         }
     }
+
+    companion object {
+
+        /**
+         * The config for the lens that is actually bound.
+         *
+         * WHY this factory exists: the zoom fields describe the HARDWARE, not a
+         * preference, and the coach's two most visible behaviours depend on them
+         * being true. A hardcoded `zoomAvailable = true` with a 1.0..8.0 range on
+         * a selfie camera (whose real range is 1.0..1.0) makes the solver ask
+         * for a zoom the device clamps away, so the subject never grows, the
+         * aligned-frame dwell never elapses and [CoachCommand.Capture] can never
+         * be emitted - auto-capture, the whole point of the mode, is dead on the
+         * front lens. With the real range the controller stops asking for a
+         * focal length that does not exist and the solver's STEP_CLOSER /
+         * STEP_BACK becomes the advice instead.
+         *
+         * WHY the geometry is neutral here (identity sensor mapping, no
+         * rotation): the presenter owns the live view aspect and the lens facing
+         * and maps the target itself, so a controller that also mapped would be
+         * a second opinion that can disagree. `sensorAspect = viewAspect` is the
+         * neutral value for the same reason - no crop, so the mapping cannot
+         * collapse to zero area.
+         *
+         * @param canZoom the bound lens's own report, i.e.
+         *   `CameraCapabilities.canZoom`. False means "do not ask for a ratio".
+         * @param zoomRange the bound lens's real range, i.e.
+         *   `CameraSession.zoomRange`, or null when the camera is not bound or
+         *   reported nothing usable. Null is treated as "cannot zoom": a
+         *   fabricated 1.0..8.0 is what caused the bug this factory fixes.
+         * @param isFrontFacing true for the selfie lens, whose preview is
+         *   mirrored.
+         * @param viewAspect width / height of the preview box. Non-positive or
+         *   non-finite values fall back to the default rather than producing a
+         *   config whose mapping is undefined.
+         * @return a config whose zoom range describes the lens, never a guess.
+         */
+        fun forBoundLens(
+            canZoom: Boolean,
+            zoomRange: ClosedFloatingPointRange<Float>?,
+            isFrontFacing: Boolean,
+            viewAspect: Float,
+        ): CoachConfig {
+            // A range with a non-positive floor, an inverted pair or a single
+            // point is not a zoom range; treating it as one would reintroduce a
+            // range the lens cannot honour.
+            val usable = zoomRange?.takeIf { it.start > 0f && it.endInclusive >= it.start }
+            val zoomable = canZoom && usable != null && usable.endInclusive > usable.start
+            val minZoom = if (zoomable) usable.start else DEFAULT_FIXED_ZOOM
+            val maxZoom = if (zoomable) usable.endInclusive else DEFAULT_FIXED_ZOOM
+            val aspect = if (viewAspect > 0f && viewAspect.isFinite()) {
+                viewAspect
+            } else {
+                DEFAULT_VIEW_ASPECT
+            }
+
+            return CoachConfig(
+                enableAutoZoom = true,
+                enableAutoCapture = true,
+                zoomAvailable = zoomable,
+                minZoom = minZoom,
+                maxZoom = maxZoom,
+                // Start at the wide end of the lens that is bound: the coach
+                // grows the subject from there, and a selfie lens starts - and
+                // stays - at 1.0.
+                initialZoom = minZoom,
+                isFrontFacing = isFrontFacing,
+                viewAspect = aspect,
+                sensorAspect = aspect,
+                sensorOrientationDegrees = 0,
+                displayRotationDegrees = 0,
+            )
+        }
+
+        /**
+         * The ratio a lens with no usable zoom range sits at.
+         *
+         * 1.0 is not an arbitrary placeholder: it is what "the widest lens in
+         * use" means everywhere else in this module, and it is the only ratio a
+         * fixed-focal-length lens can be at.
+         */
+        private const val DEFAULT_FIXED_ZOOM = 1.0f
+
+        /** The portrait 3:4 preview, used when the caller cannot report one. */
+        private const val DEFAULT_VIEW_ASPECT = 3f / 4f
+    }
 }

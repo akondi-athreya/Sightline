@@ -1,6 +1,9 @@
 package app.sightline.feature_camera
 
 import android.content.Context
+import android.os.SystemClock
+import android.util.Log
+import androidx.camera.core.CameraSelector
 import app.sightline.camera.analysis.AnalysisFrame
 import app.sightline.camera.session.CameraSession
 import app.sightline.coach.CoachCommand
@@ -8,8 +11,8 @@ import app.sightline.coach.CoachConfig
 import app.sightline.coach.CoachController
 import app.sightline.coach.CoachFrame
 import app.sightline.coach.CoachMode
-import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.SubjectDetector
+import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.detect.MediaPipeSubjectDetector
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -81,9 +84,10 @@ class CentreSubjectDetector(
  * the analysis thread. So it is: every read and every write of the controller
  * happens inside [onAnalysisFrame], which the analyser calls on its own thread.
  * The UI thread never touches it. Anything the UI thread wants to ask for - a
- * scan, an exit, the end of a capture - is queued in [requests] and applied at
- * the top of the next frame, which costs at most one frame interval (~33 ms) and
- * buys a single-writer discipline with no locks and no torn state.
+ * scan, an exit, the end of a capture, the ratio the lens granted - is queued in
+ * [requests] and applied at the top of the next frame, which costs at most one
+ * frame interval (~33 ms) and buys a single-writer discipline with no locks and
+ * no torn state.
  *
  * The other direction is equally strict: commands are drained on the UI thread,
  * because every one of them is a platform call (`CameraControl.setZoomRatio`,
@@ -91,6 +95,42 @@ class CentreSubjectDetector(
  * The UI-visible part of a frame - mode, target, caption, armed - is computed on
  * the analysis thread and published through a [StateFlow], which is safe to
  * write from any thread and which only emits when the value actually changed.
+ *
+ * ## The request queue is drained in two passes
+ *
+ * Exits and capture notifications are applied BEFORE the frame, and scans AFTER
+ * it. WHY: [CoachController.scan] scores the scene of the last frame it saw, and
+ * the controller only sees a scene when a frame is fed to it. Draining a batch
+ * in plain FIFO order therefore lost scans in two deterministic ways - a fast
+ * double tap on the sparkle (exit, then scan) reset the controller and then
+ * scanned a controller with no scene, and the first scan after a geometry
+ * rebuild met a freshly built controller with no scene either. Both dropped the
+ * user's tap and made a third tap necessary.
+ *
+ * ## A scan that fails is retried, not discarded
+ *
+ * `scan()` reports failure with null - "there is nothing scoreable yet" - and
+ * this class re-queues the same tap for the next frame instead of swallowing it.
+ * A scene with genuinely nothing in it still ends after [MAX_SCAN_ATTEMPTS]
+ * attempts, so a blank wall is a no-op rather than an infinite loop.
+ *
+ * ## Stale requests are dropped
+ *
+ * Each queued request is stamped with [SystemClock.elapsedRealtime]. On a device
+ * that falls back to two use cases no frames arrive at all, so a scan queued
+ * before a pause would otherwise be applied on the first frame after a resume -
+ * minutes later, to a scene the user has long since left. A scan older than
+ * [MAX_SCAN_AGE_MS] is dropped; the same stamp covers a request that survives a
+ * lens flip or a backgrounded preview.
+ *
+ * ## One config per bound lens
+ *
+ * The controller is built from the lens that is actually bound -
+ * [CoachConfig.forBoundLens] takes `canZoom` and the real `zoomRange` - and it
+ * is rebuilt when the lens changes. WHY: the zoom range is a fact about the
+ * hardware, and a config that claims a zoom a selfie camera does not have makes
+ * auto-capture impossible on that lens (every `SetZoom` is clamped away, the
+ * subject never grows, the dwell never elapses, `Capture` never fires).
  *
  * ## Why this is not an `androidx.lifecycle.ViewModel`
  *
@@ -155,17 +195,38 @@ class CoachViewModel(
     @Volatile
     private var viewAspect: Float = CoachFrame.DEFAULT_ASPECT
 
-    /** True when the bound lens is the selfie camera. */
+    /**
+     * True when the bound lens is the selfie camera.
+     *
+     * Seeded from the session, not from `false`: a session handed to this class
+     * may already be bound to the front lens, and a bridge that assumed the back
+     * lens would mirror the bracket the wrong way until the next flip.
+     */
     @Volatile
-    private var isFrontFacing: Boolean = false
+    private var isFrontFacing: Boolean =
+        session.activeLensFacing == CameraSelector.LENS_FACING_FRONT
 
     /** Set by [close]; the analyser may still deliver a frame after detach. */
     @Volatile
     private var closed: Boolean = false
 
-    /** Set while a capture is in flight, so two paths cannot both fire one. */
+    /** Set while an automatic capture is in flight, so two paths cannot both fire one. */
     @Volatile
     private var captureInFlight: Boolean = false
+
+    /**
+     * True when a capture this bridge started is still running.
+     *
+     * Separate from [captureInFlight], which is the auto-capture latch: this one
+     * is the COMPLETION token, set by both [beginCapture] (a shutter press) and
+     * the automatic path. [onCaptureFinished] reports completion only when it is
+     * set. WHY: a rejected capture request - the screen's guard, or a second
+     * press while the sensor is busy - starts nothing, and reporting it as
+     * finished ended `CoachMode.CAPTURING` while the real exposure was still
+     * running, so the coach resumed GUIDING and issued `SetZoom` mid-exposure.
+     */
+    @Volatile
+    private var captureBegun: Boolean = false
 
     /** The state machine. Analysis-thread confined; see the class KDoc. */
     private var controller: CoachController = newController()
@@ -176,28 +237,36 @@ class CoachViewModel(
     /** The caption currently earned, or null. Analysis-thread confined. */
     private var instructionText: String? = null
 
+    /** The lens the controller was built for; a change rebuilds it. */
+    private var boundLensFacing: Int = session.activeLensFacing
+
     /**
      * The user tapped the sparkle, or the Scan mode label.
      *
      * Queued rather than executed here because the controller belongs to the
      * analysis thread. A scan that finds nothing leaves the state untouched, so
      * tapping the sparkle at a blank wall is a no-op rather than an error.
+     *
+     * Refused outright when the bound camera is not delivering analysis frames:
+     * with no frames the queue never drains, so a queued scan would be a promise
+     * the session cannot keep. The sparkle is drawn disabled in that case (see
+     * [CoachUiState.canScan]); this is the same fact enforced at the boundary.
      */
     fun scan() {
         if (closed) return
-        requests.add(CoachRequest.Scan)
+        if (!session.analysisAvailable.value) return
+        requests.add(CoachRequest.Scan(queuedAtMs = SystemClock.elapsedRealtime(), attempts = 0))
     }
 
     /**
      * Leave guidance: drop the target, the caption and the latch.
      *
-     * Called by the scan button when guidance is already running, by the Photo
-     * mode label, and by a tap outside the target box. The next [scan] starts
-     * from a clean slate, which is what makes "exit and try again" behave the
-     * way the user expects.
+     * Called by a tap outside the target box and by the Photo mode label. The
+     * next [scan] starts from a clean slate, which is what makes "exit and try
+     * again" behave the way the user expects.
      */
     fun exitGuidance() {
-        requests.add(CoachRequest.Exit)
+        requests.add(CoachRequest.Exit(queuedAtMs = SystemClock.elapsedRealtime()))
     }
 
     /**
@@ -205,10 +274,12 @@ class CoachViewModel(
      *
      * Told to the coach so it stops coaching and stops issuing instructions
      * while the sensor is busy: an instruction that arrives mid-exposure is
-     * advice about a frame that is already gone.
+     * advice about a frame that is already gone. Setting [captureBegun] here is
+     * what makes this press's own completion reportable - and only this press's.
      */
     fun beginCapture() {
-        requests.add(CoachRequest.CaptureStarted)
+        captureBegun = true
+        requests.add(CoachRequest.CaptureStarted(queuedAtMs = SystemClock.elapsedRealtime()))
     }
 
     /**
@@ -218,10 +289,17 @@ class CoachViewModel(
      * auto-capture path permanently disabled, then lets the coach return to
      * watching with its exactly-once latch intact - which is what stops the app
      * taking the same photo twice a fraction of a second apart.
+     *
+     * A call that arrives without a capture having been begun - the screen
+     * rejecting a request because one is already in flight - is ignored: it
+     * describes an exposure that never started, and honouring it would end
+     * `CAPTURING` underneath the real one.
      */
     fun onCaptureFinished() {
+        if (!captureBegun) return
+        captureBegun = false
         captureInFlight = false
-        requests.add(CoachRequest.CaptureFinished)
+        requests.add(CoachRequest.CaptureFinished(queuedAtMs = SystemClock.elapsedRealtime()))
     }
 
     /**
@@ -239,14 +317,16 @@ class CoachViewModel(
     /**
      * Stops feeding frames.
      *
-     * The analyser is replaced with an inert one rather than cleared: a null
-     * analyser would unbind `ImageAnalysis` on some CameraX versions, and the
-     * screen may still be showing a preview. [closed] makes the inert one a
-     * no-op even if the pipeline delivers one last frame.
+     * The analyser is cleared rather than replaced with an inert lambda: the
+     * session stores it on itself, so an inert one would keep a strong reference
+     * to this dead bridge for the life of the session, and a host that keeps the
+     * session alive across screens would never be able to attach the next one
+     * without going through [attach] first. [closed] still makes a frame that is
+     * already in flight a no-op.
      */
     fun detach() {
         closed = true
-        session.setAnalyzer { }
+        session.setAnalyzer(null)
     }
 
     /**
@@ -257,22 +337,31 @@ class CoachViewModel(
      * image at 3:4 than at 16:9. Called from layout, which is the only place
      * that knows the answer, and again whenever the lens changes.
      *
+     * The lens facing is NOT taken from the caller: it is read from
+     * [CameraSession.activeLensFacing]. WHY: the screen used to keep its own
+     * boolean, flip it optimistically, and hand it down - so after a failed
+     * switch the bridge mirrored a bracket the sensor was not mirroring and drew
+     * the guidance on the opposite side of the screen from the subject. The
+     * session is the only party that knows which sensor is delivering frames.
+     *
      * @param viewAspect width / height of the preview box. Non-positive values
      *   are ignored: there is no sensible geometry to apply.
-     * @param isFrontFacing true for the selfie lens, whose preview is mirrored.
      */
-    fun setPreviewGeometry(viewAspect: Float, isFrontFacing: Boolean) {
+    fun setPreviewGeometry(viewAspect: Float) {
         if (viewAspect <= 0f) return
-        if (this.viewAspect == viewAspect && this.isFrontFacing == isFrontFacing) return
+        if (this.viewAspect == viewAspect) return
         this.viewAspect = viewAspect
-        this.isFrontFacing = isFrontFacing
         geometryChanged.set(true)
     }
 
     /** Stops the scope and detaches. Safe to call twice. */
     fun close() {
-        closed = true
+        if (closed) return
+        // Detach before cancelling: the session owns the analyzer reference, and
+        // a cancelled scope does not stop CameraX from calling it.
+        detach()
         requests.clear()
+        releaseDetector()
         scope.cancel()
     }
 
@@ -280,21 +369,54 @@ class CoachViewModel(
      * One analysis frame: apply what the UI asked for, feed the frame, publish.
      *
      * Runs on the analyser's thread and is the ONLY place the controller is
-     * touched. Order matters: queued requests are applied first so a scan that
-     * arrived between frames picks the target from the previous scene (which is
-     * what the controller's remembered scene is for) and is then guided on this
-     * frame, rather than being guided one frame late.
+     * touched. Order matters, and it is three steps rather than two: exits and
+     * capture notifications are applied first, then the frame is fed, then the
+     * scans. A scan has to run AFTER `onFrame` because the scene it scores is the
+     * one `onFrame` measured - see the class KDoc.
      */
     private fun onAnalysisFrame(analysisFrame: AnalysisFrame) {
         if (closed) return
+
+        val scans = drainRequests()
+        rebuildControllerIfLensChanged()
         rebuildControllerIfGeometryChanged()
 
         val frame = AnalysisBridge.toCoachFrame(analysisFrame)
         lastFrame = frame
 
-        drainRequests()
         applyCommands(controller.onFrame(frame, detector.detect(frame)))
+        applyScans(scans)
         publish()
+    }
+
+    /**
+     * The session's own lens facing, which is the only authority on which sensor
+     * is delivering frames.
+     */
+    private fun boundLensIsFront(): Boolean =
+        session.activeLensFacing == CameraSelector.LENS_FACING_FRONT
+
+    /**
+     * Replaces the controller when the bound lens changed.
+     *
+     * WHY a rebuild and not a reconfiguration: [CoachConfig] is immutable and
+     * carries the lens's zoom range, its facing and its preview aspect, and a
+     * controller built for one lens is wrong for the other in every one of those
+     * fields. The old controller had no way to learn about the new lens, which is
+     * how a selfie session ended up driving a 1.0..8.0 zoom range and never
+     * taking a photo.
+     *
+     * The target is dropped with it, which is correct: the composition the user
+     * framed through the other lens is not on screen any more.
+     */
+    private fun rebuildControllerIfLensChanged() {
+        val facing = session.activeLensFacing
+        if (facing == boundLensFacing) return
+        boundLensFacing = facing
+        isFrontFacing = boundLensIsFront()
+        controller = newController()
+        instructionText = null
+        lastFrame = null
     }
 
     /**
@@ -307,58 +429,117 @@ class CoachViewModel(
      * gated on [CoachMode.OFF] - no target, no latch, nothing to lose - which is
      * also the state the screen is in before the first scan, when the geometry
      * is first known.
+     *
+     * The mode check comes BEFORE the flag is consumed. WHY: consuming first and
+     * then bailing discarded the notification for the rest of the session, so a
+     * rotation or a lens flip during guidance left the controller on the old
+     * geometry until the process died.
      */
     private fun rebuildControllerIfGeometryChanged() {
-        if (!geometryChanged.getAndSet(false)) return
         if (controller.mode != CoachMode.OFF) return
+        if (!geometryChanged.getAndSet(false)) return
         controller = newController()
         instructionText = null
     }
 
     /**
-     * A controller whose own mapping is neutral.
+     * A controller built for the lens that is bound right now.
      *
-     * WHY the geometry given to the coach is identity rather than the live
-     * numbers: the drawable target is mapped by [AnalysisBridge.toScreenRect]
-     * from the frame-space target, because this class - not the controller -
-     * owns the live view aspect and the lens facing, and those change (a
-     * rotation, a flip) without a new scan. Feeding the controller a neutral
-     * geometry means its internal `ShowTarget` cannot veto a scan or disagree
-     * with the bridge about where the box goes; the box the user sees is the
-     * one the bridge produced. `sensorAspect = viewAspect` is the neutral choice
-     * for the same reason: no crop, so the mapping cannot collapse to zero area.
+     * The zoom facts come from the session, not from a constant: `canZoom` is the
+     * bound lens's own report and `zoomRange` is its real range, so a selfie lens
+     * (1.0..1.0 on almost every device) produces `zoomAvailable = false` and the
+     * solver advises STEP_CLOSER/STEP_BACK instead of asking for a focal length
+     * the device will clamp away.
+     *
+     * The geometry given to the coach is identity rather than the live numbers:
+     * the drawable target is mapped by [AnalysisBridge.toScreenRect] from the
+     * frame-space target, because this class - not the controller - owns the live
+     * view aspect and the lens facing, and those change without a new scan.
+     * Feeding the controller a neutral geometry means its internal `ShowTarget`
+     * cannot veto a scan or disagree with the bridge about where the box goes;
+     * the box the user sees is the one the bridge produced.
      */
     private fun newController(): CoachController = CoachController(
-        config = CoachConfig(
-            enableAutoZoom = true,
-            enableAutoCapture = true,
-            zoomAvailable = true,
+        config = CoachConfig.forBoundLens(
+            canZoom = session.capabilities.value?.canZoom == true,
+            zoomRange = session.zoomRange,
             isFrontFacing = isFrontFacing,
             viewAspect = viewAspect,
-            sensorAspect = viewAspect,
-            sensorOrientationDegrees = 0,
-            displayRotationDegrees = 0,
         ),
     )
 
-    /** Applies queued UI requests, in order, on the analysis thread. */
-    private fun drainRequests() {
+    /**
+     * Applies every queued request, in order, and returns the scans for the
+     * caller to apply after the frame.
+     *
+     * A scan is removed from the queue and handed back rather than executed
+     * here: it scores the scene of the last frame, and the frame that has not
+     * been fed yet is the one it should score. Requests older than
+     * [MAX_SCAN_AGE_MS] are dropped, because the scene they were asked for no
+     * longer exists.
+     */
+    private fun drainRequests(): List<CoachRequest.Scan> {
+        var scans: MutableList<CoachRequest.Scan>? = null
+        val now = SystemClock.elapsedRealtime()
         while (true) {
-            val request = requests.poll() ?: return
+            val request = requests.poll() ?: break
             when (request) {
-                CoachRequest.Scan -> {
-                    controller.scan()
-                    instructionText = null
+                is CoachRequest.Scan -> {
+                    if (now - request.queuedAtMs <= MAX_SCAN_AGE_MS) {
+                        val pending = scans ?: ArrayList<CoachRequest.Scan>(2).also { scans = it }
+                        pending.add(request)
+                    }
                 }
 
-                CoachRequest.Exit -> {
+                is CoachRequest.Exit -> {
                     controller.reset()
                     instructionText = null
+                    // A scan queued BEFORE the exit is the user changing their mind:
+                    // drop it rather than re-opening a box they just cancelled. A scan
+                    // queued after it is the double tap this two-pass drain exists for.
+                    scans = null
                 }
 
-                CoachRequest.CaptureStarted -> controller.onCaptureStarted()
-                CoachRequest.CaptureFinished -> controller.onCaptureFinished()
+                is CoachRequest.CaptureStarted -> {
+                    controller.onCaptureStarted()
+                    // The caption goes the instant the shutter is pressed: the
+                    // mode stops the coach, and a stale "Hold it there" left
+                    // under the flash reads as advice about the exposure.
+                    instructionText = null
+                }
+
+                is CoachRequest.CaptureFinished -> controller.onCaptureFinished()
+
+                is CoachRequest.ZoomApplied -> controller.onZoomApplied(request.ratio)
             }
+        }
+        return scans ?: emptyList()
+    }
+
+    /**
+     * Applies the scans that were waiting on this frame.
+     *
+     * A null from [CoachController.scan] means "nothing scoreable yet", which is
+     * what the first frame after an exit or a rebuild looks like. The tap is
+     * re-queued for the next frame rather than dropped, up to
+     * [MAX_SCAN_ATTEMPTS] times so a genuinely empty scene stays a no-op.
+     */
+    private fun applyScans(scans: List<CoachRequest.Scan>) {
+        if (scans.isEmpty()) return
+        for (scan in scans) {
+            val shown = controller.scan()
+            if (shown == null) {
+                if (scan.attempts < MAX_SCAN_ATTEMPTS) {
+                    requests.add(
+                        CoachRequest.Scan(
+                            queuedAtMs = SystemClock.elapsedRealtime(),
+                            attempts = scan.attempts + 1,
+                        ),
+                    )
+                }
+                continue
+            }
+            instructionText = null
         }
     }
 
@@ -389,15 +570,28 @@ class CoachViewModel(
     }
 
     /** Runs the platform effects on the main thread, in the order the coach asked. */
-    private fun runEffects(effects: List<CoachCommand>) {
+    private suspend fun runEffects(effects: List<CoachCommand>) {
         if (closed) return
         for (effect in effects) {
             when (effect) {
                 is CoachCommand.SetZoom -> {
-                    // setZoomRatio is suspend and clamps to the device's range, so it is launched
-                    // rather than called inline; a failed zoom is not worth failing a frame over.
-                    scope.launch { session.setZoomRatio(effect.ratio) }
+                    // The applied ratio is the only true one: the session clamps
+                    // every request to the lens's range, so a 4x device turns an
+                    // 8x request into 4x. Feeding it back is what keeps the
+                    // readout and the next step describing the lens instead of
+                    // the request. Queued rather than written, because the
+                    // controller is analysis-thread confined.
+                    val applied = session.setZoomRatio(effect.ratio)
+                    if (applied != null) {
+                        requests.add(
+                            CoachRequest.ZoomApplied(
+                                ratio = applied,
+                                queuedAtMs = SystemClock.elapsedRealtime(),
+                            ),
+                        )
+                    }
                 }
+
                 CoachCommand.Capture -> requestCapture()
                 CoachCommand.HapticTick -> _haptics.tryEmit(Unit)
                 is CoachCommand.ShowTarget,
@@ -420,7 +614,28 @@ class CoachViewModel(
     private fun requestCapture() {
         if (captureInFlight) return
         captureInFlight = true
+        captureBegun = true
         onCapture()
+    }
+
+    /**
+     * Releases the detector, which holds native memory.
+     *
+     * The [SubjectDetector] contract in this module has no `close()`, so the
+     * release is opportunistic: a detector that is [AutoCloseable] is closed,
+     * and one that is not is left to its owner. Without this the MediaPipe graph
+     * of every visit to the viewfinder stayed alive for the life of the process -
+     * enter and leave the screen N times and the app holds N native graphs.
+     */
+    private fun releaseDetector() {
+        val closeable = detector as? AutoCloseable ?: return
+        try {
+            closeable.close()
+        } catch (throwable: Throwable) {
+            // A detector that cannot release its graph is not worth failing the
+            // screen teardown over; the leak is bounded by one per visit.
+            Log.w(TAG, "Could not close the subject detector", throwable)
+        }
     }
 
     /**
@@ -453,14 +668,78 @@ class CoachViewModel(
             instruction = if (snapshot.mode == CoachMode.OFF) null else instructionText,
             armed = snapshot.mode == CoachMode.ARMED,
             zoomRatio = snapshot.zoomRatio,
+            // Straight from the latch, so the ring and the box cannot promise a
+            // photo the coach will refuse to take.
+            canCapture = snapshot.canCapture,
+            analysisAvailable = session.analysisAvailable.value,
         )
     }
 
-    /** Everything the UI thread may ask the analysis thread to do. */
-    private enum class CoachRequest {
-        Scan,
-        Exit,
-        CaptureStarted,
-        CaptureFinished,
+    /**
+     * Everything the UI thread may ask the analysis thread to do.
+     *
+     * Each request carries the moment it was queued, so the drain can tell a
+     * request that is one frame old from one that survived a pause.
+     */
+    private sealed interface CoachRequest {
+
+        /** [SystemClock.elapsedRealtime] when the request was queued, in ms. */
+        val queuedAtMs: Long
+
+        /**
+         * The user asked for a scan.
+         *
+         * @property attempts how many frames have already failed to score a
+         *   scene for this tap; bounded by [MAX_SCAN_ATTEMPTS].
+         */
+        data class Scan(
+            override val queuedAtMs: Long,
+            val attempts: Int,
+        ) : CoachRequest
+
+        /** The user left guidance. */
+        data class Exit(override val queuedAtMs: Long) : CoachRequest
+
+        /** A capture began; coaching stops until [CaptureFinished]. */
+        data class CaptureStarted(override val queuedAtMs: Long) : CoachRequest
+
+        /** A capture this bridge started has finished. */
+        data class CaptureFinished(override val queuedAtMs: Long) : CoachRequest
+
+        /**
+         * The lens reported the ratio it actually applied.
+         *
+         * @property ratio the applied zoom ratio, already clamped by the lens.
+         */
+        data class ZoomApplied(
+            val ratio: Float,
+            override val queuedAtMs: Long,
+        ) : CoachRequest
+    }
+
+    private companion object {
+
+        /** Log tag for the one failure this class cannot report to the UI. */
+        const val TAG = "CoachViewModel"
+
+        /**
+         * How long a queued scan stays valid.
+         *
+         * 1.5 s is about 45 frames: long enough that a scan which lands one or
+         * two frames before the preview pauses still applies, short enough that
+         * a scan queued before a background/resume cycle is dropped rather than
+         * pointed at a scene the user left minutes ago.
+         */
+        const val MAX_SCAN_AGE_MS = 1_500L
+
+        /**
+         * How many frames a scan may fail to find a scene before the tap is
+         * abandoned.
+         *
+         * The first frame after an exit or a rebuild has no scene, so one retry
+         * is the normal case; the cap exists so a genuinely empty scene ends as
+         * a no-op instead of re-queueing forever.
+         */
+        const val MAX_SCAN_ATTEMPTS = 3
     }
 }

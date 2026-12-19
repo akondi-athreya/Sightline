@@ -217,6 +217,30 @@ class CameraSession(
     val activeLensFacing: Int
         get() = lensFacing
 
+    /**
+     * True when the probe found a lens on the other side of the device.
+     *
+     * Read from the cached probe result, not from the bound lens's capability report: the report
+     * describes one lens at a time, so "is there another one" is a question only this class can
+     * answer. The viewfinder draws its flip affordance from this value instead of a hardcoded
+     * `true`, which put a button on every single-camera device and on every device whose front
+     * camera exists but cannot be bound - a button whose only possible outcome was a stopped
+     * session, a black preview and a shutter that failed on every press.
+     *
+     * False until the probe has run (before the first bind), which is the honest answer at that
+     * point: nothing has enumerated a second lens yet.
+     */
+    val canFlipLens: Boolean
+        get() {
+            val lenses = cachedLenses ?: return false
+            val other = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                LENS_FACING_BACK_NAME
+            } else {
+                LENS_FACING_FRONT_NAME
+            }
+            return lenses.any { lens -> lens.lensFacing.contains(other, ignoreCase = true) }
+        }
+
     /** True between a successful [start] and [stop]. */
     val isRunning: Boolean
         get() = running
@@ -622,6 +646,7 @@ class CameraSession(
             return BindResult.ABORTED
         }
 
+        var controllerToShutdown: AnalysisController? = null
         val published = synchronized(stateLock) {
             if (destroyed || generation != attempt) {
                 false
@@ -637,9 +662,16 @@ class CameraSession(
                 if (analysis != null) {
                     val controller = AnalysisController(analysis, mainBind.sensorOrientation)
                     controller.setAnalyzer(pendingAnalyzer)
+                    // A rebind - a lens switch - does not go through teardown(), so the controller
+                    // it replaces would otherwise be overwritten and left running: one leaked
+                    // daemon analysis thread, executor and use case per flip, and two threads that
+                    // can both deliver a frame into a presenter documented as single-writer.
+                    // Taken out of the field here, under the lock; shut down below, outside it.
+                    controllerToShutdown = analysisController
                     analysisController = controller
                     imageAnalysisUseCase = analysis
                 } else {
+                    controllerToShutdown = analysisController
                     analysisController = null
                     imageAnalysisUseCase = null
                 }
@@ -650,6 +682,9 @@ class CameraSession(
                 true
             }
         }
+        // Graceful shutdown, outside stateLock: the in-flight frame must never need the lock this
+        // binding holds, and at most that one frame finishes and closes its own ImageProxy.
+        controllerToShutdown?.shutdown()
         if (!published) {
             releaseProviderBinding(provider)
             return BindResult.ABORTED
@@ -1154,5 +1189,17 @@ class CameraSession(
          * maps onto the viewfinder without a letterbox correction.
          */
         val ANALYSIS_RESOLUTION: Size = Size(640, 480)
+
+        /**
+         * The word a probed lens uses to describe the back sensor.
+         *
+         * Matches the fallback [selectLens] already uses, because a missing capability report leaves
+         * the facing as a string rather than a constant: the probe's field is human-readable text and
+         * `"back"` is what the platform puts in it.
+         */
+        const val LENS_FACING_BACK_NAME = "back"
+
+        /** The word a probed lens uses to describe the selfie sensor. See [LENS_FACING_BACK_NAME]. */
+        const val LENS_FACING_FRONT_NAME = "front"
     }
 }

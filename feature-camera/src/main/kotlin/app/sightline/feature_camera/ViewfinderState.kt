@@ -148,10 +148,13 @@ data class ViewfinderCapabilities(
     /**
      * True when a second lens exists to switch to.
      *
-     * Not a hardware-report field: the probe describes one lens at a time, so "is there another
-     * one" is a question only the session can answer, and it answers by trying. Flipping is left on
-     * because a failed switch is a no-op the session already handles; hiding the button would
-     * strand users on devices where the front camera exists but the report does not mention it.
+     * Supplied by the session, not derived from the capability report: the probe describes one lens
+     * at a time, so "is there another one" is a question only the session can answer, and it answers
+     * from the lenses it enumerated. This used to be a hardcoded `true`, which drew the flip button
+     * on devices with one camera and - worse - on devices where the front camera exists in the
+     * report but cannot be bound, where a press left the session stopped with a black preview and a
+     * shutter that failed on every press. Hiding the button when there is nothing to flip to is the
+     * honest reading of the same fact.
      */
     val canFlipLens: Boolean,
     /**
@@ -201,11 +204,12 @@ data class ViewfinderCapabilities(
          * Every control is off. That is the honest reading of "no report", and it is what makes the
          * screen safe to draw before the session has resolved a lens: no flash toggle that would
          * fire nothing, no chip that promises a shape the sensor may reject, no pro affordance over
-         * a lens that may be LEGACY. Flipping stays on for the reason given on [canFlipLens].
+         * a lens that may be LEGACY. Flipping is off because nothing is known yet: the session has
+         * not enumerated a second lens, so the button would be a promise it cannot keep.
          */
         val NothingKnown: ViewfinderCapabilities = ViewfinderCapabilities(
             hasFlash = false,
-            canFlipLens = true,
+            canFlipLens = false,
             shotAspects = emptyList(),
             proAvailable = false,
             canZoom = false,
@@ -236,20 +240,68 @@ data class ViewfinderCapabilities(
  *
  * @param report the raw report for the bound lens, or null when the session has not resolved one
  *   (probe failure, camera not yet bound). Null maps to [ViewfinderCapabilities.NothingKnown].
+ * @param canFlipLens whether the session enumerated a lens on the other side of the device. Comes
+ *   from the session, not from the report: see [ViewfinderCapabilities.canFlipLens].
  */
-fun viewfinderCapabilitiesOf(report: CameraCapabilities?): ViewfinderCapabilities {
+fun viewfinderCapabilitiesOf(
+    report: CameraCapabilities?,
+    canFlipLens: Boolean,
+): ViewfinderCapabilities {
     if (report == null) return ViewfinderCapabilities.NothingKnown
 
     val available: Set<ShotAspect> = report.availableShotAspects.toSet()
     return ViewfinderCapabilities(
         hasFlash = report.flashAvailable,
-        canFlipLens = true,
+        canFlipLens = canFlipLens,
         shotAspects = ASPECT_CHIP_ORDER.filter { aspect -> aspect in available },
         proAvailable = report.supportsAnyManualControl,
         canZoom = report.canZoom,
         maxZoomRatio = report.maxZoomRatio,
     )
 }
+
+/**
+ * What a press on the flip button should do to the screen, decided from the switch's own result.
+ *
+ * WHY this is a type rather than two lines inside the click handler: the flip used to be optimistic -
+ * the session's Boolean was discarded and the local `isFrontFacing` was inverted unconditionally -
+ * so on any device where the rebind failed the UI believed it was on the selfie lens while the
+ * frames still came from the back sensor. The bracket is mirrored for a front lens, so the guidance
+ * was drawn on the opposite side of the screen from the subject, the preview stayed black, and every
+ * shutter press failed with no retry offered. Deciding the outcome in one pure place, from the
+ * session's answer and the session's own lens facing, is what makes that impossible: a failed switch
+ * has exactly one meaning, [LensFlip.Failed], and the caller has one thing to do with it.
+ */
+sealed interface LensFlip {
+
+    /**
+     * The rebind succeeded.
+     *
+     * @property isFrontFacing what the SESSION says is bound now - never an inverted copy of what
+     *   the UI believed before. The session is the only party that knows which sensor is delivering
+     *   frames, and the bracket's mirroring must be derived from it.
+     */
+    data class Switched(val isFrontFacing: Boolean) : LensFlip
+
+    /** The rebind failed and the session is left fully stopped; the screen must offer a retry. */
+    object Failed : LensFlip
+}
+
+/**
+ * The outcome of a lens switch, from the switch's result and the session's active lens facing.
+ *
+ * @param switched the Boolean [CameraSession.switchLens] returned.
+ * @param activeLensFacingIsFront `session.activeLensFacing == CameraSelector.LENS_FACING_FRONT`, read
+ *   AFTER the switch returns. On failure the session restores the lens that was bound, so this is
+ *   still the truth and the caller must not move its own copy of the fact.
+ * @return [LensFlip.Switched] with the session's facing, or [LensFlip.Failed].
+ */
+fun lensFlipOutcome(switched: Boolean, activeLensFacingIsFront: Boolean): LensFlip =
+    if (switched) {
+        LensFlip.Switched(isFrontFacing = activeLensFacingIsFront)
+    } else {
+        LensFlip.Failed
+    }
 
 
 /**
@@ -280,6 +332,15 @@ fun viewfinderCapabilitiesOf(report: CameraCapabilities?): ViewfinderCapabilitie
  *   shutter is about to fire on its own.
  * @property zoomRatio the zoom the lens is being driven to, `1f` being the
  *   widest lens in use.
+ * @property canCapture true when a press on the shutter would produce a photo
+ *   for the target on screen, i.e. the coach's exactly-once latch is still
+ *   open. The shutter ring and the overlay read this so neither of them can
+ *   claim "about to fire" over a shutter that cannot.
+ * @property analysisAvailable true when the bound camera is delivering analysis
+ *   frames. False on a device that had to drop the `ImageAnalysis` use case (and
+ *   between a stop and the next bind), in which case no scan can ever complete
+ *   and the sparkle must be drawn disabled with an explanation rather than doing
+ *   nothing at all.
  */
 data class CoachUiState(
     val mode: CoachMode,
@@ -287,6 +348,8 @@ data class CoachUiState(
     val instruction: String?,
     val armed: Boolean,
     val zoomRatio: Float,
+    val canCapture: Boolean,
+    val analysisAvailable: Boolean,
 ) {
 
     /**
@@ -297,6 +360,15 @@ data class CoachUiState(
     val isGuiding: Boolean
         get() = mode == CoachMode.GUIDING || mode == CoachMode.ARMED || mode == CoachMode.CAPTURING
 
+    /**
+     * True when the sparkle can start a scan at all.
+     *
+     * Without frames the request queue never drains, so a scan is not "slow",
+     * it is impossible; the control is disabled rather than silently inert.
+     */
+    val canScan: Boolean
+        get() = analysisAvailable
+
     companion object {
 
         /** Nothing scanned, nothing drawn, nothing armed. */
@@ -306,6 +378,8 @@ data class CoachUiState(
             instruction = null,
             armed = false,
             zoomRatio = 1f,
+            canCapture = false,
+            analysisAvailable = false,
         )
     }
 }

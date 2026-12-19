@@ -73,11 +73,32 @@ import app.sightline.coach.track.TrackRect
  * noticeable bug this class can have. The latch makes "once" a property of the
  * target, not of the timing.
  *
+ * The latch is consumed by BOTH paths. A press on the manual shutter is a
+ * capture for this target exactly as much as the automatic one, so
+ * [onCaptureStarted] sets [captureEmitted] as well as the mode. Without that,
+ * a manual press on a not-quite-aligned frame returned the machine to WATCHING
+ * with the latch still open, the solver re-aligned against the composition the
+ * user had just photographed, and the dwell expired eight frames later: a
+ * second photo of the same scene that nobody asked for.
+ *
  * The dwell is what makes the one shot the right one: the shutter fires only
  * after [CoachConfig.autoCaptureDwellFrames] CONSECUTIVE aligned frames
  * (default 8, about 265 ms at 30 fps), and any frame that breaks alignment
  * resets the count. So the app waits for the phone to actually settle rather
  * than firing on the first frame that happened to be inside tolerance.
+ *
+ * ## RULE: after a capture the coach goes quiet
+ *
+ * [onCaptureFinished] leaves the machine in [CoachMode.WATCHING] with the
+ * target box up and NOTHING else running: no caption, no zoom, no arming, no
+ * second capture. [pausedAfterCapture] stays set until the next [scan].
+ *
+ * WHY: the latch is already spent, so a coach that resumed guidance would walk
+ * the user back into alignment, light the shutter ring, and then be unable to
+ * fire - the user holds still for a photo that can never be taken, and the only
+ * way out is to notice that the sparkle means "scan again". The box stays
+ * because it is a record of where the shot was taken from, not an invitation to
+ * take another one.
  *
  * ## RULE: never zoom while armed
  *
@@ -200,6 +221,36 @@ class CoachController(
      */
     private var captureEmitted: Boolean = false
 
+    /**
+     * True between [onCaptureFinished] and the next [scan].
+     *
+     * Suppresses every guidance rule - instruction, arming, zoom and capture -
+     * while the target box stays on screen. See the post-capture rule.
+     */
+    private var pausedAfterCapture: Boolean = false
+
+    /**
+     * The ratio of the last [CoachCommand.SetZoom] that has not been confirmed
+     * by [onZoomApplied] yet, or null.
+     *
+     * A second command must not be derived from a lens that may still be
+     * moving: [currentZoom] is the OLD ratio until the lens reports the new one,
+     * so issuing again inside the same rate-limit window would ask for the same
+     * step twice and overshoot.
+     */
+    private var pendingZoom: Float? = null
+
+    /**
+     * The direction a SetZoom asked for and the lens refused to move in, or 0.
+     *
+     * +1 for zoom-in, -1 for zoom-out. Set by [onZoomApplied] when the lens granted the ratio it
+     * was already at, which is what "at the end of the lens" looks like from here. While it matches
+     * the direction the measurement wants, no command is issued: the lens has already answered, and
+     * re-asking every rate-limit window is a request the device will clamp away forever - the
+     * controller then believes it is zooming while the picture never changes.
+     */
+    private var refusedDirection: Int = 0
+
     /** Monotonic index of the frame being processed; drives the zoom rate limit. */
     private var frameIndex: Int = 0
 
@@ -239,7 +290,11 @@ class CoachController(
      *   nothing to frame (no subject and no saliency), no frame has arrived yet,
      *   a capture is in flight, or the winning crop cannot be mapped. On null
      *   the controller's state is untouched, so a scan that finds nothing does
-     *   not leave the app in WATCHING with no box to show.
+     *   not leave the app in WATCHING with no box to show. The null is a
+     *   REPORTED failure, not a swallowed one: the presenter is expected to
+     *   retry the same tap on the next frame, because the scene may simply not
+     *   have been measured yet (a scan that shares its frame with a geometry
+     *   rebuild or an exit has no features to score).
      */
     fun scan(): CoachCommand.ShowTarget? {
         // A scan while the shutter is open would move the target under a capture
@@ -264,9 +319,18 @@ class CoachController(
         targetScreen = screen
         subjectFrame = null
         currentVerb = null
+        // A new target means a new caption: without this, the first verb of the
+        // new guidance can match the verb of the old one and never be shown.
+        lastInstructionVerb = null
         alignedFrames = 0
         captureEmitted = false
+        // A fresh scan is the user asking to be coached again, which is exactly
+        // what the post-capture pause suppresses. It is also a fresh decision
+        // about size, so a lens that refused the last request may be asked again.
+        pausedAfterCapture = false
         lastZoomFrameIndex = -1
+        pendingZoom = null
+        refusedDirection = 0
         lastTimestampMs = null
         tracker.reset()
         solver.reset()
@@ -301,6 +365,12 @@ class CoachController(
         // is coached while a capture is in flight - the latter is what stops a
         // new instruction (or a second Capture) racing the shutter.
         if (mode == CoachMode.OFF || mode == CoachMode.CAPTURING) return emptyList()
+
+        // A capture has already been taken for this target. The box stays up so
+        // the user can see where it was taken from, and nothing else happens:
+        // no caption, no zoom, no re-arming, no second shutter. See the
+        // post-capture rule in the class KDoc.
+        if (pausedAfterCapture) return emptyList()
 
         // A repeated timestamp is the same instant re-delivered; counting it
         // would advance the dwell and the zoom rate limit on a frame that never
@@ -421,7 +491,19 @@ class CoachController(
      * drive the UI while the sensor is busy.
      */
     fun onCaptureStarted() {
+        // A manual press is a capture for this target, so it spends the same
+        // latch the automatic path uses. Leaving it open let the dwell expire
+        // again a fraction of a second after the manual photo and fire a second
+        // one - the double capture this class exists to prevent.
+        captureEmitted = true
         mode = CoachMode.CAPTURING
+        alignedFrames = 0
+        currentVerb = null
+        subjectFrame = null
+        pendingZoom = null
+        // The caption is cleared by the presenter, which owns the text; the
+        // verb is cleared here so the next real instruction is a change.
+        lastInstructionVerb = null
     }
 
     /**
@@ -437,13 +519,21 @@ class CoachController(
      * immediately would flash an instruction at them mid-motion, and re-entering
      * ARMED would claim the new framing is already perfect before it has been
      * measured.
+     *
+     * WHY the pause and not just WATCHING: WATCHING is only the state until the
+     * next frame, which re-enters GUIDING against the same target - a target
+     * whose latch is spent. Full guidance with a shutter that can never fire is
+     * the worst of both answers. [pausedAfterCapture] holds the machine quiet
+     * until the user scans again.
      */
     fun onCaptureFinished() {
         if (mode != CoachMode.CAPTURING) return
         mode = CoachMode.WATCHING
+        pausedAfterCapture = true
         alignedFrames = 0
         currentVerb = null
         subjectFrame = null
+        pendingZoom = null
         // The solver's aligned latch must be re-earned from scratch: the scene
         // may have changed completely while the shutter was open, and a stale
         // latch would re-arm on the first frame after the capture.
@@ -453,11 +543,18 @@ class CoachController(
     }
 
     /**
-     * Returns to [CoachMode.OFF] and forgets everything, including the target.
+     * Returns to [CoachMode.OFF] and forgets the coach's state: the target, the
+     * latch, the dwell and the smoothing.
      *
      * Call when the camera session ends or the user dismisses the coach. The
      * next [scan] starts a clean session: no leftover smoothing, no latch, no
      * remembered zoom.
+     *
+     * The one thing deliberately NOT forgotten is [lastSceneFeatures]: it is a
+     * measurement of the scene the analyser just delivered, not coach state, and
+     * the very next thing a user does after cancelling is tap the sparkle again.
+     * Dropping it here made that tap land on a controller with nothing to score
+     * - a lost scan, not a clean slate.
      */
     fun reset() {
         mode = CoachMode.OFF
@@ -473,7 +570,14 @@ class CoachController(
         currentZoom = config.initialZoom
         lastTimestampMs = null
         frameClockMs = 0L
-        lastSceneFeatures = null
+        pausedAfterCapture = false
+        pendingZoom = null
+        refusedDirection = 0
+        // lastSceneFeatures is deliberately NOT cleared: it is a measurement of
+        // the scene, not coach state, and a scan that shares its frame with an
+        // exit has nothing else to score. Clearing it here dropped the user's
+        // tap - a fast double tap on the sparkle (exit, then scan) lost the
+        // scan, because both requests drain on the same frame.
         tracker.reset()
         solver.reset()
     }
@@ -488,7 +592,25 @@ class CoachController(
         alignedFrames = alignedFrames,
         zoomRatio = currentZoom,
         captureEmitted = captureEmitted,
+        canCapture = canCapture,
     )
+
+    /**
+     * True when a press on the shutter would actually produce a photo for the
+     * target that is on screen.
+     *
+     * Published so the shutter ring and the bracket describe the same instant as
+     * the latch: an armed ring over a shutter that cannot fire is the app lying
+     * about what it is about to do. False while a capture is in flight (the mode
+     * already says so), once the latch is spent, and during the post-capture
+     * pause.
+     */
+    private val canCapture: Boolean
+        get() = targetFrame != null &&
+            !captureEmitted &&
+            !pausedAfterCapture &&
+            mode != CoachMode.OFF &&
+            mode != CoachMode.CAPTURING
 
     /**
      * Stops coaching and returns to WATCHING, emitting [CoachCommand.ClearGuidance]
@@ -542,6 +664,42 @@ class CoachController(
     }
 
     /**
+     * The lens reports the ratio it actually applied.
+     *
+     * [nextZoomCommand] asks for a ratio; only the device knows what it granted,
+     * because every request is clamped to the lens's range and a request beyond
+     * the ceiling changes nothing. Feeding the granted value back is what keeps
+     * [currentZoom] - and therefore the on-screen readout and the next step the
+     * solver is asked for - describing the lens rather than the request. Without
+     * it a 4x device displays "8.0x", keeps correcting a zoom the bookkeeping
+     * has already "applied", and either stalls or oscillates at the wrong ratio.
+     *
+     * Called from the analysis thread (the presenter queues the value and drains
+     * it there), because this class is not thread safe.
+     *
+     * @param appliedRatio the ratio the lens is now at, as reported by
+     *   `setZoomRatio` or by the camera's zoom state. Non-finite or
+     *   non-positive values are ignored: they carry no measurement.
+     */
+    fun onZoomApplied(appliedRatio: Float) {
+        if (!appliedRatio.isFinite() || appliedRatio <= 0f) return
+        val requested = pendingZoom
+        // Deliberately not clamped into config.minZoom..config.maxZoom: the
+        // applied value IS the lens, and clamping it back into a range the device
+        // has just contradicted would recreate the divergence being fixed.
+        val previous = currentZoom
+        currentZoom = appliedRatio
+        pendingZoom = null
+        // The lens granted the ratio it was already at: this direction is finished,
+        // so stop asking for it. Any movement at all clears the refusal.
+        if (requested != null && appliedRatio == previous && requested != previous) {
+            refusedDirection = if (requested > previous) ZOOM_IN_DIRECTION else ZOOM_OUT_DIRECTION
+        } else if (appliedRatio != previous) {
+            refusedDirection = 0
+        }
+    }
+
+    /**
      * The zoom command for this frame, or null when none should be issued.
      *
      * The ratio CONVERGES rather than jumping: it is the current zoom times the
@@ -565,16 +723,38 @@ class CoachController(
      */
     private fun nextZoomCommand(scaleRatio: Float): CoachCommand.SetZoom? {
         if (!config.enableAutoZoom) return null
+        // A lens with no zoom range cannot act on a ratio at all. Asking anyway is
+        // what made auto-capture impossible on the selfie camera: the solver kept
+        // reporting "too small", every SetZoom was clamped to 1.0 by the device,
+        // the subject never grew and the dwell never elapsed. With this gate the
+        // solver's STEP_CLOSER/STEP_BACK is the only advice, and the user's feet
+        // are the zoom.
+        if (!config.zoomAvailable) return null
         if (!scaleRatio.isFinite() || scaleRatio <= 0f) return null
 
         val tooSmall = scaleRatio > config.zoomInTriggerRatio
         val tooLarge = scaleRatio < config.zoomOutTriggerRatio
         if (!tooSmall && !tooLarge) return null
 
+        // The lens already refused this direction. Asking again every rate-limit
+        // window would leave the readout claiming a zoom the picture does not have.
+        val wantedDirection = if (tooSmall) ZOOM_IN_DIRECTION else ZOOM_OUT_DIRECTION
+        if (refusedDirection == wantedDirection) return null
+
         if (lastZoomFrameIndex >= 0 &&
             frameIndex - lastZoomFrameIndex < config.zoomRateLimitFrames
         ) {
             return null
+        }
+
+        val pending = pendingZoom
+        if (pending != null) {
+            // No confirmation arrived inside the rate-limit window. Assume the
+            // request was granted rather than freeze the zoom for the session; a
+            // presenter that does feed back through onZoomApplied never reaches
+            // this branch.
+            currentZoom = pending
+            pendingZoom = null
         }
 
         val factor = scaleRatio.coerceIn(ZOOM_STEP_FLOOR, config.zoomStepLimit)
@@ -583,7 +763,10 @@ class CoachController(
         // that changes nothing, and do not consume the rate-limit budget on it.
         if (next == currentZoom) return null
 
-        currentZoom = next
+        // currentZoom is NOT advanced here. The lens is the authority: it may
+        // clamp the request, and until it reports back the honest value is the
+        // old one. onZoomApplied() is what moves the bookkeeping.
+        pendingZoom = next
         lastZoomFrameIndex = frameIndex
         return CoachCommand.SetZoom(next)
     }
@@ -804,5 +987,11 @@ class CoachController(
          * "too large" tolerance, so the two agree about what one step means.
          */
         const val ZOOM_STEP_FLOOR = 0.8f
+
+        /** Sign of a zoom-in request, as recorded in the controller's refusal flag. */
+        const val ZOOM_IN_DIRECTION = 1
+
+        /** Sign of a zoom-out request, as recorded in the controller's refusal flag. */
+        const val ZOOM_OUT_DIRECTION = -1
     }
 }

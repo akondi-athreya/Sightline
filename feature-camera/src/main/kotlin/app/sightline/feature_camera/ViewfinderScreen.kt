@@ -40,6 +40,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,7 +93,7 @@ private const val TAG = "ViewfinderScreen"
 
 private const val FlipLensDescription = "Switch camera"
 private const val ScanDescription = "Scan the scene for a frame"
-private const val CancelScanDescription = "Stop guiding me"
+private const val ScanUnavailableDescription = "Scan. This camera cannot analyse frames"
 private const val GridDescription = "Framing grid"
 private const val PhotoModeDescription = "Photo"
 private const val ScanModeDescription = "Scan"
@@ -242,9 +243,14 @@ private enum class BindingPhase {
  *
  * @param modifier applied to the root box.
  * @param initialLensFacing lens to open with, using `CameraSelector.LENS_FACING_*`.
- * @param capabilitiesOf maps the camera module's report to the controls that may be drawn.
- * @param onCapture suspends until the capture has been requested. The screen guarantees it is never
- *   invoked twice concurrently, so a double tap cannot produce two photographs.
+ * @param capabilitiesOf maps the camera module's report plus the session's lens count to the
+ *   controls that may be drawn. The second argument is `session.canFlipLens`: whether a second
+ *   lens exists is a fact about the device that the per-lens report cannot carry, and it used to be
+ *   a hardcoded `true`, which drew a flip button that could only ever fail.
+ * @param onCapture suspends until the capture has been WRITTEN, not merely requested. The screen
+ *   holds the shutter disabled and the coach in `CAPTURING` until it returns, so a double tap
+ *   cannot produce two photographs and the coach cannot resume guidance mid-exposure; a host that
+ *   returns as soon as the request is queued re-opens both holes.
  * @param onAspectSelected receives the shot shape a capture should be cropped to.
  * @param onOpenProControls opens the manual-controls panel; null draws it disabled.
  * @param onCaptureError receives anything [onCapture] throws (other than cancellation).
@@ -259,7 +265,8 @@ private enum class BindingPhase {
 fun ViewfinderScreen(
     modifier: Modifier = Modifier,
     initialLensFacing: Int = CameraSelector.LENS_FACING_BACK,
-    capabilitiesOf: (CameraCapabilities?) -> ViewfinderCapabilities = ::viewfinderCapabilitiesOf,
+    capabilitiesOf: (CameraCapabilities?, Boolean) -> ViewfinderCapabilities =
+        ::viewfinderCapabilitiesOf,
     onCapture: suspend () -> Unit,
     onAspectSelected: (ShotAspect) -> Unit = {},
     onOpenProControls: (() -> Unit)? = null,
@@ -314,15 +321,24 @@ fun ViewfinderScreen(
     var phase by remember(session) { mutableStateOf(BindingPhase.Idle) }
     var retryToken by remember(session) { mutableStateOf(0) }
     var capturing by remember { mutableStateOf(false) }
+    var flipInFlight by remember { mutableStateOf(false) }
     var gridVisible by remember { mutableStateOf(false) }
     var flashEnabled by remember { mutableStateOf(false) }
-    var isFrontFacing by remember(session) {
-        mutableStateOf(initialLensFacing == CameraSelector.LENS_FACING_FRONT)
-    }
+    // There is deliberately no local `isFrontFacing` here. The bracket's mirroring is a
+    // fact about the sensor, and the sensor belongs to the session: the screen used to keep
+    // its own boolean, flip it optimistically, and hand it down, so after a failed switch the
+    // guidance was mirrored onto the opposite side of the screen from the subject. The bridge
+    // now reads `session.activeLensFacing` itself.
 
     val rawCapabilities by session.capabilities.collectAsState()
-    val capabilities = remember(rawCapabilities, capabilitiesOf) {
-        capabilitiesOf(rawCapabilities)
+    // Observed directly from the session rather than only through the coach's published state: with
+    // no analysis frames the coach never publishes, so the state can lag the truth exactly when the
+    // sparkle needs to be disabled.
+    val analysisAvailable by session.analysisAvailable.collectAsState()
+    // Keyed on the session's lens count as well: the flip affordance comes from the
+    // device's lens list, not from the per-lens report.
+    val capabilities = remember(rawCapabilities, session.canFlipLens, capabilitiesOf) {
+        capabilitiesOf(rawCapabilities, session.canFlipLens)
     }
 
     // Keyed on `capabilities`, so switching lens re-seeds the selection: an aspect the old lens
@@ -402,6 +418,10 @@ fun ViewfinderScreen(
     }
     val coachState by coach.state.collectAsState()
 
+    // The tap gesture is installed once (see the pointerInput below), so it must read the current
+    // state rather than the one captured when the gesture was installed.
+    val latestCoachState by rememberUpdatedState(coachState)
+
     /**
      * Takes one photo, unless one is already in flight or the camera is not ready.
      *
@@ -409,14 +429,14 @@ fun ViewfinderScreen(
      * in the same frame sees `capturing == true` and is dropped. The coach's own latch is the
      * second guard: it emits `Capture` at most once per target, so the auto-capture path cannot
      * double-fire even if this flag were somehow cleared early.
+     *
+     * A rejected request reports NOTHING. WHY: reporting `onCaptureFinished()` for a capture that
+     * was never begun ended `CAPTURING` underneath the real exposure - the coach re-armed within a
+     * frame, issued `SetZoom` while the sensor was busy and flashed instructions at a user who was
+     * holding still. Only the capture that actually started may report its own completion.
      */
     fun runCapture() {
-        if (capturing || !controlsEnabled) {
-            // Self-healing: a rejected request must not leave the coach's in-flight latch set, or
-            // the auto-capture path would stay disabled for the rest of the session.
-            coach.onCaptureFinished()
-            return
-        }
+        if (capturing || !controlsEnabled) return
         capturing = true
         coach.beginCapture()
         scope.launch {
@@ -427,6 +447,8 @@ fun ViewfinderScreen(
             } catch (throwable: Throwable) {
                 onCaptureError(throwable)
             } finally {
+                // Released when the capture has been written, which is what `onCapture`'s
+                // contract now says it awaits.
                 capturing = false
                 coach.onCaptureFinished()
             }
@@ -469,7 +491,18 @@ fun ViewfinderScreen(
         label = "captureFlash",
     )
 
-    val guidanceActive = coachState.isGuiding || coachState.targetRect != null
+    // Guidance is what the coach is DOING, not what happens to be on screen. After a capture the
+    // bracket stays up as a record of where the shot was taken from, and treating that as active
+    // guidance drew the level over it and turned the sparkle into a cancel button.
+    val guidanceActive = coachState.isGuiding
+
+    // The ring is the app's "about to fire" signal, so it is gated on the latch as well as on the
+    // solver: an armed ring over a shutter the coach will refuse is a lie about the next instant.
+    val shutterArmed = coachState.armed && coachState.canCapture
+
+    // No analysis frames means the request queue never drains, so a tap on the sparkle cannot
+    // complete. It is drawn disabled, with a description that says why, instead of doing nothing.
+    val scanEnabled = controlsEnabled && analysisAvailable
 
     // The zoom readout shows what the lens is actually doing while the coach is driving it, and
     // the lens's own maximum at rest.
@@ -533,10 +566,11 @@ fun ViewfinderScreen(
                 val frameWidth = minOf(maxWidth, maxHeight * FRAME_ASPECT)
                 val frameHeight = frameWidth / FRAME_ASPECT
 
-                LaunchedEffect(coach, frameWidth, frameHeight, isFrontFacing) {
+                LaunchedEffect(coach, frameWidth, frameHeight) {
+                    // The facing is not passed down: the bridge reads it from the session, which is
+                    // the only party that knows which sensor is delivering frames.
                     coach.setPreviewGeometry(
                         viewAspect = frameWidth / frameHeight,
-                        isFrontFacing = isFrontFacing,
                     )
                 }
 
@@ -545,12 +579,19 @@ fun ViewfinderScreen(
                         .size(frameWidth, frameHeight)
                         .align(Alignment.Center)
                         .clipToBounds()
-                        .pointerInput(coachState.mode, coachState.targetRect) {
+                        .pointerInput(Unit) {
                             // A tap anywhere but inside the target is "I am done": it is the only
                             // gesture on the picture, and it must not be swallowed by the preview.
+                            //
+                            // Keyed on Unit on purpose. Keying it on `coachState.targetRect` tore
+                            // the detector down and re-installed it at frame rate, because the box
+                            // moves on every guidance frame - and a tap that began during the swap
+                            // was dropped. The state is read through rememberUpdatedState instead,
+                            // so the closure is current without re-keying the gesture.
                             detectTapGestures { offset ->
-                                if (coachState.mode == CoachMode.OFF) return@detectTapGestures
-                                val target = coachState.targetRect
+                                val state = latestCoachState
+                                if (state.mode == CoachMode.OFF) return@detectTapGestures
+                                val target = state.targetRect
                                 val inside = target != null &&
                                     offset.x >= target.left * size.width &&
                                     offset.x <= target.right * size.width &&
@@ -569,7 +610,7 @@ fun ViewfinderScreen(
                         // while the user is being coached - never at rest.
                         levelVisible = guidanceActive,
                         targetRect = coachState.targetRect,
-                        armed = coachState.armed,
+                        armed = shutterArmed,
                     )
 
                     if (flashAlpha > 0f) {
@@ -589,25 +630,49 @@ fun ViewfinderScreen(
                 caption = coachState.instruction,
                 readout = zoomReadout,
                 guidanceActive = guidanceActive,
+                scanEnabled = scanEnabled,
                 onScan = {
-                    if (guidanceActive) coach.exitGuidance() else coach.scan()
+                    // A tap on the sparkle always means "scan". Leaving guidance is the tap on the
+                    // picture and the Photo label; making the sparkle cancel meant that after any
+                    // scan or capture it dropped the box and a third tap was needed to scan again.
+                    coach.scan()
                     haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                 },
             )
 
             ShutterRow(
                 shutterEnabled = controlsEnabled && !capturing,
-                armed = coachState.armed,
+                armed = shutterArmed,
                 canFlipLens = capabilities.canFlipLens,
-                flipEnabled = controlsEnabled,
+                flipEnabled = controlsEnabled && !flipInFlight,
                 libraryAvailable = onOpenLibrary != null,
                 onShutter = { runCapture() },
                 onFlipLens = {
-                    // A device with one lens keeps the current one; there is nothing to report,
-                    // because the preview simply does not change.
-                    scope.launch { session.switchLens() }
-                    isFrontFacing = !isFrontFacing
-                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    if (!flipInFlight) {
+                        flipInFlight = true
+                        scope.launch {
+                            // The result decides everything. switchLens() leaves the session fully
+                            // stopped when the rebind fails, so an optimistic flip left the UI on
+                            // the front lens while frames came from the back one: the bracket was
+                            // mirrored onto the wrong side of the screen, the preview was black and
+                            // every shutter press failed with no retry offered.
+                            val switched = session.switchLens()
+                            val activeIsFront =
+                                session.activeLensFacing == CameraSelector.LENS_FACING_FRONT
+                            when (lensFlipOutcome(switched, activeIsFront)) {
+                                // Nothing to record on success: the bridge derives the facing
+                                // from the session, which is the only party that knows.
+                                is LensFlip.Switched ->
+                                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+
+                                // The session restored the lens that was bound and left itself
+                                // stopped, so the screen shows the retry panel instead of a live
+                                // preview, a mirrored bracket and a shutter that always fails.
+                                LensFlip.Failed -> phase = BindingPhase.Failed
+                            }
+                            flipInFlight = false
+                        }
+                    }
                 },
                 onOpenLibrary = onOpenLibrary,
             )
@@ -621,7 +686,7 @@ fun ViewfinderScreen(
                     haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                 },
                 onScan = {
-                    if (guidanceActive) coach.exitGuidance() else coach.scan()
+                    coach.scan()
                     haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                 },
             )
@@ -783,6 +848,7 @@ private fun HintBand(
     caption: String?,
     readout: String?,
     guidanceActive: Boolean,
+    scanEnabled: Boolean,
     onScan: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -827,8 +893,9 @@ private fun HintBand(
         }
 
         ChromeIconButton(
-            description = if (guidanceActive) CancelScanDescription else ScanDescription,
+            description = if (scanEnabled) ScanDescription else ScanUnavailableDescription,
             onClick = onScan,
+            enabled = scanEnabled,
             active = guidanceActive,
         ) { tint ->
             SightlineIcons.Scan(tint = tint)
