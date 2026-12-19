@@ -68,11 +68,16 @@ class ViewfinderStateTest {
     @Test
     fun theCapabilityMappingStillReadsTheReport() {
         val report = CameraCapabilities(
-            flashAvailable = true,
-            availableShotAspects = listOf(ShotAspect.RATIO_3_4, ShotAspect.RATIO_1_1),
-            supportsAnyManualControl = true,
-            canZoom = true,
+            hardwareLevel = "FULL",
+            supportsRawCapture = true,
+            supportsManualSensor = true,
+            manualControlsHonest = true,
+            isoRange = 50..6400,
+            shutterRangeNs = 1_000L..500_000_000L,
             maxZoomRatio = 4f,
+            flashAvailable = true,
+            sensorJpegWidth = 4000,
+            sensorJpegHeight = 3000,
         )
 
         val mapped = viewfinderCapabilitiesOf(report, canFlipLens = true)
