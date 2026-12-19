@@ -79,7 +79,6 @@ android {
             commandLine("git", "rev-list", "--count", "HEAD")
         }.standardOutput.asText.get().trim().toIntOrNull() ?: 1
         versionName = providers.gradleProperty("sightline.versionName").getOrElse("0.9.0")
-        versionName = "0.1.0-p0"
     }
 
     /**
