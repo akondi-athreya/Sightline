@@ -408,7 +408,11 @@ class CoachViewModel(
         if (closed) return
         for (effect in effects) {
             when (effect) {
-                is CoachCommand.SetZoom -> session.setZoom(effect.ratio)
+                is CoachCommand.SetZoom -> {
+                    // setZoomRatio is suspend and clamps to the device's range, so it is launched
+                    // rather than called inline; a failed zoom is not worth failing a frame over.
+                    scope.launch { session.setZoomRatio(effect.ratio) }
+                }
                 CoachCommand.Capture -> requestCapture()
                 CoachCommand.HapticTick -> _haptics.tryEmit(Unit)
                 is CoachCommand.ShowTarget,
