@@ -5,15 +5,15 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -30,8 +30,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
+import app.sightline.coach.detect.DetectRect
+import app.sightline.core_ui.components.drawGuideLine
 import app.sightline.core_ui.theme.SightlineColors
-import app.sightline.core_ui.theme.Space
 import kotlin.math.abs
 import kotlin.math.atan2
 
@@ -52,72 +53,184 @@ private val LevelEndTickHeight = 10.dp
 private val LevelCentreMarkWidth = 2.dp
 private val LevelCentreMarkHeight = 10.dp
 
-private val SafeFrameArmLength = 18.dp
-private val SafeFrameStrokeWidth = 1.dp
+/**
+ * The target bracket's stroke, in dp.
+ *
+ * 1.5 dp is the spec's guide core: thin enough that it reads as a corner rather
+ * than as a box drawn on the picture, heavy enough that the halo below it has
+ * something to sit behind.
+ */
+private val BracketCoreWidth = 1.5.dp
+
+/** Long enough to read as a frame corner, short enough not to box the subject in. */
+private val BracketArmLength = 14.dp
+
+/** Brackets appear with a 240 ms scale-and-fade, per the spec's motion table. */
+private const val BracketAppearMs = 240
+
+/** Alignment pulls the bracket in by 4 dp, over 160 ms, per the spec's motion table. */
+private val BracketArmedInset = 4.dp
+private const val BracketArmedMs = 160
+
+/** The bracket arrives at 1.06x and settles at 1.00x: it drops into place, never springs. */
+private const val BracketStartScale = 1.06f
+
+/** The spec's emphasized.decelerate: fast in, slow out, no overshoot. */
+private val EmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
 
 /**
- * Everything drawn on top of the preview.
+ * Everything drawn on top of the preview, inside the photo frame.
  *
- * Layers, bottom to top: safe-area corner brackets (always), the rule-of-thirds grid (opt-in), the
- * horizon level (opt-in, on by default). All three are pure decoration, so each canvas is wrapped in
- * [clearAndSetSemantics] - TalkBack must not stop on a grid line, and the level's continuous value
- * would otherwise be an unusable announcement.
+ * Four layers, bottom to top: the rule-of-thirds grid (opt-in), the horizon
+ * level (opt-in), and the coach's target bracket. Each is pure decoration, so
+ * every canvas is wrapped in [clearAndSetSemantics] - TalkBack must not stop on
+ * a grid line, and the level's continuous value would be an unusable
+ * announcement. The caption is NOT here: it lives in the hint row in the black
+ * dead space below the photo, because the spec forbids chrome over the frame.
  *
- * Why the level defaults to on while the grid defaults to off: a tilted horizon is the one framing
- * error a photographer cannot fix in post and cannot reliably see on a phone screen, so the level
- * earns its place by default. The grid is a style choice and would be visual noise for anyone who
- * does not want it.
+ * ## The bracket, and why it is drawn twice
+ *
+ * The target is accent yellow, and yellow is an identity colour rather than a
+ * legible one: at 1.41:1 against a blown white sky it is invisible on its own.
+ * Every arm is therefore drawn through [drawGuideLine], which lays a 55% black
+ * halo first and the core on top at a smaller width. Core-against-halo never
+ * drops below 4.7:1 on any background, so the corner is perceivable on a white
+ * sky (the halo does the work) and in a dark room (the core does).
+ *
+ * The bracket geometry - four corner arms rather than a filled or outlined
+ * rectangle - is the same shape `GuidanceOverlay` draws for the subject box:
+ * an outline would compete with the subject's own edges, and a filled box would
+ * hide the thing the user is trying to frame. That helper is private to
+ * `GuidanceOverlay`, so the eight lines are restated here against
+ * [drawGuideLine]; the shared visual language is the halo, and it is shared
+ * rather than copied.
+ *
+ * @param gridVisible draws the rule-of-thirds grid.
+ * @param levelVisible draws the horizon level. Off at rest: it sits over the
+ *   middle of the photo, which the spec allows only while the user is being
+ *   coached.
+ * @param targetRect the coach's target, in normalised screen coordinates, or
+ *   null when no guidance is running.
+ * @param armed true when the framing is aligned: the bracket tightens by 4 dp.
  */
 @Composable
 fun ViewfinderOverlay(
     modifier: Modifier = Modifier,
     gridVisible: Boolean = false,
-    levelVisible: Boolean = true,
+    levelVisible: Boolean = false,
+    targetRect: DetectRect? = null,
+    armed: Boolean = false,
 ) {
     Box(modifier = modifier) {
-        SafeAreaFrame(modifier = Modifier.fillMaxSize())
         if (gridVisible) {
             RuleOfThirdsGrid(modifier = Modifier.fillMaxSize())
         }
         if (levelVisible) {
             HorizonLevel(modifier = Modifier.align(Alignment.Center))
         }
+        TargetBracket(
+            targetRect = targetRect,
+            armed = armed,
+            modifier = Modifier.fillMaxSize(),
+        )
     }
 }
 
 /**
- * Corner brackets inset to the area that is not covered by the status bar, the navigation bar or a
- * display cutout.
+ * The coach's target: four accent corner arms, haloed.
  *
- * Why bother: the preview is edge-to-edge, so its outer edges are partly unreachable and partly
- * hidden behind system UI. The brackets show where a frame's content will actually be seen, which
- * is the difference between a subject placed at the edge and a subject placed under the clock.
- *
- * Insets are applied as layout padding rather than converted to pixels inside the canvas, so this
- * cannot drift on devices with unusual cutouts or with the navigation bar on the side.
+ * The appear animation is driven by the presence of a rect rather than by a
+ * stored flag, so a target that changes (a re-scan) fades in at the new place
+ * instead of sliding from the old one - a slide would claim the app had moved
+ * the subject, which it has not.
  */
 @Composable
-private fun SafeAreaFrame(modifier: Modifier = Modifier) {
-    Box(
-        modifier = modifier
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(Space.lg),
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize().clearAndSetSemantics { }) {
-            drawCornerBrackets(
-                color = SightlineColors.Hairline,
-                armLength = SafeFrameArmLength.toPx(),
-                strokeWidth = SafeFrameStrokeWidth.toPx(),
-            )
-        }
+private fun TargetBracket(
+    targetRect: DetectRect?,
+    armed: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val appear by animateFloatAsState(
+        targetValue = if (targetRect != null) 1f else 0f,
+        animationSpec = tween(durationMillis = BracketAppearMs, easing = EmphasizedDecelerate),
+        label = "bracketAppear",
+    )
+    val inset by animateDpAsState(
+        targetValue = if (armed) BracketArmedInset else 0.dp,
+        animationSpec = tween(durationMillis = BracketArmedMs, easing = EmphasizedDecelerate),
+        label = "bracketArmedInset",
+    )
+
+    if (targetRect == null || appear <= 0f) return
+
+    Canvas(modifier = modifier.clearAndSetSemantics { }) {
+        drawTargetBrackets(
+            rect = targetRect,
+            appear = appear,
+            insetPx = inset.toPx(),
+        )
     }
+}
+
+/**
+ * Draws four corner arms around [rect], clamped to the canvas and haloed.
+ *
+ * Clamping matters because a subject can legitimately be half outside the frame
+ * - the solver answers that with "pan left", not with an error - and an
+ * unclamped arm would be drawn off the surface. Each arm is also shortened so
+ * that two arms on a very small box cannot overlap into what reads as a solid
+ * outline.
+ *
+ * @param appear 0..1, used for both the fade and the 1.06 -> 1.00 settle.
+ * @param insetPx how far the bracket is pulled in towards its centre.
+ */
+private fun DrawScope.drawTargetBrackets(
+    rect: DetectRect,
+    appear: Float,
+    insetPx: Float,
+) {
+    val left = (rect.left.coerceIn(0f, 1f) * size.width) + insetPx
+    val right = (rect.right.coerceIn(0f, 1f) * size.width) - insetPx
+    val top = (rect.top.coerceIn(0f, 1f) * size.height) + insetPx
+    val bottom = (rect.bottom.coerceIn(0f, 1f) * size.height) - insetPx
+    if (right <= left || bottom <= top) return
+
+    val centreX = (left + right) / 2f
+    val centreY = (top + bottom) / 2f
+    val scale = BracketStartScale - (BracketStartScale - 1f) * appear
+    fun x(value: Float): Float = centreX + (value - centreX) * scale
+    fun y(value: Float): Float = centreY + (value - centreY) * scale
+
+    val leftPx = x(left)
+    val rightPx = x(right)
+    val topPx = y(top)
+    val bottomPx = y(bottom)
+
+    val arm = minOf(BracketArmLength.toPx(), (rightPx - leftPx) / 2f, (bottomPx - topPx) / 2f)
+    if (arm <= 0f) return
+
+    val core = SightlineColors.Accent.copy(alpha = SightlineColors.Accent.alpha * appear)
+    val strokePx = BracketCoreWidth.toPx()
+
+    // Top-left.
+    drawGuideLine(Offset(leftPx, topPx), Offset(leftPx + arm, topPx), core, strokePx)
+    drawGuideLine(Offset(leftPx, topPx), Offset(leftPx, topPx + arm), core, strokePx)
+    // Top-right.
+    drawGuideLine(Offset(rightPx, topPx), Offset(rightPx - arm, topPx), core, strokePx)
+    drawGuideLine(Offset(rightPx, topPx), Offset(rightPx, topPx + arm), core, strokePx)
+    // Bottom-left.
+    drawGuideLine(Offset(leftPx, bottomPx), Offset(leftPx + arm, bottomPx), core, strokePx)
+    drawGuideLine(Offset(leftPx, bottomPx), Offset(leftPx, bottomPx - arm), core, strokePx)
+    // Bottom-right.
+    drawGuideLine(Offset(rightPx, bottomPx), Offset(rightPx - arm, bottomPx), core, strokePx)
+    drawGuideLine(Offset(rightPx, bottomPx), Offset(rightPx, bottomPx - arm), core, strokePx)
 }
 
 /**
  * Rule-of-thirds grid: two vertical and two horizontal hairlines at the thirds.
  *
- * Drawn full-bleed rather than inside the safe area, because the thirds are a property of the image
- * the sensor captures, not of the visible viewport.
+ * Drawn across the whole photo frame, because the thirds are a property of the
+ * image the sensor captures, not of the visible viewport.
  */
 @Composable
 private fun RuleOfThirdsGrid(modifier: Modifier = Modifier) {
@@ -145,8 +258,9 @@ private fun RuleOfThirdsGrid(modifier: Modifier = Modifier) {
 /**
  * Horizon level.
  *
- * The bar rotates with the phone's roll and turns green when it is within [LevelToleranceDegrees] of
- * flat. A fixed centre mark stays upright so there is always a reference to compare against.
+ * The bar rotates with the phone's roll and turns to the accent when it is
+ * within [LevelToleranceDegrees] of flat. A fixed centre mark stays upright so
+ * there is always a reference to compare against.
  */
 @Composable
 private fun HorizonLevel(modifier: Modifier = Modifier) {
@@ -156,7 +270,7 @@ private fun HorizonLevel(modifier: Modifier = Modifier) {
         // a nullable smart cast would not survive that closure.
         val rollDegrees: Float = measuredRoll
         val isLevel = abs(rollDegrees) <= LevelToleranceDegrees
-        val barColor = if (isLevel) SightlineColors.Armed else SightlineColors.TextSecondary
+        val barColor = if (isLevel) SightlineColors.Accent else SightlineColors.OnChrome
         Box(
             modifier = modifier
                 .width(LevelBarWidth)
@@ -215,7 +329,7 @@ private fun HorizonLevel(modifier: Modifier = Modifier) {
                     .clearAndSetSemantics { },
             ) {
                 drawLine(
-                    color = SightlineColors.Paper,
+                    color = SightlineColors.OnChrome,
                     start = Offset(size.width / 2f, 0f),
                     end = Offset(size.width / 2f, size.height),
                     strokeWidth = 1.5.dp.toPx(),
@@ -296,10 +410,12 @@ private fun rememberGravityRollDegrees(): Float? {
 }
 
 /**
- * Four L-shaped corner brackets.
+ * Four L-shaped corner brackets filling the current canvas.
  *
- * Shared by the safe-area frame and the (disabled) scan slot so both read as the same visual
- * language: a frame that is waiting for something inside it.
+ * Retained from the full-bleed layout for any surface that still wants a "frame
+ * waiting for something" affordance; the viewfinder itself no longer draws it,
+ * because the photo frame's own edges now say where the picture is and a second
+ * set of corners over the image would be chrome on the photo.
  */
 internal fun DrawScope.drawCornerBrackets(
     color: Color,

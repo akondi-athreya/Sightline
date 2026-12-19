@@ -5,25 +5,28 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalUseCaseApi
 import androidx.camera.core.ImageCapture
 import androidx.camera.view.PreviewView
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,52 +44,147 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import app.sightline.camera.aspect.ShotAspect
 import app.sightline.camera.capabilities.CameraCapabilities
 import app.sightline.camera.session.CameraSession
+import app.sightline.coach.CoachMode
+import app.sightline.core_ui.components.Shutter
+import app.sightline.core_ui.components.chromeScrim
+import app.sightline.core_ui.icons.SightlineIcons
 import app.sightline.core_ui.theme.MinTouchTarget
 import app.sightline.core_ui.theme.Radius
 import app.sightline.core_ui.theme.SightlineColors
+import app.sightline.core_ui.theme.SightlineTokens
 import app.sightline.core_ui.theme.Space
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val TAG = "ViewfinderScreen"
 
+// ---- Copy -----------------------------------------------------------------
+// No sentence appears in the viewfinder at rest; these strings exist only as
+// accessibility labels, which is where a camera app is allowed to be verbose.
+
 private const val FlipLensDescription = "Switch camera"
-private const val ScanPlaceholderDescription = "Scan. Not available yet."
-private const val RetryDescription = "Try opening the camera again"
+private const val ScanDescription = "Scan the scene for a frame"
+private const val CancelScanDescription = "Stop guiding me"
+private const val GridDescription = "Framing grid"
+private const val PhotoModeDescription = "Photo"
+private const val ScanModeDescription = "Scan"
+private const val LibraryDescription = "Open library"
+private const val LibraryUnavailableDescription = "Library. Not available yet."
+private const val TimerDescription = "Timer. Not available yet."
 private const val ProControlsDescription = "Pro controls"
 private const val ProControlsPlaceholderDescription = "Pro controls. Not available yet."
+private const val RetryDescription = "Try opening the camera again"
 
-/** Opacity of the small circular buttons so the image stays readable underneath them. */
-private const val ControlScrimAlpha = 0.55f
+// ---- Layout, from docs/UI_SPEC.md (411 x 914 dp reference) -----------------
 
-/** Size of the glyph inside a 48 dp control. */
-private val ControlGlyphInset = Space.md
+/** Top bar: aspect, flash, grid, timer. */
+private val TopBarHeight = 56.dp
 
 /**
- * Where the camera binding has got to. Private because it is an implementation detail of the
- * binding effect; the screen exposes it only as a [ViewfinderState].
+ * Pure black dead space above and below the photo frame.
+ *
+ * The spec's central claim is that the chrome never covers the picture. This gap
+ * is what makes that possible on a screen whose aspect does not divide evenly:
+ * the frame is contain-fitted into the stage that is left, and the leftover is
+ * black rather than chrome.
+ */
+private val FrameDeadSpace = 35.dp
+
+/** Padding at the outer edge of every row, and under the mode strip. */
+private val EdgePadding = 12.dp
+
+/** The hint row's own height. */
+private val HintRowHeight = 32.dp
+
+/**
+ * The band the hint row lives in: the 8 dp gap above it, the 32 dp row, and the
+ * 8 dp gap below it.
+ *
+ * 48 dp, which is exactly the scan button's touch target - so the sparkle sits
+ * in that band at the trailing edge, above the flip and never on the photo,
+ * without adding a row the spec does not have.
+ */
+private val HintBandHeight = 48.dp
+
+/** Shutter row: thumb 40 | SHUTTER 66 | flip 48, inside an 88 dp band. */
+private val ShutterRowHeight = 88.dp
+
+/** Mode strip: Photo · Scan. */
+private val ModeStripHeight = 32.dp
+
+/** Gap between the shutter row and the mode strip. */
+private val RowGap = 8.dp
+
+/** The library thumb, per the spec's bottom row. */
+private val LibraryThumbSize = 40.dp
+
+/** Photo frame aspect: 3:4, taller than it is wide, full width on the reference device. */
+private const val FRAME_ASPECT = 3f / 4f
+
+/** Caption crossfade in the hint row, per the spec's motion table. */
+private const val HintCrossfadeMs = 150
+
+/** Capture flash: a 12% peak over 180 ms. Never enough to blind. */
+private const val CaptureFlashMs = 180
+private const val CaptureFlashPeak = 0.12f
+
+/** How long a capture flash is held at its peak before it fades out. */
+private const val CaptureFlashHoldMs = 60L
+
+// ---- Typography: the five roles the spec allows ---------------------------
+
+/** Guidance captions: 14sp/500. */
+private val CaptionStyle = TextStyle(
+    fontSize = 14.sp,
+    fontWeight = FontWeight.Medium,
+    letterSpacing = 0.1.sp,
+)
+
+/** Mode labels: 13sp/600. */
+private val ModeLabelStyle = TextStyle(
+    fontSize = 13.sp,
+    fontWeight = FontWeight.SemiBold,
+    letterSpacing = 0.2.sp,
+)
+
+/** HUD readouts: 12sp/500, tabular figures so a changing number does not jitter. */
+private val ReadoutStyle = TextStyle(
+    fontSize = 12.sp,
+    fontWeight = FontWeight.Medium,
+    fontFeatureSettings = "tnum",
+)
+
+/**
+ * Where the camera binding has got to. Private because it is an implementation
+ * detail of the binding effect; the screen exposes it only as a [ViewfinderState].
  */
 private enum class BindingPhase {
     Idle,
@@ -95,57 +194,64 @@ private enum class BindingPhase {
 }
 
 /**
- * The full-bleed viewfinder.
+ * The viewfinder: a framed live preview, black chrome around it, and the coach
+ * wired to the shutter.
  *
- * Layout, bottom to top: the preview fills the whole window (behind the status and navigation bars),
- * the [ViewfinderOverlay] draws the grid, level and safe-area frame on top of it, and the controls
- * sit in the areas the system leaves free.
+ * ## The layout, and the rule it exists to keep
  *
- * Why the controls are positioned the way they are:
- * - The shutter is centred horizontally and anchored to the bottom, inside a bar that is at most
- *   about 160 dp tall including insets. On a 6.7" device that is roughly 850 dp of usable height, so
- *   the shutter's centre lands around 88% down the screen: comfortably inside the bottom third, and
- *   inside the arc a thumb can reach without regripping.
- * - Nothing in the control bar has a fixed height. The buttons use `heightIn(min = ...)` or a fixed
- *   square, and the only text in the controls is the aspect-ratio label at `labelSmall`. At a 2x
- *   font scale that label doubles, the chips grow with it because their height is a minimum rather
- *   than a maximum, and the chip row scrolls horizontally instead of being clipped. The bar is never
- *   given a height budget it could exceed.
- * - The lens flip and the (disabled) scan slot are stacked on the right. The spec asks for the flip
- *   on the right and the scan slot bottom-right; stacking them keeps both on the right edge, with
- *   scan as the bottom-most element, without pushing the shutter off centre. The pro affordance
- *   joins that stack above the flip, because it belongs with the other lens-level actions.
- * - The flash toggle and the zoom readout share the top-left corner: both describe the lens that is
- *   currently bound, and both disappear when the lens cannot back them.
+ * The screen is a vertical stack, exactly as `docs/UI_SPEC.md` specifies:
+ * the status inset, a 56 dp top bar, the photo frame contain-fitted into the
+ * stage that is left (with 35 dp of pure black above and below it), then
+ * 12 / 32 / 8 / 88 / 8 / 32 / 12 and the navigation inset. Every control lives
+ * in that black dead space or in the bars, which is what makes the spec's
+ * central claim true: **the chrome never covers the photo frame at rest**.
  *
- * Which controls exist is decided entirely by [ViewfinderCapabilities], never by this file. The
- * screen draws the flash toggle only when the bound lens has a flash unit, the chip row only for
- * shapes the sensor can actually deliver, and the pro affordance only when at least one manual
- * control can be driven. A device that can do none of those shows none of them, and that is a gate
- * on a value read from the hardware, not a list of device names.
+ * The previous version of this screen was full-bleed - the preview ran under the
+ * controls, and the controls floated on top of the image behind 55% scrims. That
+ * is a legitimate design, but it is not this product's: with a target bracket,
+ * a caption and a shutter ring all competing with the picture, the user cannot
+ * tell which marks belong to the photo and which to the app. Framing the preview
+ * in black settles it - anything on the picture is guidance, anything in the
+ * black is a control.
  *
- * Edge-to-edge: the host window is switched to draw behind the system bars from a DisposableEffect
- * and restored on dispose. Doing it here rather than in the Activity means the viewfinder is
- * genuinely full-bleed wherever it is hosted, and the controls compensate with their own insets.
+ * ## What the chrome is made of
+ *
+ * Every control is a 48 dp target wrapping a 24 dp [SightlineIcons] glyph drawn
+ * on a `Canvas`, over the spec's 55% scrim. There is not one text button and not
+ * one Material icon: text appears only as the mode labels (`Photo` · `Scan`), as
+ * the guidance caption, and as the zoom readout - the three roles the spec
+ * allows in a viewfinder. The shutter is the real [Shutter] from `core-ui`: a
+ * 66 dp ring and disc in an 88 dp target, with the 90/180 ms press.
+ *
+ * ## The loop
+ *
+ * The sparkle (bottom-right, above the flip) calls [CoachViewModel.scan]. From
+ * then on the coach owns the screen: the yellow bracket appears at the aesthetic
+ * target, the caption in the hint row says how to move the phone, the lens zooms
+ * itself to fill the target, and when the framing is aligned the shutter grows
+ * its accent ring, one haptic fires, and the capture happens by itself - once.
+ * Tapping outside the bracket, or the sparkle again, leaves guidance.
+ *
+ * ## Edge-to-edge
+ *
+ * The host window is switched to draw behind the system bars from a
+ * DisposableEffect and restored on dispose, and the stack compensates with
+ * `statusBarsPadding` / `navigationBarsPadding`. The spec's 24 dp status inset is
+ * the reference device's value; taking the real inset instead is what keeps the
+ * top bar clear of a cutout.
  *
  * @param modifier applied to the root box.
  * @param initialLensFacing lens to open with, using `CameraSelector.LENS_FACING_*`.
- * @param capabilitiesOf maps the camera module's report to the controls that may be drawn. Injectable
- *   so a host or a screenshot test can substitute a profile; the default is the real mapping in
- *   [viewfinderCapabilitiesOf].
+ * @param capabilitiesOf maps the camera module's report to the controls that may be drawn.
  * @param onCapture suspends until the capture has been requested. The screen guarantees it is never
  *   invoked twice concurrently, so a double tap cannot produce two photographs.
- * @param onAspectSelected receives the shot shape a capture should be cropped to: once with the
- *   lens's default when the preview comes up, and again on every chip tap. The caller applies it
- *   through `CropGeometry` at capture time. The preview is deliberately not re-shaped: `CameraSession`
- *   has no aspect setter, the preview surface is filled and centre-cropped by `PreviewView`, and
- *   resizing the capture use case to change a preview rectangle would make the viewfinder disagree
- *   with the file that is actually written. Defaults to a no-op so an existing host keeps compiling;
- *   with a no-op the crop simply stays at the lens default.
- * @param onOpenProControls opens the manual-controls panel. When null the pro affordance is drawn
- *   disabled and says so, rather than looking tappable and doing nothing.
- * @param onCaptureError receives anything [onCapture] throws (other than cancellation) so the caller
- *   can surface it. Kept as a callback so this screen does not own error UI it cannot describe.
+ * @param onAspectSelected receives the shot shape a capture should be cropped to.
+ * @param onOpenProControls opens the manual-controls panel; null draws it disabled.
+ * @param onCaptureError receives anything [onCapture] throws (other than cancellation).
+ * @param onSessionReady hands the bound session to the host, which needs it to reach the capture
+ *   use case at shutter time.
+ * @param onOpenLibrary opens the library from the thumb; null draws it disabled. Optional so an
+ *   existing host keeps compiling.
  */
 @OptIn(ExperimentalUseCaseApi::class)
 @Composable
@@ -159,19 +265,21 @@ fun ViewfinderScreen(
     onOpenProControls: (() -> Unit)? = null,
     onCaptureError: (Throwable) -> Unit = {},
     onSessionReady: (CameraSession) -> Unit = {},
+    onOpenLibrary: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val permission = rememberCameraPermissionState()
+    val haptics = LocalHapticFeedback.current
 
     // The view is created once and handed to both the AndroidView host and the session. Creating a
     // View here is not camera work: no binding, no surface request, nothing that touches the sensor.
     val previewView = remember(context) {
         PreviewView(context).apply {
-            // FILL_CENTER is the scale type that fills the view and crops the overflow, i.e. the
-            // behaviour the View-based CameraX API calls RESIZE_MODE_FILL_CENTER. PreviewView
-            // renamed it to ScaleType, so this is the correct spelling in 1.7.0.
+            // FILL_CENTER fills the frame and crops the overflow. The frame is 3:4 and the sensor is
+            // usually 4:3, so something has to be cropped; cropping here rather than letterboxing
+            // keeps the picture edge-to-edge inside its own box, which is what the frame is for.
             scaleType = PreviewView.ScaleType.FILL_CENTER
             // COMPATIBLE renders through a TextureView, which composites correctly inside Compose
             // and under our overlay canvases. PERFORMANCE mode uses a SurfaceView, which punches a
@@ -200,18 +308,17 @@ fun ViewfinderScreen(
     }
 
     // Hand the session to the host so it can reach the bound ImageCapture use case at shutter
-    // time. The screen still creates and destroys the session - this is a read-only seam, not a
-    // transfer of ownership. It exists because CaptureController needs the use case that is bound
-    // at the instant of capture, and only this composable knows which one that is after a lens
-    // switch.
+    // time. The screen still creates and destroys the session - this is a read-only seam.
     LaunchedEffect(session) { onSessionReady(session) }
 
     var phase by remember(session) { mutableStateOf(BindingPhase.Idle) }
     var retryToken by remember(session) { mutableStateOf(0) }
     var capturing by remember { mutableStateOf(false) }
     var gridVisible by remember { mutableStateOf(false) }
-    var levelVisible by remember { mutableStateOf(true) }
     var flashEnabled by remember { mutableStateOf(false) }
+    var isFrontFacing by remember(session) {
+        mutableStateOf(initialLensFacing == CameraSelector.LENS_FACING_FRONT)
+    }
 
     val rawCapabilities by session.capabilities.collectAsState()
     val capabilities = remember(rawCapabilities, capabilitiesOf) {
@@ -219,27 +326,17 @@ fun ViewfinderScreen(
     }
 
     // Keyed on `capabilities`, so switching lens re-seeds the selection: an aspect the old lens
-    // could deliver may not exist on the new one, and keeping the stale choice would leave a chip
-    // selected that is no longer drawn, or a crop the sensor cannot produce. A null default (no
-    // report yet, unknown sensor) leaves the selection null, which the effect below ignores.
+    // could deliver may not exist on the new one.
     var selectedAspect by remember(capabilities) { mutableStateOf(capabilities.defaultAspect) }
 
     // Tells the caller which shape captures should use, including the initial default, so the
-    // capture crop and the highlighted chip can never disagree. One effect, keyed on the selection,
-    // rather than a chip-tap handler plus a separate "initial value" path.
+    // capture crop and the highlighted aspect control can never disagree.
     LaunchedEffect(selectedAspect) {
         selectedAspect?.let { aspect -> onAspectSelected(aspect) }
     }
 
     // Binding lives in an effect, never in the composition body: the body can run many times per
-    // frame, and binding a camera on every recomposition would be catastrophic. The keys are the
-    // session, the permission answer and the retry counter, so it re-runs exactly when one of those
-    // genuinely changes.
-    //
-    // Rotation is not a key on purpose. CameraSession owns targetRotation: it sets it on both use
-    // cases at bind time and re-applies it from its DisplayManager listener, which fires on every
-    // rotation. Re-binding here on a configuration change would flash the preview and would race
-    // that listener, so this screen deliberately does not duplicate it.
+    // frame, and binding a camera on every recomposition would be catastrophic.
     LaunchedEffect(session, permission.isGranted, retryToken) {
         if (!permission.isGranted) {
             session.stop()
@@ -252,13 +349,7 @@ fun ViewfinderScreen(
     }
 
     // Flash is a property of the capture use case, so it has to be re-applied whenever the use case
-    // is rebuilt - which is what a lens switch does. Keying on the resolved capabilities gives us a
-    // new value after every rebind.
-    //
-    // The first line is the gate, not a guard: a lens with no flash unit must never be left with
-    // FLASH_MODE_ON, so a stale "on" from the previous lens is cleared here rather than being
-    // carried over. Setting the state re-runs this effect once with flashEnabled = false, which
-    // then returns immediately, so there is no loop.
+    // is rebuilt - which is what a lens switch does.
     LaunchedEffect(session, capabilities, flashEnabled) {
         if (!capabilities.hasFlash) {
             flashEnabled = false
@@ -295,61 +386,246 @@ fun ViewfinderScreen(
 
     val controlsEnabled = state is ViewfinderState.Ready
 
-    val triggerShutter: () -> Unit = {
-        // The guard is checked and set synchronously, before the coroutine is launched, so a second
-        // tap in the same frame sees `capturing == true` and is dropped. Together with the shutter's
-        // own `enabled = false` this is the double-tap protection.
-        if (!capturing && controlsEnabled) {
-            capturing = true
-            scope.launch {
-                try {
-                    onCapture()
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (throwable: Throwable) {
-                    onCaptureError(throwable)
-                } finally {
-                    capturing = false
-                }
+    // ---- The coach ------------------------------------------------------
+    //
+    // The capture action is passed to the coach as a lambda, but the lambda needs the coach to
+    // report completion, so one of the two has to be filled in after the other exists. A remembered
+    // holder is the least clever way to break that cycle: the coach always calls through it, and it
+    // points at whatever the latest composition built.
+    val captureBridge = remember(session) { mutableStateOf<() -> Unit>({ }) }
+    val coach = remember(session) {
+        CoachViewModel(
+            session = session,
+            onCapture = { captureBridge.value() },
+        )
+    }
+    val coachState by coach.state.collectAsState()
+
+    /**
+     * Takes one photo, unless one is already in flight or the camera is not ready.
+     *
+     * The guard is checked and set synchronously, before the coroutine is launched, so a second tap
+     * in the same frame sees `capturing == true` and is dropped. The coach's own latch is the
+     * second guard: it emits `Capture` at most once per target, so the auto-capture path cannot
+     * double-fire even if this flag were somehow cleared early.
+     */
+    fun runCapture() {
+        if (capturing || !controlsEnabled) {
+            // Self-healing: a rejected request must not leave the coach's in-flight latch set, or
+            // the auto-capture path would stay disabled for the rest of the session.
+            coach.onCaptureFinished()
+            return
+        }
+        capturing = true
+        coach.beginCapture()
+        scope.launch {
+            try {
+                onCapture()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (throwable: Throwable) {
+                onCaptureError(throwable)
+            } finally {
+                capturing = false
+                coach.onCaptureFinished()
             }
         }
+    }
+
+    SideEffect { captureBridge.value = { runCapture() } }
+
+    // Attached once the camera is actually bound, and again after a rebind (a lens switch rebuilds
+    // the use cases), so the analyser is never handed to a session that has nothing to give it.
+    LaunchedEffect(coach, phase) {
+        if (phase == BindingPhase.Bound) coach.attach()
+    }
+
+    DisposableEffect(coach) {
+        onDispose { coach.close() }
+    }
+
+    // One haptic per alignment, and only per alignment: the coach emits the tick once per lock, so
+    // this collector can forward it without counting anything itself.
+    LaunchedEffect(coach) {
+        coach.haptics.collect {
+            haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+        }
+    }
+
+    // The capture flash: 0 -> 12% -> 0 over 180 ms. Driven by `capturing` rather than by the
+    // coach's mode so a manual shutter press flashes exactly like an automatic one.
+    var flashHeld by remember { mutableStateOf(false) }
+    LaunchedEffect(capturing) {
+        if (capturing) {
+            flashHeld = true
+            delay(CaptureFlashHoldMs)
+            flashHeld = false
+        }
+    }
+    val flashAlpha by animateFloatAsState(
+        targetValue = if (flashHeld) CaptureFlashPeak else 0f,
+        animationSpec = tween(durationMillis = CaptureFlashMs),
+        label = "captureFlash",
+    )
+
+    val guidanceActive = coachState.isGuiding || coachState.targetRect != null
+
+    // The zoom readout shows what the lens is actually doing while the coach is driving it, and
+    // the lens's own maximum at rest.
+    val zoomReadout: String? = if (coachState.zoomRatio > 1.001f) {
+        String.format(Locale.ROOT, "%.1fx", coachState.zoomRatio)
+    } else {
+        capabilities.zoomLabel
     }
 
     Box(
         modifier = modifier
             .fillMaxSize()
+            // The stage surround: pure black, so the photo frame is the only lit rectangle.
             .background(SightlineColors.Ink),
     ) {
-        PreviewLayer(previewView = previewView, modifier = Modifier.fillMaxSize())
-
-        ViewfinderOverlay(
-            modifier = Modifier.fillMaxSize(),
-            gridVisible = gridVisible,
-            levelVisible = levelVisible,
-        )
-
-        if (state is ViewfinderState.Ready || state is ViewfinderState.Starting) {
-            TopControlBar(
-                modifier = Modifier.align(Alignment.TopCenter),
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
+            TopBar(
                 capabilities = capabilities,
                 flashEnabled = flashEnabled,
-                onToggleFlash = { flashEnabled = !flashEnabled },
+                gridVisible = gridVisible,
                 selectedAspect = selectedAspect,
-                onSelectAspect = { selectedAspect = it },
-            )
-
-            BottomControlBar(
-                modifier = Modifier.align(Alignment.BottomCenter),
-                shutterEnabled = controlsEnabled && !capturing,
-                capabilities = capabilities,
-                onShutter = triggerShutter,
-                onFlipLens = {
-                    // A device with one lens returns false and keeps the current one; there is
-                    // nothing to report, because the preview simply does not change.
-                    scope.launch { session.switchLens() }
+                enabled = controlsEnabled,
+                onToggleFlash = {
+                    flashEnabled = !flashEnabled
+                    haptics.performHapticFeedback(
+                        if (flashEnabled) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                    )
+                },
+                onToggleGrid = {
+                    gridVisible = !gridVisible
+                    haptics.performHapticFeedback(
+                        if (gridVisible) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                    )
+                },
+                onCycleAspect = {
+                    val options = capabilities.shotAspects
+                    if (options.size > 1) {
+                        val index = options.indexOf(selectedAspect)
+                        selectedAspect = options[(index + 1) % options.size]
+                        haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    }
                 },
                 onOpenProControls = onOpenProControls,
             )
+
+            // The stage: everything between the top bar and the hint band, with the photo frame
+            // contain-fitted into it and 35 dp of black left over on each side of the frame.
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(vertical = FrameDeadSpace),
+            ) {
+                // Contain-fit a 3:4 box: the width may not exceed the stage, and the height may not
+                // either, so whichever limit binds first decides both.
+                val frameWidth = minOf(maxWidth, maxHeight * FRAME_ASPECT)
+                val frameHeight = frameWidth / FRAME_ASPECT
+
+                LaunchedEffect(coach, frameWidth, frameHeight, isFrontFacing) {
+                    coach.setPreviewGeometry(
+                        viewAspect = frameWidth / frameHeight,
+                        isFrontFacing = isFrontFacing,
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(frameWidth, frameHeight)
+                        .align(Alignment.Center)
+                        .clipToBounds()
+                        .pointerInput(coachState.mode, coachState.targetRect) {
+                            // A tap anywhere but inside the target is "I am done": it is the only
+                            // gesture on the picture, and it must not be swallowed by the preview.
+                            detectTapGestures { offset ->
+                                if (coachState.mode == CoachMode.OFF) return@detectTapGestures
+                                val target = coachState.targetRect
+                                val inside = target != null &&
+                                    offset.x >= target.left * size.width &&
+                                    offset.x <= target.right * size.width &&
+                                    offset.y >= target.top * size.height &&
+                                    offset.y <= target.bottom * size.height
+                                if (!inside) coach.exitGuidance()
+                            }
+                        },
+                ) {
+                    PreviewLayer(previewView = previewView, modifier = Modifier.fillMaxSize())
+
+                    ViewfinderOverlay(
+                        modifier = Modifier.fillMaxSize(),
+                        gridVisible = gridVisible,
+                        // The level sits over the middle of the picture, so it is only allowed
+                        // while the user is being coached - never at rest.
+                        levelVisible = guidanceActive,
+                        targetRect = coachState.targetRect,
+                        armed = coachState.armed,
+                    )
+
+                    if (flashAlpha > 0f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.White.copy(alpha = flashAlpha)),
+                        )
+                    }
+                }
+            }
+
+            // The spec's 12 dp padding between the photo frame's dead space and the hint row.
+            Spacer(modifier = Modifier.height(EdgePadding))
+
+            HintBand(
+                caption = coachState.instruction,
+                readout = zoomReadout,
+                guidanceActive = guidanceActive,
+                onScan = {
+                    if (guidanceActive) coach.exitGuidance() else coach.scan()
+                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                },
+            )
+
+            ShutterRow(
+                shutterEnabled = controlsEnabled && !capturing,
+                armed = coachState.armed,
+                canFlipLens = capabilities.canFlipLens,
+                flipEnabled = controlsEnabled,
+                libraryAvailable = onOpenLibrary != null,
+                onShutter = { runCapture() },
+                onFlipLens = {
+                    // A device with one lens keeps the current one; there is nothing to report,
+                    // because the preview simply does not change.
+                    scope.launch { session.switchLens() }
+                    isFrontFacing = !isFrontFacing
+                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                },
+                onOpenLibrary = onOpenLibrary,
+            )
+
+            Spacer(modifier = Modifier.height(RowGap))
+
+            ModeStrip(
+                guidanceActive = guidanceActive,
+                onPhoto = {
+                    if (guidanceActive) coach.exitGuidance()
+                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                },
+                onScan = {
+                    if (guidanceActive) coach.exitGuidance() else coach.scan()
+                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                },
+            )
+
+            Spacer(modifier = Modifier.height(EdgePadding))
         }
 
         when (state) {
@@ -388,362 +664,393 @@ private fun PreviewLayer(previewView: PreviewView, modifier: Modifier = Modifier
 }
 
 /**
- * Lens state on the left, aspect-ratio chips on the right.
+ * The top bar: aspect, flash, grid, timer - icons only, 48 dp targets, 24 dp glyphs.
  *
- * A Box rather than a Row with a weight: the chip row scrolls horizontally and would otherwise claim
- * the whole width, squeezing the flash toggle to nothing. A start padding keeps the two from
- * colliding when the chip row is wide.
+ * Four items is what the spec's top bar holds. The pro-controls glyph joins them only on a lens that
+ * can honour manual controls ([ViewfinderCapabilities.proAvailable]); hiding it entirely would
+ * strand the feature on the devices that have it, and the spec has no other slot for it.
  *
- * Each child is drawn only when the bound lens supports it, and the Box collapses to nothing when
- * none of them is supported - an empty top bar costs no space and draws no empty frame.
+ * The timer is drawn disabled rather than omitted: `CameraSession` has no timer, and a live-looking
+ * control that does nothing is the defect this rewrite is meant to remove. Its description says so,
+ * which is the precedent the old scan placeholder set.
  */
 @Composable
-private fun TopControlBar(
+private fun TopBar(
     capabilities: ViewfinderCapabilities,
     flashEnabled: Boolean,
-    onToggleFlash: () -> Unit,
+    gridVisible: Boolean,
     selectedAspect: ShotAspect?,
-    onSelectAspect: (ShotAspect) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .statusBarsPadding()
-            .padding(horizontal = Space.lg, vertical = Space.sm),
-    ) {
-        Column(
-            modifier = Modifier.align(Alignment.CenterStart),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(Space.sm),
-        ) {
-            if (capabilities.hasFlash) {
-                FlashToggle(
-                    flashEnabled = flashEnabled,
-                    onToggle = onToggleFlash,
-                )
-            }
-            if (capabilities.canZoom) {
-                ZoomReadout(
-                    label = capabilities.zoomLabel,
-                )
-            }
-        }
-        if (capabilities.showsAspectRatioChips) {
-            AspectChipRow(
-                options = capabilities.shotAspects,
-                selected = selectedAspect,
-                onSelect = onSelectAspect,
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(start = MinTouchTarget + Space.sm),
-            )
-        }
-    }
-}
-
-/**
- * Flash switch.
- *
- * Uses `toggleable` rather than `clickable` so the node reports itself as a switch with an on/off
- * state, which is what it is; TalkBack then announces "Flash, on" instead of an unlabelled button.
- * Only drawn when the bound lens actually has a flash unit - the caller checks
- * [ViewfinderCapabilities.hasFlash], so this composable never has to guess.
- */
-@Composable
-private fun FlashToggle(
-    flashEnabled: Boolean,
-    onToggle: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val description = if (flashEnabled) "Turn flash off" else "Turn flash on"
-    Box(
-        modifier = modifier
-            .size(MinTouchTarget)
-            .clip(CircleShape)
-            .background(SightlineColors.Surface.copy(alpha = ControlScrimAlpha))
-            .toggleable(
-                value = flashEnabled,
-                role = Role.Switch,
-                onValueChange = { onToggle() },
-            )
-            .semantics { contentDescription = description }
-            .padding(ControlGlyphInset),
-        contentAlignment = Alignment.Center,
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawBoltGlyph(
-                color = if (flashEnabled) SightlineColors.Amber else SightlineColors.TextPrimary,
-            )
-        }
-    }
-}
-
-/**
- * The lens's maximum zoom, as a readout rather than a control.
- *
- * Why not a button: `CameraSession` exposes no zoom setter, so a tappable zoom control here would be
- * a control that does nothing - the exact defect the scan slot exists to avoid. The capability is
- * still worth surfacing, because "this lens reaches 5x" is true and useful, so it is drawn as
- * unstyled text with no click role and no border. When the session grows a zoom setter this becomes
- * the control; until then it must not look like one.
- *
- * Drawn only when the lens reports a zoom range wider than 1x, and it says nothing at all when the
- * lens reported no range: [ViewfinderCapabilities.zoomLabel] is null in that case, and an empty
- * readout would be noise.
- */
-@Composable
-private fun ZoomReadout(
-    label: String?,
-    modifier: Modifier = Modifier,
-) {
-    if (label == null) return
-    val description = String.format(Locale.ROOT, "Lens zooms up to %s", label)
-    Text(
-        text = label,
-        style = MaterialTheme.typography.labelSmall,
-        color = SightlineColors.TextSecondary,
-        maxLines = 1,
-        modifier = modifier.semantics { contentDescription = description },
-    )
-}
-
-/**
- * One chip per shot shape the lens can actually deliver.
- *
- * The row scrolls horizontally so that a long label at a 2x font scale is reachable by swiping
- * instead of being clipped by the screen edge. An empty list never reaches this composable - the
- * caller checks [ViewfinderCapabilities.showsAspectRatioChips] - so an unknown sensor draws nothing
- * rather than a row with a made-up default in it.
- */
-@Composable
-private fun AspectChipRow(
-    options: List<ShotAspect>,
-    selected: ShotAspect?,
-    onSelect: (ShotAspect) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier = modifier.horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(Space.xs),
-    ) {
-        options.forEach { aspect ->
-            AspectChip(
-                aspect = aspect,
-                selected = aspect == selected,
-                onSelect = onSelect,
-            )
-        }
-    }
-}
-
-/**
- * A single shot-shape chip.
- *
- * Height is a minimum, never a maximum, so the chip grows with the font scale instead of clipping
- * its label. `selectable` is used because the chips are a single-choice group, which gives TalkBack
- * the "selected" state for free.
- */
-@Composable
-private fun AspectChip(
-    aspect: ShotAspect,
-    selected: Boolean,
-    onSelect: (ShotAspect) -> Unit,
-) {
-    val shape = RoundedCornerShape(Radius.pill)
-    val label = shotAspectLabel(aspect)
-    val description = String.format(Locale.ROOT, "Aspect ratio %s", label)
-    Box(
-        modifier = Modifier
-            .heightIn(min = MinTouchTarget)
-            .clip(shape)
-            .background(
-                if (selected) {
-                    SightlineColors.SurfaceHigh
-                } else {
-                    SightlineColors.Surface.copy(alpha = ControlScrimAlpha)
-                },
-            )
-            .border(
-                width = 1.dp,
-                color = if (selected) SightlineColors.Amber else SightlineColors.Hairline,
-                shape = shape,
-            )
-            .selectable(
-                selected = selected,
-                role = Role.RadioButton,
-                onClick = { onSelect(aspect) },
-            )
-            .semantics { contentDescription = description }
-            .padding(horizontal = Space.md),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = if (selected) SightlineColors.TextPrimary else SightlineColors.TextSecondary,
-            maxLines = 1,
-        )
-    }
-}
-
-/**
- * Shutter, pro entry point, lens flip and the reserved scan slot.
- *
- * The bar has no height constraint: it is exactly as tall as its tallest child plus insets, which is
- * what keeps it from clipping at large font scales and on short screens. The right-hand stack simply
- * gets shorter on a lens that offers fewer of those actions.
- */
-@Composable
-private fun BottomControlBar(
-    shutterEnabled: Boolean,
-    capabilities: ViewfinderCapabilities,
-    onShutter: () -> Unit,
-    onFlipLens: () -> Unit,
+    enabled: Boolean,
+    onToggleFlash: () -> Unit,
+    onToggleGrid: () -> Unit,
+    onCycleAspect: () -> Unit,
     onOpenProControls: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    Box(
+    Row(
         modifier = modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = Space.xl, vertical = Space.lg),
+            .height(TopBarHeight)
+            .padding(horizontal = EdgePadding),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        ShutterButton(
-            onClick = onShutter,
-            enabled = shutterEnabled,
-            modifier = Modifier.align(Alignment.Center),
-        )
-
-        Column(
-            modifier = Modifier.align(Alignment.CenterEnd),
-            verticalArrangement = Arrangement.spacedBy(Space.sm),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Space.xs),
         ) {
+            if (capabilities.showsAspectRatioChips) {
+                val aspectLabel = selectedAspect?.let(::shotAspectLabel)
+                ChromeIconButton(
+                    description = if (aspectLabel == null) {
+                        "Aspect ratio"
+                    } else {
+                        String.format(Locale.ROOT, "Aspect ratio %s", aspectLabel)
+                    },
+                    onClick = onCycleAspect,
+                    enabled = enabled,
+                ) { tint ->
+                    SightlineIcons.Aspect(tint = tint)
+                }
+            }
+
+            if (capabilities.hasFlash) {
+                ChromeIconButton(
+                    description = if (flashEnabled) "Turn flash off" else "Turn flash on",
+                    onClick = onToggleFlash,
+                    enabled = enabled,
+                    active = flashEnabled,
+                ) { tint ->
+                    if (flashEnabled) {
+                        SightlineIcons.FlashOn(tint = tint)
+                    } else {
+                        SightlineIcons.FlashOff(tint = tint)
+                    }
+                }
+            }
+
+            ChromeIconButton(
+                description = GridDescription,
+                onClick = onToggleGrid,
+                active = gridVisible,
+            ) { tint ->
+                SightlineIcons.Grid(tint = tint)
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Space.xs),
+        ) {
+            ChromeIconButton(
+                description = TimerDescription,
+                onClick = null,
+            ) { tint ->
+                SightlineIcons.Timer(tint = tint)
+            }
+
             if (capabilities.proAvailable) {
-                ProButton(
+                ChromeIconButton(
+                    description = if (onOpenProControls == null) {
+                        ProControlsPlaceholderDescription
+                    } else {
+                        ProControlsDescription
+                    },
                     onClick = onOpenProControls,
-                    enabled = shutterEnabled,
-                )
+                    enabled = enabled,
+                ) { tint ->
+                    SightlineIcons.Develop(tint = tint)
+                }
             }
-            if (capabilities.canFlipLens) {
-                FlipLensButton(
-                    onClick = onFlipLens,
-                    enabled = shutterEnabled,
-                )
-            }
-            ScanSlotButton()
         }
     }
 }
 
 /**
- * Entry point to the manual controls, drawn only for a lens that can honour them.
+ * The hint row and the sparkle, in the band the spec leaves between the photo and the shutter.
  *
- * Two separate reasons to be unavailable, and they are not the same thing:
- *  - the lens cannot drive any manual control ([ViewfinderCapabilities.proAvailable] is false), in
- *    which case the caller does not draw this at all - there is nothing behind the door;
- *  - the lens can, but the host has not wired a handler, in which case the button is drawn disabled
- *    and its description says "not available yet", following the scan slot's precedent. A button
- *    that looks live and silently swallows the tap is worse than one that admits it is inert.
+ * The row holds one of two things, never both: the zoom readout at rest, or the coach's single
+ * caption. The spec calls this "lens chips <-> guidance caption"; the chips are gone because they
+ * were text buttons, and a camera that says "2x" in 12 sp tabular figures says the same thing
+ * without pretending to be tappable.
+ *
+ * The crossfade is 150 ms and linear in feel because both states are static text: a longer fade
+ * reads as the app thinking, and a slide would move the caption sideways for no reason.
  */
 @Composable
-private fun ProButton(
-    onClick: (() -> Unit)?,
-    enabled: Boolean,
+private fun HintBand(
+    caption: String?,
+    readout: String?,
+    guidanceActive: Boolean,
+    onScan: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val active = enabled && onClick != null
-    val description = if (onClick == null) ProControlsPlaceholderDescription else ProControlsDescription
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(HintBandHeight)
+            .padding(horizontal = EdgePadding),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(HintRowHeight),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Crossfade(
+                targetState = caption,
+                animationSpec = tween(durationMillis = HintCrossfadeMs),
+                label = "hintCrossfade",
+            ) { text ->
+                if (text == null) {
+                    Text(
+                        text = readout.orEmpty(),
+                        style = ReadoutStyle,
+                        color = SightlineColors.TextSecondary,
+                        maxLines = 1,
+                    )
+                } else {
+                    Text(
+                        text = text,
+                        style = CaptionStyle,
+                        // Captions are white, never accent: the accent is an identity colour and at
+                        // 1.41:1 against a bright scene it cannot carry text.
+                        color = SightlineColors.TextPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+            }
+        }
+
+        ChromeIconButton(
+            description = if (guidanceActive) CancelScanDescription else ScanDescription,
+            onClick = onScan,
+            active = guidanceActive,
+        ) { tint ->
+            SightlineIcons.Scan(tint = tint)
+        }
+    }
+}
+
+/**
+ * The bottom row: library thumb, shutter, flip - fixed relative positions, because that is where a
+ * thumb lands and users arrive trained by the system camera.
+ *
+ * The shutter is [Shutter] from `core-ui`: 66 dp ring and disc inside an 88 dp touch target, with
+ * 3 dp of edge rejection so a grip on the ring does not fire, and the 90/180 ms press. `armed`
+ * turns on its 2 dp accent ring, which is the app's only "you are level" signal.
+ */
+@Composable
+private fun ShutterRow(
+    shutterEnabled: Boolean,
+    armed: Boolean,
+    canFlipLens: Boolean,
+    flipEnabled: Boolean,
+    libraryAvailable: Boolean,
+    onShutter: () -> Unit,
+    onFlipLens: () -> Unit,
+    onOpenLibrary: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(ShutterRowHeight)
+            .padding(horizontal = Space.xl),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            LibraryThumb(
+                available = libraryAvailable,
+                onClick = onOpenLibrary,
+            )
+        }
+
+        Shutter(
+            onCapture = onShutter,
+            enabled = shutterEnabled,
+            aligned = armed,
+        )
+
+        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+            if (canFlipLens) {
+                ChromeIconButton(
+                    description = FlipLensDescription,
+                    onClick = onFlipLens,
+                    enabled = flipEnabled,
+                ) { tint ->
+                    SightlineIcons.Flip(tint = tint)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The library thumb: a 40 dp tile in a 48 dp target.
+ *
+ * Drawn as a tile rather than as another round icon button because it is a thumbnail slot in every
+ * camera app the spec surveyed - the shape is what says "your last photo goes here", and it will
+ * hold one when the library is wired. Until then it carries the library glyph and says it is not
+ * available, rather than showing an empty hole.
+ */
+@Composable
+private fun LibraryThumb(
+    available: Boolean,
+    onClick: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(Radius.sm)
+    val description = if (available) LibraryDescription else LibraryUnavailableDescription
+    val tint = if (available) {
+        SightlineColors.OnChrome
+    } else {
+        SightlineColors.OnChrome.copy(alpha = SightlineTokens.AlphaIconDisabled)
+    }
     Box(
         modifier = modifier
             .size(MinTouchTarget)
             .clip(CircleShape)
-            .background(SightlineColors.Surface.copy(alpha = ControlScrimAlpha))
             .clickable(
-                enabled = active,
-                onClickLabel = ProControlsDescription,
+                enabled = available && onClick != null,
                 role = Role.Button,
+                onClickLabel = description,
                 onClick = { onClick?.invoke() },
             )
             .semantics {
                 contentDescription = description
-                if (!active) disabled()
+                if (!available || onClick == null) disabled()
             },
         contentAlignment = Alignment.Center,
     ) {
+        Box(
+            modifier = Modifier
+                .size(LibraryThumbSize)
+                .clip(shape)
+                .background(SightlineColors.SurfaceHigh)
+                .border(width = 1.dp, color = SightlineColors.Hairline, shape = shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            SightlineIcons.Library(tint = tint)
+        }
+    }
+}
+
+/**
+ * Photo · Scan, at 13 sp / 600, the active one in the accent.
+ *
+ * These are the only words in the viewfinder at rest, and they are labels rather than buttons in
+ * the sense the spec forbids: a mode strip is the one control a camera app names, and both entries
+ * describe a mode, not an action. "Scan" is also the second way into the product's core loop, so
+ * the sparkle is not the only discoverable path to it.
+ */
+@Composable
+private fun ModeStrip(
+    guidanceActive: Boolean,
+    onPhoto: () -> Unit,
+    onScan: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(ModeStripHeight),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ModeLabel(
+            label = PhotoModeDescription,
+            selected = !guidanceActive,
+            onClick = onPhoto,
+        )
+        Spacer(modifier = Modifier.width(Space.xl))
+        ModeLabel(
+            label = ScanModeDescription,
+            selected = guidanceActive,
+            onClick = onScan,
+        )
+    }
+}
+
+/** One mode label. `selectable` gives TalkBack the selected state for free. */
+@Composable
+private fun ModeLabel(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .height(ModeStripHeight)
+            .selectable(
+                selected = selected,
+                role = Role.Tab,
+                onClick = onClick,
+            )
+            .padding(horizontal = Space.sm),
+        contentAlignment = Alignment.Center,
+    ) {
         Text(
-            text = "PRO",
-            style = MaterialTheme.typography.labelSmall,
-            color = if (active) SightlineColors.TextPrimary else SightlineColors.TextDisabled,
+            text = label,
+            style = ModeLabelStyle,
+            color = if (selected) SightlineColors.Accent else SightlineColors.TextSecondary,
             maxLines = 1,
         )
     }
 }
 
 /**
- * Lens flip.
+ * One chrome control: a 48 dp target, the spec's 55% scrim, and a 24 dp Canvas glyph.
  *
- * Drawn as two opposed arrows rather than shipped as an icon, because the app carries no icon
- * dependency and a glyph we draw cannot be missing at runtime.
+ * WHY every control goes through this: the spec's icon rule is a single stroke weight in a single
+ * box, and the only way to keep it is to have one place that decides the box. A control that
+ * painted its own background would eventually paint a different alpha, and 55% is the measured
+ * minimum below which white on a blown highlight fails the contrast threshold.
+ *
+ * @param description the accessible name. Never empty: an unlabelled button is unusable with
+ *   TalkBack, and the glyph alone does not say what it does.
+ * @param onClick the action, or null for a control that exists but cannot act yet. A null handler
+ *   draws at 38% and reports itself disabled, rather than looking live and swallowing the tap.
+ * @param active true when the control's state is on: the accent is the only colour that means
+ *   "active" in this app.
  */
 @Composable
-private fun FlipLensButton(
-    onClick: () -> Unit,
-    enabled: Boolean,
+private fun ChromeIconButton(
+    description: String,
+    onClick: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    active: Boolean = false,
+    icon: @Composable (Color) -> Unit,
 ) {
-    Box(
-        modifier = modifier
-            .size(MinTouchTarget)
-            .clip(CircleShape)
-            .background(SightlineColors.Surface.copy(alpha = ControlScrimAlpha))
-            .clickable(
-                enabled = enabled,
-                onClickLabel = FlipLensDescription,
-                role = Role.Button,
-                onClick = onClick,
-            )
-            .semantics { contentDescription = FlipLensDescription }
-            .padding(ControlGlyphInset),
-        contentAlignment = Alignment.Center,
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawSwapGlyph(
-                color = if (enabled) SightlineColors.TextPrimary else SightlineColors.TextDisabled,
-            )
-        }
+    val actionable = enabled && onClick != null
+    val tint = when {
+        !actionable -> SightlineColors.OnChrome.copy(alpha = SightlineTokens.AlphaIconDisabled)
+        active -> SightlineColors.Accent
+        else -> SightlineColors.OnChrome
     }
-}
-
-/**
- * Reserved slot for the scan entry point, which arrives in P6.
- *
- * Deliberately inert: no click handler, `disabled()` semantics, and a description that says so. A
- * placeholder that looks tappable and then does nothing would be worse than one that announces it
- * is unavailable, and faking the behaviour here would leave P6 with two implementations to
- * reconcile.
- */
-@Composable
-private fun ScanSlotButton(modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
             .size(MinTouchTarget)
             .clip(CircleShape)
-            .background(SightlineColors.Surface.copy(alpha = ControlScrimAlpha))
+            .chromeScrim(CircleShape)
+            .clickable(
+                enabled = actionable,
+                role = Role.Button,
+                onClickLabel = description,
+                onClick = { onClick?.invoke() },
+            )
             .semantics {
-                contentDescription = ScanPlaceholderDescription
-                disabled()
-            }
-            .padding(ControlGlyphInset),
+                contentDescription = description
+                if (!actionable) disabled()
+            },
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawCornerBrackets(
-                color = SightlineColors.TextDisabled,
-                armLength = size.minDimension * 0.34f,
-                strokeWidth = 1.5.dp.toPx(),
-            )
-        }
+        icon(tint)
     }
 }
 
@@ -778,7 +1085,7 @@ private fun FailurePanel(
         Box(
             modifier = Modifier
                 .padding(top = Space.xs)
-                .heightIn(min = MinTouchTarget)
+                .height(MinTouchTarget)
                 .clip(RoundedCornerShape(Radius.pill))
                 .background(SightlineColors.SurfaceHigh)
                 .border(1.dp, SightlineColors.Hairline, RoundedCornerShape(Radius.pill))
@@ -788,7 +1095,7 @@ private fun FailurePanel(
                     onClick = onRetry,
                 )
                 .semantics { contentDescription = RetryDescription }
-                .padding(horizontal = Space.xl, vertical = Space.md),
+                .padding(horizontal = Space.xl),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -822,67 +1129,4 @@ private fun EdgeToEdgeEffect() {
             }
         }
     }
-}
-
-/** A lightning bolt, drawn inside the current canvas bounds. */
-private fun DrawScope.drawBoltGlyph(color: Color) {
-    val width = size.width
-    val height = size.height
-    val path = Path().apply {
-        moveTo(width * 0.58f, height * 0.02f)
-        lineTo(width * 0.18f, height * 0.56f)
-        lineTo(width * 0.45f, height * 0.56f)
-        lineTo(width * 0.40f, height * 0.98f)
-        lineTo(width * 0.82f, height * 0.42f)
-        lineTo(width * 0.54f, height * 0.42f)
-        close()
-    }
-    drawPath(path = path, color = color)
-}
-
-/** Two opposed arrows: the conventional "switch camera" glyph. */
-private fun DrawScope.drawSwapGlyph(color: Color) {
-    val stroke = 1.8.dp.toPx()
-    val headSize = size.minDimension * 0.20f
-    val left = size.width * 0.12f
-    val right = size.width * 0.88f
-    val upperY = size.height * 0.36f
-    val lowerY = size.height * 0.64f
-
-    drawLine(
-        color = color,
-        start = Offset(left, upperY),
-        end = Offset(right, upperY),
-        strokeWidth = stroke,
-        cap = StrokeCap.Round,
-    )
-    drawArrowHead(tipX = right, tipY = upperY, headSize = headSize, pointsRight = true, color = color)
-
-    drawLine(
-        color = color,
-        start = Offset(right, lowerY),
-        end = Offset(left, lowerY),
-        strokeWidth = stroke,
-        cap = StrokeCap.Round,
-    )
-    drawArrowHead(tipX = left, tipY = lowerY, headSize = headSize, pointsRight = false, color = color)
-}
-
-/** Solid triangular arrow head whose tip sits at ([tipX], [tipY]). */
-private fun DrawScope.drawArrowHead(
-    tipX: Float,
-    tipY: Float,
-    headSize: Float,
-    pointsRight: Boolean,
-    color: Color,
-) {
-    val backX = if (pointsRight) tipX - headSize else tipX + headSize
-    val halfHeight = headSize * 0.5f
-    val path = Path().apply {
-        moveTo(tipX, tipY)
-        lineTo(backX, tipY - halfHeight)
-        lineTo(backX, tipY + halfHeight)
-        close()
-    }
-    drawPath(path = path, color = color)
 }

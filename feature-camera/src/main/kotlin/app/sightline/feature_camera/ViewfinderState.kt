@@ -2,6 +2,8 @@ package app.sightline.feature_camera
 
 import app.sightline.camera.aspect.ShotAspect
 import app.sightline.camera.capabilities.CameraCapabilities
+import app.sightline.coach.CoachMode
+import app.sightline.coach.detect.DetectRect
 import java.util.Locale
 import kotlin.math.round
 
@@ -247,4 +249,63 @@ fun viewfinderCapabilitiesOf(report: CameraCapabilities?): ViewfinderCapabilitie
         canZoom = report.canZoom,
         maxZoomRatio = report.maxZoomRatio,
     )
+}
+
+
+/**
+ * Everything the viewfinder draws about the coach, in one value.
+ *
+ * WHY a single state object rather than four separate ones: the bracket, the
+ * caption and the shutter's accent ring have to describe the SAME instant. When
+ * they were separate values a recomposition could paint "Ready" beside a grey
+ * ring, or a yellow bracket beside a caption from the previous target, and both
+ * are lies about what the app is asking the user to do. Deriving all of them
+ * from one snapshot makes that impossible.
+ *
+ * [targetRect] is in normalised SCREEN space (origin top-left of the preview
+ * box, `0..1` on both axes), already rotated, mirrored and clamped by
+ * `AnalysisBridge.toScreenRect`, so the overlay multiplies it by its own size and
+ * draws. No composable in the app applies `FrameMapper` itself.
+ *
+ * Pure Kotlin on purpose: this type is asserted on in a JVM test and carries no
+ * Compose state, no Context and no camera object - it is the boundary between
+ * the coach (which owns the decision) and the overlay (which only draws).
+ *
+ * @property mode what the coach is doing; [CoachMode.OFF] means no guidance.
+ * @property targetRect the aesthetic box to bracket, or null when there is
+ *   nothing to draw.
+ * @property instruction the single caption, already phrased as phone motion, or
+ *   null when no instruction is on screen.
+ * @property armed true when the framing is inside every tolerance, i.e. the
+ *   shutter is about to fire on its own.
+ * @property zoomRatio the zoom the lens is being driven to, `1f` being the
+ *   widest lens in use.
+ */
+data class CoachUiState(
+    val mode: CoachMode,
+    val targetRect: DetectRect?,
+    val instruction: String?,
+    val armed: Boolean,
+    val zoomRatio: Float,
+) {
+
+    /**
+     * True while the user is being coached, i.e. whenever there is something to
+     * show. [CoachMode.WATCHING] is not active: the target is up but the app has
+     * nothing to say yet, and the mode strip should still read Photo.
+     */
+    val isGuiding: Boolean
+        get() = mode == CoachMode.GUIDING || mode == CoachMode.ARMED || mode == CoachMode.CAPTURING
+
+    companion object {
+
+        /** Nothing scanned, nothing drawn, nothing armed. */
+        val Idle: CoachUiState = CoachUiState(
+            mode = CoachMode.OFF,
+            targetRect = null,
+            instruction = null,
+            armed = false,
+            zoomRatio = 1f,
+        )
+    }
 }
