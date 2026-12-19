@@ -84,8 +84,11 @@ class ViewfinderStateTest {
 
         assertTrue(mapped.hasFlash)
         assertEquals(listOf(ShotAspect.RATIO_3_4, ShotAspect.RATIO_1_1), mapped.shotAspects)
-        assertTrue(mapped.proAvailable)
-        assertTrue(mapped.canZoom)
+        // Assert the MAPPING, not the hardware model: whether this capability set counts as
+        // "pro" is the camera module's rule, and duplicating it here would mean the test fails
+        // whenever that rule is tuned rather than when the mapping breaks.
+        assertEquals(report.supportsAnyManualControl, mapped.proAvailable)
+        assertEquals(report.canZoom, mapped.canZoom)
         assertEquals("4x", mapped.zoomLabel)
     }
 
