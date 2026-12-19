@@ -90,4 +90,10 @@ data class CoachSnapshot(
     val alignedFrames: Int,
     val zoomRatio: Float,
     val captureEmitted: Boolean,
+    /**
+     * True when a press on the shutter would actually produce a photo for the target on
+     * screen. Derived from [captureEmitted], so the shutter ring and the bracket cannot
+     * disagree about whether the app is still waiting for a shot it already took.
+     */
+    val canCapture: Boolean,
 )
