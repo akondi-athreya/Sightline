@@ -9,6 +9,7 @@ import app.sightline.coach.CoachController
 import app.sightline.coach.CoachFrame
 import app.sightline.coach.CoachMode
 import app.sightline.coach.detect.DetectRect
+import app.sightline.coach.SubjectDetector
 import app.sightline.coach.detect.MediaPipeSubjectDetector
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -23,27 +24,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-
-/**
- * Finds the subject in a frame, in normalised FRAME coordinates.
- *
- * WHY this is declared here rather than taken from `:coach`: the detector is a
- * perception concern (ML Kit today, a TFLite model tomorrow) and the coach
- * module is deliberately pure Kotlin with no Android dependency, so it cannot
- * own one. Declaring the seam in the camera module is what lets the loop be
- * wired and tested before the model exists, and lets the implementation be
- * swapped without touching a single rule in [CoachController].
- */
-fun interface SubjectDetector {
-
-    /**
-     * @param frame the frame to look at.
-     * @return the subject box in normalised frame coordinates, or null when
-     *   nothing was found - which the coach treats as "the subject is not here"
-     *   and answers by coasting on its tracker before giving up.
-     */
-    fun detect(frame: CoachFrame): DetectRect?
-}
 
 /**
  * STUB detector: claims the centre 30% of the frame is the subject, always.
