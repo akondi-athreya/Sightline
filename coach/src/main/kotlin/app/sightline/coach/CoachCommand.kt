@@ -19,9 +19,12 @@ import app.sightline.coach.guidance.GuidanceVerb
  * is NOT idempotent - see the exactly-once rule on [CoachController].
  *
  * Note on [Capture], [ClearGuidance] and [HapticTick]: they are declared as
- * plain `object`s rather than `data object`s so the file compiles on any Kotlin
- * 1.6+ toolchain this module might be pinned to. They carry no payload, so
- * identity equality is the correct equality for them.
+ * `data object`s. They carry no payload, so identity equality is the correct
+ * equality for them, and `data object` gives exactly that while also generating
+ * a readable `toString` (`Capture`) instead of `Capture@1b6d3586`. WHY it is safe
+ * to use the modifier here: `data object` is a Kotlin 1.9 language feature and
+ * this module is built with Kotlin 2.5.0, so there is no toolchain to pin around
+ * and no reason to keep the older plain `object` spelling.
  */
 sealed interface CoachCommand {
 
@@ -71,7 +74,7 @@ sealed interface CoachCommand {
      * visible bug this controller can have. See the exactly-once rule on
      * [CoachController].
      */
-    object Capture : CoachCommand
+    data object Capture : CoachCommand
 
     /**
      * Remove the caption and stop coaching, without removing the target box.
@@ -79,7 +82,7 @@ sealed interface CoachCommand {
      * Emitted when the subject is lost, so the user is not left staring at an
      * instruction that describes a subject the app can no longer see.
      */
-    object ClearGuidance : CoachCommand
+    data object ClearGuidance : CoachCommand
 
     /**
      * One short haptic tap, fired when the framing locks (entering
@@ -89,5 +92,5 @@ sealed interface CoachCommand {
      * looking at the scene, not necessarily at the screen, so the confirmation
      * has to be felt. It fires once per alignment, not once per frame.
      */
-    object HapticTick : CoachCommand
+    data object HapticTick : CoachCommand
 }

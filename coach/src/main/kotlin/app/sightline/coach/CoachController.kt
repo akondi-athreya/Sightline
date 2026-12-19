@@ -1,6 +1,5 @@
 package app.sightline.coach
 
-import app.sightline.coach.analysis.AnalysisFrame
 import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.detect.FrameMapper
 import app.sightline.coach.guidance.GuidanceFrame
@@ -8,6 +7,8 @@ import app.sightline.coach.guidance.GuidanceSolver
 import app.sightline.coach.guidance.GuidanceVerb
 import app.sightline.coach.guidance.NormRect
 import app.sightline.coach.score.FrameScorer
+import app.sightline.coach.score.NormRect as ScoreNormRect
+import app.sightline.coach.score.SceneFeatures
 import app.sightline.coach.track.TargetTracker
 import app.sightline.coach.track.TrackRect
 
@@ -107,13 +108,38 @@ import app.sightline.coach.track.TrackRect
  * controller's whole notion of time is the frame timestamp, so a repeated
  * timestamp is a repeated instant and must not be counted twice.
  *
- * ## Assumptions about [AnalysisFrame]
+ * ## What the controller reads from a frame
  *
  * The controller reads exactly two things from the frame: its
- * [AnalysisFrame.features] (the scene, used by [scan]) and its
- * [AnalysisFrame.timestampMs] (its only clock). Roll and clip fractions are
- * taken from the same [SceneFeatures] the target was chosen from, so the
- * instruction and the target always describe one measurement of one frame.
+ * [CoachFrame.timestampMs] (its only clock) and its [CoachFrame.luma] (which it
+ * turns into the clip fractions of a [SceneFeatures]). It never sees a
+ * [SceneFeatures] supplied from outside: it BUILDS one per frame, from the frame
+ * and the detection, because the coach module cannot depend on the camera module
+ * that used to assemble one. See [sceneFeatures] for how, and for the one pass
+ * over the buffer that feeds both fractions.
+ *
+ * Roll and clip fractions are taken from the same [SceneFeatures] the target was
+ * chosen from, so the instruction and the target always describe one measurement
+ * of one frame.
+ *
+ * ### Known gaps in the built scene, stated rather than papered over
+ *
+ * - **[SceneFeatures.horizonDegrees] is always `0f`.** The real horizon comes
+ *   from a sensor-fusion estimate that lives in the camera module and is not
+ *   wired to this boundary yet. A constant zero means the solver's
+ *   LEVEL_HORIZON verb can never fire: the coach will not tell the user to level
+ *   a tilted horizon. That is a missing feature, not a silent wrong answer - a
+ *   fabricated roll reading would instead tilt the advice the wrong way, which
+ *   is worse than silence.
+ * - **[SceneFeatures.saliencyCentroid] is always null**, so [FrameScorer] has
+ *   only the detector's subject box to work with and will refuse to invent a
+ *   frame for a scene the detector missed.
+ * - **[SceneFeatures.faceBounds] is always empty**, so the scorer's headroom
+ *   term falls back to the top of the subject box rather than the top of the
+ *   head.
+ *
+ * None of the three affects the framing, zoom or capture rules; they narrow what
+ * the scorer and the solver can notice.
  *
  * Not thread safe: drive it from the analysis thread, and hand the returned
  * command list to the main thread.
@@ -186,8 +212,21 @@ class CoachController(
     /** Timestamp of the last frame actually processed, for the duplicate guard. */
     private var lastTimestampMs: Long? = null
 
-    /** The most recent frame, kept so [scan] can score it. */
-    private var latestFrame: AnalysisFrame? = null
+    /**
+     * The [SceneFeatures] built from the most recent frame and the detection
+     * that arrived with it, kept so [scan] can score the scene the user was
+     * looking at a moment ago without rebuilding (and re-scanning the buffer
+     * for) it.
+     *
+     * This, and not the frame, is what is remembered: every rule below reads
+     * the scene, and the only reason to hold the frame itself would be to
+     * re-derive something the scene already records. Exposed `internal` so a
+     * unit test can pin the built scene (in particular the clip fractions) to
+     * the buffer it was built from; it is not part of the presenter's contract -
+     * the presenter reads [snapshot].
+     */
+    internal var lastSceneFeatures: SceneFeatures? = null
+        private set
 
     /**
      * The user tapped the sparkle: score the current scene and pick the target.
@@ -208,9 +247,12 @@ class CoachController(
         // onCaptureFinished().
         if (mode == CoachMode.CAPTURING) return null
 
-        val frame = latestFrame ?: return null
-        val scored = FrameScorer.best(frame.features) ?: return null
-        val crop = scored.winnerCrop
+        val features = lastSceneFeatures ?: return null
+        val scored = FrameScorer.best(features) ?: return null
+        // The scorer's rect is the one score-owned box in this class; it is
+        // converted to the guidance-owned rect here, at the boundary, and every
+        // line after this one is in guidance space.
+        val crop = scoreToGuidance(scored.winnerCrop)
         if (!crop.isValid()) return null
 
         val screen = mapToScreen(crop) ?: return null
@@ -237,17 +279,23 @@ class CoachController(
      * Feeds one analysis frame and returns everything the presenter should do
      * with it, in order.
      *
-     * @param frame the analysis frame, carrying the scene features and the
-     *   timestamp that is this controller's only clock.
+     * @param frame the frame, carrying the pixels the scene is measured from
+     *   and the timestamp that is this controller's only clock.
      * @param detection the subject box the [SubjectDetector] found in this
      *   frame, in normalised frame coordinates, or null when it found nothing.
      * @return the commands to execute, possibly empty. Never null.
      */
-    fun onFrame(frame: AnalysisFrame, detection: DetectRect?): List<CoachCommand> {
-        // The frame is remembered even while OFF: the analyser runs before the
-        // user taps the sparkle, and scan() has to be able to score the scene it
-        // was looking at a moment ago.
-        latestFrame = frame
+    fun onFrame(frame: CoachFrame, detection: DetectRect?): List<CoachCommand> {
+        // The scene measured from this frame is remembered even while OFF: the
+        // analyser runs before the user taps the sparkle, and scan() has to be
+        // able to score the scene it was looking at a moment ago.
+        //
+        // Built exactly once, here, and reused by every rule below and by the
+        // next scan(): the histogram is a full pass over the buffer, so running
+        // it again for the solver or for scan would double the per-frame cost of
+        // the loop for an identical answer.
+        val features = sceneFeatures(frame, detection)
+        lastSceneFeatures = features
 
         // Nothing is coached while the sparkle has not been tapped, and nothing
         // is coached while a capture is in flight - the latter is what stops a
@@ -287,9 +335,9 @@ class CoachController(
             GuidanceFrame(
                 subject = subject,
                 target = target,
-                rollDegrees = frame.features.horizonDegrees,
-                clippedHighlights = frame.features.clippedHighlights,
-                clippedShadows = frame.features.clippedShadows,
+                rollDegrees = features.horizonDegrees,
+                clippedHighlights = features.clippedHighlights,
+                clippedShadows = features.clippedShadows,
                 timestampMs = frame.timestampMs,
             )
         )
@@ -425,7 +473,7 @@ class CoachController(
         currentZoom = config.initialZoom
         lastTimestampMs = null
         frameClockMs = 0L
-        latestFrame = null
+        lastSceneFeatures = null
         tracker.reset()
         solver.reset()
     }
@@ -600,7 +648,150 @@ class CoachController(
         GuidanceVerb.SUBJECT_LOST -> "Point the camera back at your subject"
     }
 
+    /**
+     * Builds the [SceneFeatures] the scorer and the solver read, from one frame
+     * and the detection that arrived with it.
+     *
+     * WHY the controller builds this instead of receiving it: the coach module
+     * cannot see the camera module's `AnalysisFrame` (see [CoachFrame]), and the
+     * analyser that used to assemble a `SceneFeatures` lived on the far side of
+     * that boundary. The frame plus the detection is everything the record
+     * needs, so the record is assembled on the side that owns it.
+     *
+     * WHAT is filled in and what is not is documented on the class: the clip
+     * fractions are measured here, the subject box comes from the detector, and
+     * the horizon, saliency and faces are known gaps left at their neutral
+     * values rather than invented.
+     *
+     * The buffer is scanned exactly once per frame (see [ClipFractions]), and
+     * the resulting record is cached in [lastSceneFeatures] so [scan] and every
+     * rule in [onFrame] share one measurement of one frame rather than
+     * re-deriving it.
+     *
+     * @param frame the frame to measure.
+     * @param detection the subject box in normalised frame coordinates, or null.
+     * @return the scene, never null.
+     */
+    private fun sceneFeatures(frame: CoachFrame, detection: DetectRect?): SceneFeatures {
+        val clips = clipFractions(frame.luma)
+        return SceneFeatures(
+            // A detection that is not even a rectangle is treated as "nothing
+            // detected": the scorer would only reject it later, and handing it a
+            // degenerate subject would make hasSubject false anyway.
+            subjectBounds = detection
+                ?.takeIf { it.hasFiniteCoordinates() && it.width > 0f && it.height > 0f }
+                ?.let { ScoreNormRect(it.left, it.top, it.right, it.bottom) },
+            saliencyCentroid = null,
+            horizonDegrees = 0f,
+            clippedHighlights = clips.highlights,
+            clippedShadows = clips.shadows,
+            faceBounds = emptyList(),
+            frameAspect = if (frame.height > 0) {
+                frame.width.toFloat() / frame.height
+            } else {
+                SceneFeatures.DEFAULT_FRAME_ASPECT
+            },
+        )
+    }
+
+    /**
+     * The two clip fractions of one luma buffer, in ONE pass.
+     *
+     * WHY one function and one pass for two numbers: the camera module has a
+     * `LumaHistogram` that computes both, but the coach module cannot import it
+     * (it lives behind the same module boundary as `AnalysisFrame`), and a
+     * second full pass over a 640x480 buffer per frame just to count the other
+     * tail would double the cost of the cheapest part of the loop for an answer
+     * already in hand.
+     *
+     * The thresholds are the camera module's: a pixel counts as a clipped
+     * highlight above [HIGHLIGHT_CLIP_LEVEL] and a clipped shadow below
+     * [SHADOW_CLIP_LEVEL]. **The camera module computes the same two numbers, for
+     * the same frame, for the solver's use; if these ever diverge it is a bug**,
+     * and the coach would then be describing one exposure while the rest of the
+     * pipeline acted on another.
+     *
+     * The bytes are read as unsigned (`and 0xFF`) because a Kotlin `Byte` is
+     * signed and `255` would otherwise read back as `-1`, i.e. every white pixel
+     * would count as a shadow.
+     *
+     * @param luma the tightly packed Y plane.
+     * @return both fractions in `0f..1f`; `0f` for both on an empty buffer.
+     */
+    private fun clipFractions(luma: ByteArray): ClipFractions {
+        if (luma.isEmpty()) return ClipFractions(highlights = 0f, shadows = 0f)
+        var highlights = 0
+        var shadows = 0
+        for (byte in luma) {
+            val value = byte.toInt() and 0xFF
+            if (value > HIGHLIGHT_CLIP_LEVEL) {
+                highlights++
+            } else if (value < SHADOW_CLIP_LEVEL) {
+                shadows++
+            }
+        }
+        val total = luma.size.toFloat()
+        return ClipFractions(highlights = highlights / total, shadows = shadows / total)
+    }
+
+    /**
+     * The only place the two `NormRect` classes meet.
+     *
+     * `app.sightline.coach.score.NormRect` and
+     * `app.sightline.coach.guidance.NormRect` are two separate classes with the
+     * same four fields, and that duplication is deliberate rather than an
+     * oversight: the scorer and the guidance solver are separate module
+     * boundaries, each owns the rect it publishes, and neither is allowed to
+     * make the other recompile. Collapsing them into one shared type would put a
+     * compile-time edge between the two subsystems that today only meet inside
+     * this controller - the scorer would start depending on the guidance module
+     * (or vice versa) the moment one of them needed a method the other lacked.
+     *
+     * So the conversion is a field-for-field copy, with no arithmetic, no
+     * clamping and no re-derivation, and it lives here because this class is the
+     * only thing that holds both: the scorer's crop comes in through [scan] and
+     * every line after it is in guidance space. If a third rect type ever
+     * appears, this function is where it is bridged, not scattered through the
+     * rules.
+     *
+     * @param rect a rect in the scorer's coordinate space.
+     * @return the same rectangle in the solver's coordinate space.
+     */
+    private fun scoreToGuidance(rect: ScoreNormRect): NormRect = NormRect(
+        left = rect.left,
+        top = rect.top,
+        right = rect.right,
+        bottom = rect.bottom,
+    )
+
+    /**
+     * The two clip fractions of a frame, kept together because they are measured
+     * together in one pass over the buffer.
+     *
+     * @property highlights fraction of pixels blown to pure white, `0f..1f`.
+     * @property shadows fraction of pixels crushed to pure black, `0f..1f`.
+     */
+    private class ClipFractions(val highlights: Float, val shadows: Float)
+
     private companion object {
+        /**
+         * Luma value above which a pixel counts as a clipped highlight.
+         *
+         * Matches the camera module's `LumaHistogram`: the top five of the 256
+         * levels are treated as unrecoverable, because a pixel that far up the
+         * curve has lost its channel detail to the sensor's ceiling.
+         */
+        const val HIGHLIGHT_CLIP_LEVEL = 250
+
+        /**
+         * Luma value below which a pixel counts as a clipped shadow.
+         *
+         * Matches the camera module's `LumaHistogram`: the bottom five levels
+         * are crush, where the read noise floor sits and nothing recoverable is
+         * left.
+         */
+        const val SHADOW_CLIP_LEVEL = 5
+
         /**
          * Lower bound of the per-command zoom factor.
          *

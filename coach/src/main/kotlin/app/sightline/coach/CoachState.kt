@@ -13,8 +13,8 @@ import app.sightline.coach.guidance.GuidanceVerb
  *
  * - [OFF] - analysis is running but nothing is shown. The default. The analyser
  *   still needs frames here (the user is framing the shot before they tap), so
- *   [CoachController.onFrame] keeps the latest frame for [CoachController.scan]
- *   while returning no commands.
+ *   [CoachController.onFrame] keeps the scene measured from the latest frame for
+ *   [CoachController.scan] while returning no commands.
  * - [WATCHING] - the user tapped the sparkle, one scan happened and a target
  *   rect exists. The yellow box is on screen; the app is waiting to find a
  *   subject to put in it.

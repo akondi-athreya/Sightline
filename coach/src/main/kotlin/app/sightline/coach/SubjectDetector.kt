@@ -1,6 +1,5 @@
 package app.sightline.coach
 
-import app.sightline.coach.analysis.AnalysisFrame
 import app.sightline.coach.detect.DetectRect
 
 /**
@@ -12,6 +11,13 @@ import app.sightline.coach.detect.DetectRect
  * decides depends only on the rectangle this returns, so the rectangle is the
  * whole contract - the controller never asks how it was produced, never asks for
  * a confidence, and never holds the detector alive.
+ *
+ * The frame it is handed is the coach's own [CoachFrame], not the camera
+ * module's `AnalysisFrame`: the coach module is pure Kotlin and must not depend
+ * on the Android camera module (see [CoachFrame] for the boundary and the
+ * one-line mapping the camera module performs). A detector therefore sees the
+ * same pixels the coach measures its exposure from, without either side owning
+ * the other's type.
  *
  * The contract for an implementation:
  *
@@ -33,50 +39,17 @@ import app.sightline.coach.detect.DetectRect
  *   the scanned target box is in, so the two can be compared directly. It is
  *   NOT screen space; the controller does the sensor-to-screen mapping itself
  *   when it needs to draw something.
+ * - **Read-only buffer.** [CoachFrame.luma] is borrowed, not owned. Read it,
+ *   never write to it.
  */
 fun interface SubjectDetector {
 
     /**
      * Finds the subject in [frame], or returns null when there is none.
      *
-     * @param frame the analysis frame the detector should look at. The same
-     *   object the coach was given for this frame.
+     * @param frame the frame the detector should look at. The same object the
+     *   coach was given for this frame.
      * @return the subject box in normalised frame coordinates, or null.
      */
-    fun detect(frame: AnalysisFrame): DetectRect?
-}
-
-/**
- * A [SubjectDetector] that returns whatever the test tells it to.
- *
- * WHY it lives in main sources rather than in the test file: the same double is
- * useful to the presenter while the ML Kit detector is still being written
- * (point the app at a fixed box and prove the whole loop - scan, guide, zoom,
- * capture - before any model exists), and a test double that only exists inside
- * one test class gets copied into the next one. It is pure Kotlin and adds no
- * dependency.
- *
- * Not thread safe, like the detector contract it stands in for: set [rect]
- * before feeding the frame.
- *
- * @param rect the rectangle [detect] returns. Assign a new value at any time;
- *   null means "no subject this frame".
- */
-class FakeDetector(
-    var rect: DetectRect? = null,
-) : SubjectDetector {
-
-    /** The last frame [detect] was called with, for assertions. */
-    var lastFrame: AnalysisFrame? = null
-        private set
-
-    /** How many times [detect] has been called. */
-    var callCount: Int = 0
-        private set
-
-    override fun detect(frame: AnalysisFrame): DetectRect? {
-        lastFrame = frame
-        callCount++
-        return rect
-    }
+    fun detect(frame: CoachFrame): DetectRect?
 }

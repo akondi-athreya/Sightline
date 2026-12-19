@@ -1,11 +1,10 @@
 package app.sightline.coach
 
-import app.sightline.coach.analysis.AnalysisFrame
 import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.detect.FrameMapper
 import app.sightline.coach.guidance.GuidanceVerb
-import app.sightline.coach.guidance.NormRect
 import app.sightline.coach.score.FrameScorer
+import app.sightline.coach.score.NormRect
 import app.sightline.coach.score.SceneFeatures
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -27,6 +26,15 @@ import org.junit.Test
  * - Frames advance by [FRAME_MS] (33 ms, i.e. 30 fps) so the solver's 250 ms
  *   persistence gate and the controller's frame-counted dwell both advance the
  *   way they would on a device.
+ * - Frames are [FRAME_WIDTH] x [FRAME_HEIGHT] and flat mid-grey, i.e. an
+ *   unclipped exposure. The controller builds its own [SceneFeatures] from that
+ *   buffer, so a frame with nothing clipped is what makes the built scene equal
+ *   to [scene] - and therefore what makes [targetRect] the box the controller
+ *   actually scans. The clip tests deliberately break that: they are the only
+ *   tests that care about the buffer's contents.
+ * - The detection is passed in alongside the frame, exactly as the analyser will
+ *   pass it, because the coach-owned [CoachFrame] carries pixels and metadata
+ *   only - it has no `features` field to read a subject out of.
  * - The "aligned" detection is the scanned target box itself, so a subject
  *   exactly inside the target is by construction perfectly framed.
  * - Commands are counted with `filter { it is ... }`, never by index, so a test
@@ -45,7 +53,7 @@ class CoachControllerTest {
         var ts = 0L
 
         // Analysis runs before the user taps the sparkle: nothing is shown.
-        assertTrue(controller.onFrame(frame(ts), null).isEmpty())
+        assertTrue(controller.onFrame(frame(ts), subjectDetection()).isEmpty())
         assertEquals(CoachMode.OFF, controller.mode)
 
         // 1. Scan: the yellow box appears, in screen coordinates.
@@ -101,7 +109,7 @@ class CoachControllerTest {
         val controller = CoachController()
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         // The presenter finishes each capture as soon as it is emitted, which is
@@ -127,7 +135,7 @@ class CoachControllerTest {
         val controller = CoachController(CoachConfig(enableAutoCapture = false))
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         val alignedDetection = asDetectRect(target)
@@ -154,7 +162,7 @@ class CoachControllerTest {
         val controller = CoachController(CoachConfig(enableAutoZoom = false))
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         // A subject four times too small: the zoom would certainly fire if it
@@ -177,7 +185,7 @@ class CoachControllerTest {
         val controller = CoachController(config)
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         // A subject permanently 1.6x too small: the ratio never improves, so the
@@ -228,7 +236,7 @@ class CoachControllerTest {
         val controller = CoachController()
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         // Simulated lens: the subject grows exactly as much as the zoom asks it
@@ -279,7 +287,7 @@ class CoachControllerTest {
         val controller = CoachController(config)
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         val slightlySmall = scaledAbout(target, 1f / 1.2f)
@@ -315,7 +323,7 @@ class CoachControllerTest {
         val controller = CoachController()
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         val offTarget = asDetectRect(offsetBy(target, 0.10f, 0f))
@@ -347,7 +355,7 @@ class CoachControllerTest {
         val controller = CoachController()
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         ts += FRAME_MS
@@ -375,7 +383,7 @@ class CoachControllerTest {
         val controller = CoachController()
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         val alignedDetection = asDetectRect(target)
@@ -400,7 +408,7 @@ class CoachControllerTest {
         val controller = CoachController()
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         // Twelve frames with the subject in the same wrong place: one caption.
@@ -440,7 +448,7 @@ class CoachControllerTest {
         val controller = CoachController()
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         val offTarget = asDetectRect(offsetBy(target, 0.10f, 0f))
@@ -459,7 +467,7 @@ class CoachControllerTest {
         val controller = CoachController()
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         val alignedDetection = asDetectRect(target)
@@ -499,7 +507,7 @@ class CoachControllerTest {
         val controller = CoachController()
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
         ts += FRAME_MS
         controller.onFrame(frame(ts), asDetectRect(offsetBy(target, 0.10f, 0f)))
@@ -526,14 +534,10 @@ class CoachControllerTest {
     @Test
     fun scan_returnsNullWhenThereIsNothingToFrame() {
         val controller = CoachController()
-        val emptyScene = SceneFeatures(
-            subjectBounds = null,
-            saliencyCentroid = null,
-            horizonDegrees = 0f,
-            clippedHighlights = 0f,
-            clippedShadows = 0f,
-        )
-        controller.onFrame(AnalysisFrame(features = emptyScene, timestampMs = 0L), null)
+        // A perfectly ordinary frame, but the detector found nothing in it: the
+        // built scene has neither a subject nor a saliency box, which is the one
+        // condition under which the scorer refuses to invent a frame.
+        controller.onFrame(frame(0L), null)
 
         assertNull("nothing to frame means no target, not an invented one", controller.scan())
         assertEquals("a failed scan must not change the mode", CoachMode.OFF, controller.mode)
@@ -549,7 +553,7 @@ class CoachControllerTest {
             viewAspect = 3f / 4f,
         )
         val controller = CoachController(config)
-        controller.onFrame(frame(0L), null)
+        controller.onFrame(frame(0L), subjectDetection())
         val shown = requireNotNull(controller.scan())
 
         val expected = FrameMapper.sensorToScreen(
@@ -573,7 +577,7 @@ class CoachControllerTest {
         val controller = CoachController()
         val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), null)
+        controller.onFrame(frame(ts), subjectDetection())
         controller.scan()
 
         // Far below CoachConfig.minSubjectAreaFraction: a detector artefact.
@@ -603,6 +607,81 @@ class CoachControllerTest {
     }
 
     // ------------------------------------------------------------------
+    // The frame boundary: the scene the controller builds itself
+    // ------------------------------------------------------------------
+
+    @Test
+    fun builtScene_isTheSceneTheTargetWasScannedFrom() {
+        // The controller no longer receives a SceneFeatures; it builds one. This
+        // pins every field of the built record, so a field that silently changes
+        // meaning (or a clip fraction that starts counting the wrong tail) fails
+        // here rather than as a subtly wrong target box.
+        val controller = CoachController()
+        controller.onFrame(frame(0L), subjectDetection())
+
+        val built = requireNotNull(controller.lastSceneFeatures)
+        assertEquals(NormRect(0.30f, 0.30f, 0.70f, 0.70f), built.subjectBounds)
+        assertNull("saliency is not wired to this boundary yet", built.saliencyCentroid)
+        assertEquals("no horizon sensor is wired yet", 0f, built.horizonDegrees, 0f)
+        assertEquals(0f, built.clippedHighlights, 0f)
+        assertEquals(0f, built.clippedShadows, 0f)
+        assertTrue("no face detector is wired yet", built.faceBounds.isEmpty())
+        assertEquals(FRAME_ASPECT, built.frameAspect, 0f)
+        assertEquals("the built scene must be the one the scan used", scene(), built)
+    }
+
+    @Test
+    fun blownWhiteFrame_reportsFullyClippedHighlights() {
+        // All 255: every pixel is above the camera module's highlight threshold,
+        // so the fraction must be exactly 1.0. This is what proves the inline
+        // histogram agrees with LumaHistogram on the top tail - including that
+        // the bytes are read UNSIGNED, because a signed read would turn every
+        // white pixel into a shadow instead.
+        val controller = CoachController()
+        controller.onFrame(frameWithLuma(WHITE), subjectDetection())
+
+        val built = requireNotNull(controller.lastSceneFeatures)
+        assertEquals(1.0f, built.clippedHighlights, 0f)
+        assertEquals(0.0f, built.clippedShadows, 0f)
+    }
+
+    @Test
+    fun allBlackFrame_reportsFullyClippedShadows() {
+        // All 0: every pixel is below the shadow threshold, so the fraction must
+        // be exactly 1.0 - the bottom tail, measured the same way.
+        val controller = CoachController()
+        controller.onFrame(frameWithLuma(BLACK), subjectDetection())
+
+        val built = requireNotNull(controller.lastSceneFeatures)
+        assertEquals(0.0f, built.clippedHighlights, 0f)
+        assertEquals(1.0f, built.clippedShadows, 0f)
+    }
+
+    // ------------------------------------------------------------------
+    // The rect boundary: score.NormRect -> guidance.NormRect
+    // ------------------------------------------------------------------
+
+    @Test
+    fun scannedTarget_isTheScorersCropBridgedFieldForField() {
+        // The scorer publishes a score-owned NormRect and the solver consumes a
+        // guidance-owned one; CoachController.scoreToGuidance is the only place
+        // they meet. Reading the target back out of the snapshot proves the
+        // conversion is a pure field-for-field copy: if it reordered, scaled or
+        // rounded an edge, one of these four assertions would fail.
+        val controller = CoachController()
+        controller.onFrame(frame(0L), subjectDetection())
+        requireNotNull(controller.scan())
+
+        val scored = requireNotNull(FrameScorer.best(scene())).winnerCrop
+        val bridged = requireNotNull(controller.snapshot().targetFrame)
+
+        assertEquals(scored.left, bridged.left, CONVERSION_TOLERANCE)
+        assertEquals(scored.top, bridged.top, CONVERSION_TOLERANCE)
+        assertEquals(scored.right, bridged.right, CONVERSION_TOLERANCE)
+        assertEquals(scored.bottom, bridged.bottom, CONVERSION_TOLERANCE)
+    }
+
+    // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
 
@@ -613,10 +692,25 @@ class CoachControllerTest {
         horizonDegrees = 0f,
         clippedHighlights = 0f,
         clippedShadows = 0f,
+        faceBounds = emptyList(),
+        frameAspect = FRAME_ASPECT,
     )
 
-    private fun frame(timestampMs: Long): AnalysisFrame =
-        AnalysisFrame(features = scene(), timestampMs = timestampMs)
+    /** The subject box the detector reports for [scene]. */
+    private fun subjectDetection(): DetectRect = DetectRect(0.30f, 0.30f, 0.70f, 0.70f)
+
+    /** A frame the way the analyser would hand it over: flat mid-grey. */
+    private fun frame(timestampMs: Long): CoachFrame = frameWithLuma(LUMA_MID, timestampMs)
+
+    /** A frame whose Y plane is filled with [luma]. */
+    private fun frameWithLuma(luma: Byte, timestampMs: Long = 0L): CoachFrame = CoachFrame(
+        width = FRAME_WIDTH,
+        height = FRAME_HEIGHT,
+        luma = ByteArray(FRAME_WIDTH * FRAME_HEIGHT) { luma },
+        rotationDegrees = 0,
+        sensorOrientation = 90,
+        timestampMs = timestampMs,
+    )
 
     /**
      * The box the scorer picks for [scene], i.e. the box the user is asked to
@@ -660,5 +754,29 @@ class CoachControllerTest {
 
         /** Mirrors CoachController's documented lower zoom step bound. */
         const val ZOOM_STEP_FLOOR = 0.8f
+
+        /**
+         * Analysis buffer size. Small on purpose - the controller scans the whole
+         * buffer once per frame and these tests push thousands of frames through
+         * it - but a true 4:3 so the aspect the controller derives is the same
+         * one [scene] states.
+         */
+        const val FRAME_WIDTH = 64
+        const val FRAME_HEIGHT = 48
+
+        /** The aspect the controller derives from [FRAME_WIDTH] x [FRAME_HEIGHT]. */
+        val FRAME_ASPECT: Float = FRAME_WIDTH.toFloat() / FRAME_HEIGHT
+
+        /** Unclipped mid-grey, the Y value of an ordinary exposure. */
+        val LUMA_MID: Byte = 128.toByte()
+
+        /** Blown to pure white; 255 as an unsigned byte. */
+        val WHITE: Byte = 0xFF.toByte()
+
+        /** Crushed to pure black. */
+        val BLACK: Byte = 0x00.toByte()
+
+        /** Edge slack for the score -> guidance rect conversion. */
+        const val CONVERSION_TOLERANCE = 1e-6f
     }
 }
