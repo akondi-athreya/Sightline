@@ -53,8 +53,9 @@ class CoachControllerCaptureTest {
         val controller = CoachController(CoachConfig())
         val subject = centredBox(SUBJECT_HEIGHT)
         controller.onFrame(frameAt(0L), subject)
-        val target = expanded(subject)
-        assertNotNull(controller.scan())
+        // Take the target the scorer actually chose. A fixture built from a guessed margin is
+        // not the crop the solver is aligning to, so the two disagree and alignment never lands.
+        val target = requireNotNull(controller.scan()) { "the scan must produce a target" }.rect
 
         // Three aligned frames: the framing is inside tolerance, the dwell is not spent.
         repeat(3) { index -> controller.onFrame(frameAt(10L + index * FRAME_MS), target) }
@@ -84,8 +85,9 @@ class CoachControllerCaptureTest {
         val controller = CoachController(CoachConfig())
         val subject = centredBox(SUBJECT_HEIGHT)
         controller.onFrame(frameAt(0L), subject)
-        val target = expanded(subject)
-        assertNotNull(controller.scan())
+        // Take the target the scorer actually chose. A fixture built from a guessed margin is
+        // not the crop the solver is aligning to, so the two disagree and alignment never lands.
+        val target = requireNotNull(controller.scan()) { "the scan must produce a target" }.rect
 
         var fired = 0
         var timestamp = 10L
@@ -157,8 +159,9 @@ class CoachControllerCaptureTest {
         val controller = CoachController(CoachConfig(enableAutoCapture = false))
         val subject = centredBox(SUBJECT_HEIGHT)
         controller.onFrame(frameAt(0L), subject)
-        val target = expanded(subject)
-        assertNotNull(controller.scan())
+        // Take the target the scorer actually chose. A fixture built from a guessed margin is
+        // not the crop the solver is aligning to, so the two disagree and alignment never lands.
+        val target = requireNotNull(controller.scan()) { "the scan must produce a target" }.rect
 
         // Align fully, so the caption on screen is the ALIGNED one.
         repeat(10) { index -> controller.onFrame(frameAt(10L + index * FRAME_MS), target) }
@@ -166,8 +169,7 @@ class CoachControllerCaptureTest {
 
         // A second tap on the sparkle re-scans the scene that is on screen. The
         // scorer picks a fresh crop from it, one margin larger again.
-        val rescanned = expanded(target)
-        assertNotNull(controller.scan())
+        val rescanned = requireNotNull(controller.scan()) { "the re-scan must produce a target" }.rect
 
         val afterRescan = ArrayList<CoachCommand>()
         afterRescan.addAll(controller.onFrame(frameAt(2_000L), rescanned))

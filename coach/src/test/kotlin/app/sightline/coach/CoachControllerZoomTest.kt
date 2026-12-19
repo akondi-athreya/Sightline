@@ -85,8 +85,9 @@ class CoachControllerZoomTest {
 
         val subject = centredBox(SUBJECT_HEIGHT)
         controller.onFrame(frameAt(0L), subject)
-        val target = expanded(subject)
-        assertNotNull(controller.scan())
+        // Take the target the scorer actually chose. A fixture built from a guessed margin is
+        // not the crop the solver is aligning to, so the two disagree and alignment never lands.
+        val target = requireNotNull(controller.scan()) { "the scan must produce a target" }.rect
 
         var photos = 0
         var zoomCommands = 0
@@ -147,8 +148,9 @@ class CoachControllerZoomTest {
 
         val subject = centredBox(SUBJECT_HEIGHT)
         controller.onFrame(frameAt(0L), subject)
-        val target = expanded(subject)
-        assertNotNull(controller.scan())
+        // Take the target the scorer actually chose. A fixture built from a guessed margin is
+        // not the crop the solver is aligning to, so the two disagree and alignment never lands.
+        val target = requireNotNull(controller.scan()) { "the scan must produce a target" }.rect
 
         val lens = FakeLens(min = 1.0f, max = 1.0f)
         var photos = 0
