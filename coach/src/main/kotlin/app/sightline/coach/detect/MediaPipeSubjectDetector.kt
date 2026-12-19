@@ -693,7 +693,7 @@ class MediaPipeSubjectDetector(
          * drift into different cadences - the controller's smoothing is tuned against one
          * interval, and it should not have to know which detector produced the box.
          */
-        const val DEFAULT_MIN_INTERVAL_MS: Long = MlKitSubjectDetector.DEFAULT_MIN_INTERVAL_MS
+        const val DEFAULT_MIN_INTERVAL_MS: Long = 100L
 
         /**
          * Foreground confidence at or above which a mask pixel counts as the person.
