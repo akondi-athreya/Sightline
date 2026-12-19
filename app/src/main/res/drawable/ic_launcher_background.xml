@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The icon's background plate.
+
+    Why a shape drawable rather than a colour resource: the colour lives in the same file as the
+    thing that uses it, so adding an icon does not touch res/values and cannot collide with a colour
+    of the same name declared elsewhere. The value is the app's own Ink surface, so the icon and the
+    viewfinder read as the same product.
+-->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#121417" />
+</shape>

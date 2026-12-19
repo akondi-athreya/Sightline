@@ -4,10 +4,13 @@ import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.lifecycle.lifecycleScope
 import app.sightline.camera.probe.CameraProbe
 import app.sightline.camera.probe.toJson
 import app.sightline.core_ui.theme.SightlineTheme
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * The single activity of the app.
@@ -26,7 +29,7 @@ import java.io.File
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        reportProbeForAutomation()
+        scheduleProbeReport()
         setContent {
             SightlineTheme {
                 SightlineApp()
@@ -46,17 +49,30 @@ class MainActivity : ComponentActivity() {
      * who never taps the probe affordance would still leave a matrix row behind, and a scripted
      * run never taps anything at all.
      *
+     * Why it is launched on [Dispatchers.IO] instead of being called inline: the probe enumerates
+     * camera characteristics and then does a blocking `writeText` to external app storage, which
+     * can block on a storage wakeup. Run from `onCreate` it delayed the first frame on exactly the
+     * review devices the matrix depends on. Nothing reads the result, so nothing needs to wait for
+     * it - the logcat line is emitted from the same background coroutine.
+     *
      * Debug builds only: this is diagnostics, not a feature, and a release build has no
      * business writing hardware fingerprints to disk unprompted.
      */
-    private fun reportProbeForAutomation() {
+    private fun scheduleProbeReport() {
         if (!BuildConfig.DEBUG) return
-        runCatching {
-            val json = CameraProbe.probe(applicationContext).toJson()
-            Log.i(PROBE_LOG_TAG, json)
-            val dir = getExternalFilesDir(null) ?: filesDir
-            File(dir, "probe.json").writeText(json)
-        }.onFailure { Log.w(PROBE_LOG_TAG, "probe failed: " + it.javaClass.simpleName) }
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val json = CameraProbe.probe(applicationContext).toJson()
+                Log.i(PROBE_LOG_TAG, json)
+                val dir = getExternalFilesDir(null) ?: filesDir
+                File(dir, "probe.json").writeText(json)
+            } catch (error: Exception) {
+                // Swallowed on purpose, but not silently: a probe that cannot read a camera
+                // characteristic or cannot write to storage must never take the app down on a
+                // device the team is trying to measure. The tag is the record.
+                Log.w(PROBE_LOG_TAG, "probe failed: " + error.javaClass.simpleName)
+            }
+        }
     }
 
     private companion object {

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The icon's foreground: a lens seen head-on, drawn as a vector so it stays sharp at every size.
+
+    Everything is kept inside the central 66dp of the 108dp canvas, which is the safe zone an
+    adaptive icon's mask is guaranteed not to clip.
+
+    Why a vector and not a PNG: one file serves every density, and the shape is four paths rather
+    than five raster copies that have to be redrawn by hand whenever the mark changes.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- The lens barrel: a ring left open in the middle. -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,36 a18,18 0 1,0 0.01,0"
+        android:strokeColor="#F2F1EC"
+        android:strokeWidth="3.5" />
+
+    <!-- The aperture stop: a filled pupil, so the mark is still readable at 24dp. -->
+    <path
+        android:fillColor="#F2F1EC"
+        android:pathData="M54,48 a6,6 0 1,0 0.01,0" />
+</vector>

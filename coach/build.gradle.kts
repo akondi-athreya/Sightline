@@ -17,27 +17,23 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     testImplementation(libs.junit)
 
-    // MediaPipe Tasks Vision: the DEFAULT subject detector, used by
-    // detect/MediaPipeSubjectDetector.kt. Bundled model, Apache-2.0, no Google Play services
-    // and no network needed at runtime, and - the reason it replaced ML Kit as the default -
-    // it segments *people*, so a large plant or a doorway can no longer win over the person
-    // the user is photographing.
-    // Version resolved from
-    // https://dl.google.com/dl/android/maven2/com/google/mediapipe/tasks-vision/maven-metadata.xml
-    // (latest = release = 1.5.0, lastUpdated 20261218165529). The AAR carries its native
-    // libraries, so no extra packaging step is required; com.google.mediapipe:tasks-core
-    // comes in transitively and is where BaseOptions and Delegate live.
-    // Written as a literal coordinate for the same reason as the ML Kit line below: the
-    // version catalogue is outside this task's write scope.
-    implementation("com.google.mediapipe:tasks-vision:1.5.0")
-
-    // ML Kit object detection, bundled flavour: the FALLBACK detector, used by
-    // the APK (see chooseDetector in detect/MediaPipeSubjectDetector.kt). Kept deliberately:
-    // dropping it would make a build with a missing asset ship with no detector at all, and
-    // a worse detector is still better than none. Its model ships inside the AAR, so it
-    // works offline with no API key and no Google Play services model download.
-    // Version resolved from
-    // (latest stable 17.0.2).
+    // MediaPipe Tasks Vision: the subject detector, used by detect/MediaPipeSubjectDetector.kt.
+    // Bundled model, Apache-2.0, no Google Play services and no network needed at runtime, and -
+    // the reason it replaced ML Kit - it segments *people*, so a large plant or a doorway can no
+    // longer win over the person the user is photographing.
+    //
+    // Version comes from gradle/libs.versions.toml, because the tasks-core AAR's own manifest
+    // declares minSdkVersion 28 and therefore sets this module's floor: one place to look when
+    // deciding whether the app can support an older Android release.
+    //
+    // The native libraries are NOT in this AAR. tasks-vision carries none; they arrive
+    // transitively from com.google.mediapipe:tasks-core (arm64-v8a, armeabi-v7a, x86_64 only - no
+    // 32-bit x86), which is also where BaseOptions and Delegate live. If a MediaPipe type ever
+    // becomes part of this module's public API, this line has to become `api`, or a consumer module
+    // such as :feature-camera will fail to resolve it.
+    //
+    // No ML Kit fallback detector is declared here. The detector set is MediaPipe only.
+    implementation(libs.mediapipe.tasks.vision)
 }
 
 kotlin {

@@ -15,12 +15,16 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,6 +69,30 @@ private val ProbeChipHorizontalPadding = Space.md
 private val ProbeChipVerticalPadding = Space.sm
 
 /**
+ * The saved form of "no photo is open in the editor".
+ *
+ * Why a sentinel instead of saving null: a `Saver`'s saved value cannot itself be null, so "no
+ * photo" needs a value that cannot be mistaken for one. No parsed `Uri` renders as an empty string,
+ * so an empty string is unambiguous.
+ */
+private const val NoDevelopUri = ""
+
+/**
+ * Saves the editor's photo across configuration change, process death and screen switches.
+ *
+ * Why a `Uri`-to-`String` saver: the state's type is nullable (`Uri?`) and the saved value has to be
+ * a non-null `Bundle` primitive, so the pair (a sentinel for "none", a string for a real URI) is
+ * simpler than teaching `Bundle` about a nullable Parcelable. The string form also keeps the saved
+ * state to a few bytes and is independent of which `Uri` implementation the publisher returned.
+ */
+private val DevelopUriStateSaver: Saver<MutableState<Uri?>, String> = Saver(
+    save = { state -> state.value?.toString() ?: NoDevelopUri },
+    restore = { saved ->
+        mutableStateOf(saved.takeIf { it != NoDevelopUri }?.let(Uri::parse))
+    },
+)
+
+/**
  * Which screen the shell is showing.
  *
  * Why an enum rather than a navigation library: there are two screens and no arguments between
@@ -76,24 +104,28 @@ private enum class SightlineDestination {
     /** The live camera. The default, because the app is a camera. */
     Viewfinder,
 
-    /** The P0 capability probe, kept reachable because it is how the device matrix is collected. */
+    /**
+     * The P0 capability probe.
+     *
+     * Debug builds only: the chip that opens it and the route itself are both guarded by
+     * [BuildConfig.DEBUG], because a screen of hardware fingerprints is an instrument for filling
+     * the device matrix, not a feature of the product a user installs.
+     */
     Probe,
 }
 
 /**
- * The app shell: the viewfinder, with the capability probe still reachable behind it.
+ * The app shell: the viewfinder, with the capability probe behind it in debug builds.
  *
- * Why the probe is not deleted now that the viewfinder opens first: the probe screen is the
- * instrument that fills the device matrix. It is the only place that reports what a given phone's
- * sensors, aspect ratios and manual controls actually are, and that data is collected on hardware
- * the team does not own. Removing it to make the app "look finished" would delete the measurement
- * apparatus. It is therefore kept, one tap away, behind a chip on the right edge of the viewfinder
- * rather than on the camera's main path.
+ * Why the probe still exists at all: the probe screen is the instrument that fills the device
+ * matrix. It is the only place that reports what a given phone's sensors, aspect ratios and manual
+ * controls actually are, and that data is collected on hardware the team does not own. Removing it
+ * to make the app "look finished" would delete the measurement apparatus.
  *
- * Why a chip rather than a long-press on a title: the viewfinder is full-bleed and deliberately
- * has no app bar - a title over the live image would be chrome over the photograph. The chip is
- * the "small overflow action" that a long-press would otherwise have been, and unlike a hidden
- * gesture it is discoverable by whoever is holding an unfamiliar review device.
+ * Why it is no longer in the release navigation: it was reachable identically in release, so every
+ * user saw a floating "Probe" chip one tap from a screen of hardware fingerprints. The argument for
+ * keeping it was always about the team's device matrix, and the team runs debug builds - and
+ * [reportProbeForAutomation] in MainActivity needs no chip at all.
  *
  * @param modifier applied to the root box.
  * @param imageCaptureProvider supplies the `ImageCapture` use case that is bound at the instant the
@@ -111,7 +143,12 @@ fun SightlineApp(
 
     // The photo the editor is working on. The gallery copy is preferred because it is the file the
     // user can actually find; the private master is the fallback when publishing failed.
-    var developUri by remember { mutableStateOf<Uri?>(null) }
+    //
+    // Why saveable, when `destination` above is: they are one piece of state in two variables. With
+    // a plain `remember` here, any configuration change while the editor is open (font scale, dark
+    // mode, locale, "don't keep activities") restored `Develop` with a null URI, and the user was
+    // bounced back to the camera with the photo they were editing gone.
+    var developUri by rememberSaveable(saver = DevelopUriStateSaver) { mutableStateOf<Uri?>(null) }
 
     // The shot shape the next capture should be cropped to. Recorded here rather than inside the
     // screen because the crop is applied by CropGeometry at capture time, which is the caller's
@@ -180,39 +217,63 @@ fun SightlineApp(
         destination = SightlineDestination.Viewfinder
     }
 
+    // One saved-state slot per destination, which is what keeps a screen's `rememberSaveable`
+    // values alive while it is not being shown. `rememberSaveable` alone is not enough: the value
+    // is released when the composable leaves composition, so Viewfinder -> Probe -> back would
+    // rebuild the camera permission holder with no memory of the first ask and pop the system
+    // dialog unprompted. This is the same mechanism a navigation library uses, at the cost of one
+    // `remember`.
+    val destinationStates = rememberSaveableStateHolder()
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(SightlineColors.Ink),
     ) {
-        when (destination) {
-            SightlineDestination.Viewfinder -> ViewfinderScreen(
-                modifier = Modifier.fillMaxSize(),
-                onCapture = onCapture,
-                onAspectSelected = { aspect -> selectedAspect = aspect },
-                onCaptureError = { throwable -> showMessage(describe(throwable)) },
-                onSessionReady = { session -> readySession = session },
-            )
+        destinationStates.SaveableStateProvider(destination.name) {
+            when (destination) {
+                SightlineDestination.Viewfinder -> ViewfinderScreen(
+                    modifier = Modifier.fillMaxSize(),
+                    onCapture = onCapture,
+                    onAspectSelected = { aspect -> selectedAspect = aspect },
+                    onCaptureError = { throwable -> showMessage(describe(throwable)) },
+                    onSessionReady = { session -> readySession = session },
+                )
 
-            SightlineDestination.Develop -> {
-                val uri = developUri
-                if (uri == null) {
-                    // Reachable only if the editor is entered without a photo; go back rather than
-                    // showing an empty canvas that looks like a bug.
-                    destination = SightlineDestination.Viewfinder
-                } else {
-                    DevelopScreen(
-                        modifier = Modifier.fillMaxSize(),
-                        photoUri = uri,
-                        onDone = { destination = SightlineDestination.Viewfinder },
-                    )
+                SightlineDestination.Develop -> {
+                    val uri = developUri
+                    if (uri == null) {
+                        // Unreachable now that the URI is saved alongside the destination; kept as
+                        // a guard against a restored state that disagrees. Writing `destination`
+                        // here would be a state write during composition, so the correction is
+                        // posted as an effect instead: composition only reads.
+                        LaunchedEffect(Unit) {
+                            destination = SightlineDestination.Viewfinder
+                        }
+                    } else {
+                        DevelopScreen(
+                            modifier = Modifier.fillMaxSize(),
+                            photoUri = uri,
+                            onDone = { destination = SightlineDestination.Viewfinder },
+                        )
+                    }
+                }
+
+                SightlineDestination.Probe -> {
+                    if (BuildConfig.DEBUG) {
+                        ProbeScreen()
+                    } else {
+                        // A saved state written by a debug build can still name Probe. Rendering
+                        // nothing and returning to the camera is better than shipping the screen.
+                        LaunchedEffect(Unit) {
+                            destination = SightlineDestination.Viewfinder
+                        }
+                    }
                 }
             }
-
-            SightlineDestination.Probe -> ProbeScreen()
         }
 
-        if (destination == SightlineDestination.Viewfinder) {
+        if (BuildConfig.DEBUG && destination == SightlineDestination.Viewfinder) {
             ProbeAffordance(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
@@ -290,9 +351,10 @@ private fun describe(throwable: Throwable): String =
 /**
  * The small chip that opens the capability probe.
  *
- * Sized to [MinTouchTarget] because a control on a live viewfinder that is smaller than the
- * minimum touch target is a control people miss while holding a phone one-handed. The scrim keeps
- * the chip findable over both a bright sky and a dark room without hiding the image behind it.
+ * Only rendered in debug builds (see the call site). Sized to [MinTouchTarget] because a control on
+ * a live viewfinder that is smaller than the minimum touch target is a control people miss while
+ * holding a phone one-handed. The scrim keeps the chip findable over both a bright sky and a dark
+ * room without hiding the image behind it.
  */
 @Composable
 private fun ProbeAffordance(

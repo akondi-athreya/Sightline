@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The launcher icon, declared so a Play submission is not rejected for having none.
+
+    Why an adaptive icon only, with no density-specific PNGs: minSdk is 28 and adaptive icons exist
+    from API 26, so every device this app installs on can resolve this file. Raster copies would be
+    the same drawing repeated at five sizes for devices that can never use them.
+
+    Note that this is the in-APK icon. The Play listing additionally wants a 512x512 PNG uploaded
+    to the console, which is a store asset and not part of the APK.
+-->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>

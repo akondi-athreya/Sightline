@@ -1,32 +1,45 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!--
+        The only permission the app ever requests at runtime. Nothing browses the gallery: the app
+        publishes its own MediaStore row and reads that same row back through ContentResolver,
+        which needs no media permission on any API level. Declaring READ_MEDIA_IMAGES or
+        READ_EXTERNAL_STORAGE here would only buy the Play listing and the Data Safety form a claim
+        that Sightline reads the user's photos, which it does not.
+    -->
     <uses-permission android:name="android.permission.CAMERA" />
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
-        android:maxSdkVersion="32" />
 
     <!--
-        Needed only by the legacy gallery publish (API 26-28), which writes a real file into the
-        public Pictures/Sightline directory and registers it through
-        MediaStore.Images.Media.DATA. From API 29 the app publishes by inserting its own MediaStore
-        row with RELATIVE_PATH, which needs no storage permission at all, so the grant is capped at
-        28 rather than left to apply to the whole install base.
+        Required by exactly one code path: the legacy gallery publish in MediaStoreWriter, which
+        writes a real file into the public Pictures/Sightline directory and registers it through
+        MediaStore.Images.Media.DATA. That path can only run on API 28, so the grant is capped at 28
+        rather than being left to apply to the whole install base.
 
-        No runtime-permission flow accompanies this: for this build the permission is granted at
-        install time on 26-28. If a device withholds it, the publish fails, the capture still
-        succeeds with the private original, and the UI says "saved to app only" (see
-        MediaStoreWriter and CaptureResult.Success.galleryUri).
+        WRITE_EXTERNAL_STORAGE is a DANGEROUS permission: it has required a runtime grant since
+        API 23, and API 28 grants nothing at install time. Declaring it here grants nothing, so the
+        publish path has to ask for it at runtime on API 28 before writing, and treat a refusal as a
+        failed publish (CaptureResult.Success.galleryUri stays null, the capture still succeeds with
+        the app-private original) instead of letting the write throw SecurityException.
+
+        It cannot simply be deleted while minSdk is 28 either: the modern path's RELATIVE_PATH and
+        IS_PENDING columns were both added in API 29, so on API 28 there is no permission-free way
+        to put a photo into the shared gallery.
     -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
-    <uses-feature android:name="android.hardware.camera" android:required="true" />
+    <!--
+        camera.any only. The legacy android.hardware.camera feature additionally requires a REAR
+        camera, and this shell has a lens-flip affordance, so a front-camera-only tablet or
+        Chromebook is a legitimate target that the stricter declaration would exclude for no reason.
+    -->
     <uses-feature android:name="android.hardware.camera.any" android:required="true" />
 
     <application
         android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
         android:label="Sightline"
         android:supportsRtl="true"
         android:theme="@style/Theme.Sightline">

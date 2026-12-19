@@ -24,16 +24,17 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -43,6 +44,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.sightline.core_ui.theme.MinTouchTarget
 import app.sightline.core_ui.theme.Radius
 import app.sightline.core_ui.theme.SightlineColors
@@ -76,21 +78,37 @@ internal fun Context.hasCameraPermission(): Boolean =
  * Why a state holder and not just a Boolean: the interesting question is never "is it granted" but
  * "what may I do now". After one refusal the answer is "explain, then let them try again"; after a
  * permanent refusal it is "there is no dialog left, send them to Settings". Collapsing those into a
- * single Boolean is what produces apps that re-prompt forever.
+ * single Boolean is what produces apps that re-prompt forever. The mapping itself lives in
+ * [PermissionRequestPolicy], which is pure and therefore testable.
  *
- * The holder is [Stable] and only mutated from the composition's effects, so reading it during
- * composition is safe.
+ * Why [Stable] is a truthful claim here: every publicly readable property is either a constant or
+ * backed by snapshot state - including [launchRequest], which is a `mutableStateOf` rather than a
+ * plain field precisely so that Compose can observe it.
+ *
+ * @param context used to read the current grant and to launch the Settings page.
+ * @param requestedOnce the "the system dialog has been shown" flag. It is injected rather than
+ *   owned so the caller can back it with `rememberSaveable`: the flag has to outlive this object,
+ *   because the screen that creates the object is disposed whenever the user looks at another
+ *   destination in the shell.
  */
 @Stable
-class CameraPermissionState internal constructor(private val context: Context) {
+class CameraPermissionState internal constructor(
+    private val context: Context,
+    private val requestedOnce: MutableState<Boolean>,
+) {
 
     /** True once CAMERA is granted. */
     var isGranted by mutableStateOf(context.hasCameraPermission())
         private set
 
-    /** True once the system dialog has been shown at least once in this screen's lifetime. */
-    var hasRequestedOnce by mutableStateOf(false)
-        private set
+    /**
+     * True once the system dialog has been shown at least once.
+     *
+     * Why this outlives the screen: it is the only thing standing between the user and an
+     * unprompted permission dialog every time the viewfinder is re-entered. See
+     * [PermissionRequestPolicy.shouldAutoRequest].
+     */
+    val hasRequestedOnce: Boolean get() = requestedOnce.value
 
     /**
      * True when the user has refused and the system still permits another prompt.
@@ -117,25 +135,33 @@ class CameraPermissionState internal constructor(private val context: Context) {
     /**
      * Set by [rememberCameraPermissionState] to the registered launcher.
      *
-     * It is a nullable field rather than a constructor parameter because the launcher's own result
-     * callback needs this object to already exist. It is assigned from a DisposableEffect, never
-     * from the composition body.
+     * It is a nullable property rather than a constructor parameter because the launcher's own
+     * result callback needs this object to already exist. It is assigned from a DisposableEffect,
+     * never from the composition body, and it is snapshot-backed so that [isLauncherReady] is
+     * observable: the automatic ask is keyed on it.
      */
-    internal var launchRequest: (() -> Unit)? = null
+    internal var launchRequest by mutableStateOf<(() -> Unit)?>(null)
+
+    /** True once a request can actually be shown, i.e. once the launcher is registered. */
+    internal val isLauncherReady: Boolean get() = launchRequest != null
 
     /**
      * Shows the system dialog.
      *
-     * Guarded so it can never loop: if the launcher is not registered yet the request is recorded
-     * and the state refreshed, and the caller's "Try again" tap goes through the same single path.
+     * The "already asked" flag is set only on the path that actually launches the dialog. Setting
+     * it first, as this used to, meant a request made before the launcher was registered was
+     * swallowed: no dialog appeared, no retry was possible because the flag said one had been
+     * shown, and [refresh] then reported "denied once" - so a first-time user was offered
+     * "Try again" for a prompt they had never seen.
      */
     fun requestPermission() {
-        hasRequestedOnce = true
         val launch = launchRequest
         if (launch == null) {
+            // Nothing was shown, so nothing is recorded; the caller asks again once it can.
             refresh()
             return
         }
+        requestedOnce.value = true
         launch()
     }
 
@@ -161,34 +187,44 @@ class CameraPermissionState internal constructor(private val context: Context) {
     fun refresh() {
         val granted = context.hasCameraPermission()
         isGranted = granted
-        if (granted) {
-            isDeniedOnce = false
-            isPermanentlyDenied = false
-            settingsLaunchFailed = false
-            return
-        }
-        if (!hasRequestedOnce) {
-            // Nothing has been refused yet, so "permanently denied" would be a lie: the system
-            // reports shouldShow == false both before the first ask and after a permanent refusal.
-            isDeniedOnce = false
-            isPermanentlyDenied = false
-            return
-        }
+        // Without an Activity the system cannot be asked anything. Assume the dialog is still
+        // available so the UI offers "Try again" rather than sending the user to Settings.
         val activity = context.findActivity()
-        val canAskAgain = if (activity == null) {
-            // Without an Activity we cannot ask the system anything. Assume the dialog is still
-            // available so the UI offers "Try again" rather than sending the user to Settings.
+        val shouldShowRationale = if (activity == null) {
             true
         } else {
             ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.CAMERA)
         }
-        isDeniedOnce = true
-        isPermanentlyDenied = !canAskAgain
+        when (
+            PermissionRequestPolicy.status(
+                isGranted = granted,
+                hasRequestedOnce = hasRequestedOnce,
+                shouldShowRationale = shouldShowRationale,
+            )
+        ) {
+            CameraPermissionStatus.Granted -> {
+                isDeniedOnce = false
+                isPermanentlyDenied = false
+                settingsLaunchFailed = false
+            }
+            CameraPermissionStatus.NotYetAsked -> {
+                isDeniedOnce = false
+                isPermanentlyDenied = false
+            }
+            CameraPermissionStatus.DeniedRefusable -> {
+                isDeniedOnce = true
+                isPermanentlyDenied = false
+            }
+            CameraPermissionStatus.DeniedPermanent -> {
+                isDeniedOnce = true
+                isPermanentlyDenied = true
+            }
+        }
     }
 
     /** Called by the launcher callback with the user's answer. */
     internal fun onPermissionResult(granted: Boolean) {
-        hasRequestedOnce = true
+        requestedOnce.value = true
         if (granted) {
             isGranted = true
             isDeniedOnce = false
@@ -208,12 +244,20 @@ class CameraPermissionState internal constructor(private val context: Context) {
  * - The permission is re-read on every ON_RESUME, which is what makes the "Open settings" escape
  *   work: the user comes back from Settings, the observer fires, and the camera starts.
  * - The dialog is never re-requested automatically after a refusal. The user has to tap again.
+ * - The "already asked" flag is persisted, so leaving the viewfinder and coming back - or rotating
+ *   the device, or returning after the process was killed - is not a new first launch. Without
+ *   that, the shell's own navigation was enough to pop the dialog with no user action, which
+ *   contradicted the promise three lines above.
  */
 @Composable
-@Suppress("DEPRECATION")
 fun rememberCameraPermissionState(): CameraPermissionState {
     val context = LocalContext.current
-    val state = remember(context) { CameraPermissionState(context) }
+
+    // Why rememberSaveable rather than remember: a plain flag died with the screen. The value is
+    // written through the saveable-state registry, which is what the shell's saved-state holder
+    // keeps for a disposed destination, and what survives a configuration change or process death.
+    val requestedOnce = rememberSaveable { mutableStateOf(false) }
+    val state = remember(context, requestedOnce) { CameraPermissionState(context, requestedOnce) }
 
     val launcher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -229,10 +273,17 @@ fun rememberCameraPermissionState(): CameraPermissionState {
         onDispose { state.launchRequest = null }
     }
 
-    // One automatic ask per screen entry. Deliberately not keyed on the denial state, so a refusal
-    // can never bounce straight back into a second dialog.
-    LaunchedEffect(state) {
-        if (!state.isGranted && !state.hasRequestedOnce) {
+    // One automatic ask, ever - not one per screen entry. Keyed on launcher readiness so that a
+    // first pass running before the effect above still asks once it is ready, and keyed on nothing
+    // that changes when the user answers, so a refusal cannot bounce straight back into a dialog.
+    LaunchedEffect(state, state.isLauncherReady) {
+        if (
+            PermissionRequestPolicy.shouldAutoRequest(
+                isGranted = state.isGranted,
+                hasRequestedOnce = state.hasRequestedOnce,
+                isLauncherReady = state.isLauncherReady,
+            )
+        ) {
             state.requestPermission()
         }
     }
