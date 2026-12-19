@@ -28,6 +28,13 @@ Not "all phases complete". These twelve, and nothing else:
 Criteria 1–2 are met. Criterion 10 is met by construction and needs confirming.
 Everything else is open.
 
+## Platform floor
+
+**minSdk 28 (Android 9).** Raised from 26 because MediaPipe Tasks Vision — the person
+detector the coaching feature depends on — declares 28. Android 8.0/8.1 is under 2% of
+devices in 2026, and the app's whole value depends on that detector, so the trade is worth
+stating rather than hiding behind an override that would risk runtime crashes.
+
 ## Explicitly out of v1
 
 Video, cloud sync, accounts, social feed, iOS, tablets, monetisation. Adding any of these
