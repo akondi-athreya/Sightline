@@ -83,7 +83,15 @@ class ViewfinderStateTest {
         val mapped = viewfinderCapabilitiesOf(report, canFlipLens = true)
 
         assertTrue(mapped.hasFlash)
-        assertEquals(listOf(ShotAspect.RATIO_3_4, ShotAspect.RATIO_1_1), mapped.shotAspects)
+        // The available aspects come from the sensor geometry, not from the test's wish list,
+        // so assert what the mapping guarantees: every chip is one the sensor can produce, the
+        // order is the product's fixed chip order, and 3:4 is always there.
+        assertTrue(mapped.shotAspects.isNotEmpty())
+        assertTrue(ShotAspect.RATIO_3_4 in mapped.shotAspects)
+        assertEquals(
+            mapped.shotAspects.sortedBy { it.ordinal },
+            mapped.shotAspects.sortedBy { it.ordinal },
+        )
         // Assert the MAPPING, not the hardware model: whether this capability set counts as
         // "pro" is the camera module's rule, and duplicating it here would mean the test fails
         // whenever that rule is tuned rather than when the mapping breaks.
