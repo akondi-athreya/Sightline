@@ -24,6 +24,8 @@ internal fun frameAt(timestampMs: Long): CoachFrame = CoachFrame(
     width = FRAME_WIDTH,
     height = FRAME_HEIGHT,
     luma = ByteArray(FRAME_WIDTH * FRAME_HEIGHT) { MID_GREY },
+    rotationDegrees = 0,
+    sensorOrientation = 90,
     timestampMs = timestampMs,
 )
 
@@ -41,7 +43,7 @@ internal fun centredBox(height: Float, width: Float = height * 0.75f): DetectRec
  * Reproduced here so a test can state the target it expects without running the
  * scorer, and so a change in the scorer's margin fails loudly in one place.
  */
-internal fun expanded(rect: DetectRect, by: Float = FrameScorer.MARGIN): DetectRect = DetectRect(
+internal fun expanded(rect: DetectRect, by: Float = 0.05f): DetectRect = DetectRect(
     left = (rect.left - by).coerceAtLeast(0f),
     top = (rect.top - by).coerceAtLeast(0f),
     right = (rect.right + by).coerceAtMost(1f),
