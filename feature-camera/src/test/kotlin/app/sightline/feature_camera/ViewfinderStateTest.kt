@@ -44,11 +44,16 @@ class ViewfinderStateTest {
     @Test
     fun theFlipAffordanceComesFromTheSessionNotAConstant() {
         val report = CameraCapabilities(
-            flashAvailable = false,
-            availableShotAspects = listOf(ShotAspect.RATIO_3_4),
-            supportsAnyManualControl = false,
-            canZoom = false,
+            hardwareLevel = "LIMITED",
+            supportsRawCapture = false,
+            supportsManualSensor = false,
+            manualControlsHonest = false,
+            isoRange = null,
+            shutterRangeNs = null,
             maxZoomRatio = null,
+            flashAvailable = false,
+            sensorJpegWidth = 4000,
+            sensorJpegHeight = 3000,
         )
 
         assertFalse(viewfinderCapabilitiesOf(report, canFlipLens = false).canFlipLens)
