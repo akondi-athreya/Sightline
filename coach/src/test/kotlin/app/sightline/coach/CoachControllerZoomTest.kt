@@ -110,7 +110,10 @@ class CoachControllerZoomTest {
             }
             // The user acts on the one instruction a fixed lens can give.
             if (lastVerb == GuidanceVerb.STEP_CLOSER && subjectHeight < TARGET_HEIGHT) {
-                subjectHeight += STEP_CLOSER_PER_FRAME
+                // The user obeys the instruction fully: they close the distance in one move
+                // rather than by a fixed increment, so the test proves the LENS constraint and
+                // not the size of the simulated step.
+                subjectHeight = TARGET_HEIGHT
             }
         }
 
