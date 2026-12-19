@@ -7,6 +7,7 @@ import android.os.Looper
 import android.util.Log
 import android.util.Size
 import android.view.Surface
+import android.hardware.camera2.CameraCharacteristics
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -818,7 +819,9 @@ class CameraSession(
      */
     @OptIn(ExperimentalCamera2Interop::class)
     private fun sensorOrientationOf(cameraInfo: CameraInfo): Int = try {
-        Camera2CameraInfo.from(cameraInfo).sensorOrientation
+        // Camera2CameraInfo exposes the raw characteristics, not a sensorOrientation property.
+        Camera2CameraInfo.from(cameraInfo)
+            .getCameraCharacteristic(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
     } catch (illegalArgument: IllegalArgumentException) {
         Log.w(
             TAG,
