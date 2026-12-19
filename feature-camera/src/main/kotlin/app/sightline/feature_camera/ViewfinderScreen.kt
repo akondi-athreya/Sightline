@@ -395,6 +395,7 @@ fun ViewfinderScreen(
     val captureBridge = remember(session) { mutableStateOf<() -> Unit>({ }) }
     val coach = remember(session) {
         CoachViewModel(
+            context = context,
             session = session,
             onCapture = { captureBridge.value() },
         )

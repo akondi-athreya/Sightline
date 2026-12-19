@@ -1,5 +1,6 @@
 package app.sightline.feature_camera
 
+import android.content.Context
 import app.sightline.camera.analysis.AnalysisFrame
 import app.sightline.camera.session.CameraSession
 import app.sightline.coach.CoachCommand
@@ -8,6 +9,7 @@ import app.sightline.coach.CoachController
 import app.sightline.coach.CoachFrame
 import app.sightline.coach.CoachMode
 import app.sightline.coach.detect.DetectRect
+import app.sightline.coach.detect.MediaPipeSubjectDetector
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
@@ -128,9 +130,12 @@ class CentreSubjectDetector(
  *   stub that stands in until ML Kit is wired.
  */
 class CoachViewModel(
+    context: Context,
     private val session: CameraSession,
     private val onCapture: () -> Unit,
-    private val detector: SubjectDetector = CentreSubjectDetector(),
+    // The real detector by default; tests inject [CentreSubjectDetector]. It degrades to null
+    // detections when the model asset is missing, so a bad build shows no box rather than crashing.
+    private val detector: SubjectDetector = MediaPipeSubjectDetector(context.applicationContext),
 ) {
 
     /** Main-thread scope for the platform calls the coach asks for. */

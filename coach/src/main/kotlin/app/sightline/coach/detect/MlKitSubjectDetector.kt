@@ -19,7 +19,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * The real subject detector: ML Kit on-device object detection, throttled, fail-soft.
+ * The FALLBACK subject detector: ML Kit on-device object detection, throttled, fail-soft.
+ *
+ * ## Status: fallback, not default
+ *
+ * This class used to be the shipped detector and is now the second choice. The default is
+ * [MediaPipeSubjectDetector], which segments people directly; [chooseDetector] is the
+ * decision, and it selects this class only when the MediaPipe model asset is not packaged
+ * in the APK. Nothing about this class changed to make that switch: it still implements
+ * [SubjectDetector], still reports in the same normalised upright space, and still carries
+ * the same throttle and fail-soft contract, which is what made swapping the default behind
+ * the interface a one-line decision at the composition root rather than a rewrite.
+ *
+ * WHY it is kept at all: a build whose assets are misconfigured would otherwise ship with
+ * no detector, and this one needs nothing but its AAR. A worse answer is still an answer.
  *
  * ## Which ML Kit API, and why this one
  *
@@ -40,8 +53,9 @@ import java.util.concurrent.atomic.AtomicReference
  * object*, preferring boxes the model labelled as [PredefinedCategory.FASHION_GOOD]
  * (clothing on a body) when any such box exists, and falling back to all boxes otherwise.
  * This is a heuristic with a real failure mode: a large plant, poster or doorway in frame
- * can win. Swapping in subject segmentation behind this same class is the follow-up that
- * removes the guesswork; nothing outside this file changes if that happens.
+ * can win. That failure mode is exactly why this class is no longer the default -
+ * [MediaPipeSubjectDetector] replaced it, behind this same interface, with no change to any
+ * caller. This class remains the answer only when that detector's model asset is absent.
  *
  * ## Threading
  *
