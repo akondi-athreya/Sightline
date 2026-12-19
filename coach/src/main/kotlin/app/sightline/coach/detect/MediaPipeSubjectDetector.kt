@@ -574,7 +574,20 @@ class MediaPipeSubjectDetector(
 
         val surface = uprightSurfaceFor(targetWidth, targetHeight)
         rotationMatrix.reset()
-        rotationMatrix.postRotate(frame.rotationDegrees.toFloat())
+        // postRotate rotates about the ORIGIN, not the centre, so without the translate that
+        // follows, a 90/180/270 degree image is drawn entirely off-canvas and MediaPipe receives
+        // a black frame: no subject, no error, no log. On a phone rotationDegrees is 90 for a
+        // portrait back camera, so that would disable the feature in the app's normal orientation.
+        // Rotate about the source centre, then shift it into the target.
+        rotationMatrix.postRotate(
+            frame.rotationDegrees.toFloat(),
+            source.width / 2f,
+            source.height / 2f,
+        )
+        rotationMatrix.postTranslate(
+            (targetWidth - source.width) / 2f,
+            (targetHeight - source.height) / 2f,
+        )
         surface.canvas.drawBitmap(source, rotationMatrix, rotationPaint)
         return surface.bitmap
     }
