@@ -163,7 +163,10 @@ fun SightlineApp(
         when (val result = captureController.capture()) {
             is CaptureResult.Success -> {
                 showMessage(savedMessage(result))
-                developUri = result.galleryUri ?: result.uri
+                // Edit the private master, not the gallery share copy: CaptureResult's contract says
+                // sharing uses galleryUri and editing uses uri, and the publisher may still be
+                // finalising the gallery row when the editor opens.
+                developUri = result.uri
                 destination = SightlineDestination.Develop
             }
             is CaptureResult.Failure -> showMessage(result.reason)

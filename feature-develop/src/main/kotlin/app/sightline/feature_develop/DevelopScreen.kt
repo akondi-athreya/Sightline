@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -72,6 +73,21 @@ private const val DoneDescription = "Done. Save these edits and close the editor
 private val SliderPanelMaxHeight = 300.dp
 
 /**
+ * The share of the screen height the slider panel may never exceed, whatever [SliderPanelMaxHeight]
+ * says.
+ *
+ * WHY A FRACTION ON TOP OF THE FIXED CAP: in a [Column] the unweighted children are measured first
+ * and the weighted child gets what is left. On a short window - a landscape rotation, a large
+ * display-font scale, a phone whose system bars and tool strip together eat more than the 300 dp cap
+ * assumes - "what is left" for the preview is nothing, and a weighted child that is measured with a
+ * zero-height constraint draws an empty rectangle with no error anywhere. Capping the panel at a
+ * fraction of the *actual* window keeps the image area alive on any device instead of only on the
+ * 20:9 phone the layout was tuned on. Forty per cent rather than fifty because the tool strip and
+ * the top bar take their own share, so the image still gets the larger half.
+ */
+private const val SliderPanelMaxHeightFraction = 0.4f
+
+/**
  * The develop screen: the editor the user lands on after taking a photo.
  *
  * Layout, top to bottom: a bar with undo, redo, reset and done; the photo; the slider panel for the
@@ -100,7 +116,7 @@ private val SliderPanelMaxHeight = 300.dp
  * parameters are known-immutable and unchanged; `Uri` is neither, so passing the `Uri` itself would
  * make the image area re-run on every frame of a slider drag. The conversion happens once, below.
  *
- * @param modifier applied to the root column.
+ * @param modifier applied to the root constraint box.
  * @param photoUri the captured photo to edit. Shown as-is until the render graph is wired.
  * @param initialRecipe the recipe to start from: the identity for a fresh shot, or a previously
  *   saved recipe when the user reopens one. Also the key of the state holder, so passing a different
@@ -134,53 +150,65 @@ fun DevelopScreen(
     // One conversion, so the image area's parameters are stable across a drag. See the KDoc above.
     val photoUriString = remember(photoUri) { photoUri.toString() }
 
-    Column(
+    // WHY THE WINDOW HEIGHT IS READ HERE: the slider panel's cap has to be a function of the space
+    // this screen actually got, not a constant chosen on one phone. See
+    // [SliderPanelMaxHeightFraction]. BoxWithConstraints is the only way to see that measurement
+    // before the Column measures its children.
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(SightlineColors.Ink),
     ) {
-        DevelopTopBar(
-            canUndo = ui.canUndo,
-            canRedo = ui.canRedo,
-            onUndo = { state.undo() },
-            onRedo = { state.redo() },
-            onReset = { state.reset() },
-            // Read from the holder rather than from the snapshot: they are equal, but the holder is
-            // the source of truth, and this is the one place the whole recipe leaves the screen.
-            onDone = { onDone(state.recipe) },
-        )
+        val panelMaxHeight = minOf(SliderPanelMaxHeight, maxHeight * SliderPanelMaxHeightFraction)
 
-        DevelopPreview(
-            photoUri = photoUriString,
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-        )
+        Column(modifier = Modifier.fillMaxSize()) {
+            DevelopTopBar(
+                canUndo = ui.canUndo,
+                canRedo = ui.canRedo,
+                onUndo = { state.undo() },
+                onRedo = { state.redo() },
+                onReset = { state.reset() },
+                // Read from the holder rather than from the snapshot: they are equal, but the
+                // holder is the source of truth, and this is the one place the whole recipe leaves
+                // the screen.
+                onDone = { onDone(state.recipe) },
+            )
 
-        SliderPanel(
-            tool = ui.tool,
-            state = state,
-            light = ui.recipe.light,
-            effects = ui.recipe.effects,
-            look = ui.recipe.look,
-            frame = ui.recipe.frame,
-            // Every panel writes through this one door, so no panel needs to know that undo,
-            // redo and drag coalescing exist - `apply` already handles all three.
-            onApply = { change -> state.apply(change) },
-            onGestureStart = { state.beginGesture() },
-            onGestureEnd = { state.commitGesture() },
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = SliderPanelMaxHeight),
-        )
+            // The one weighted child, so it takes every pixel the other three do not claim. It is
+            // also the reason the panel above is capped: an unweighted sibling that asks for more
+            // than it should is what collapses this to zero height.
+            DevelopPreview(
+                photoUri = photoUriString,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            )
 
-        ToolStrip(
-            selected = ui.tool,
-            onSelect = { tool -> state.selectTool(tool) },
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding(),
-        )
+            SliderPanel(
+                tool = ui.tool,
+                state = state,
+                light = ui.recipe.light,
+                effects = ui.recipe.effects,
+                look = ui.recipe.look,
+                frame = ui.recipe.frame,
+                // Every panel writes through this one door, so no panel needs to know that undo,
+                // redo and drag coalescing exist - `apply` already handles all three.
+                onApply = { change -> state.apply(change) },
+                onGestureStart = { state.beginGesture() },
+                onGestureEnd = { state.commitGesture() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = panelMaxHeight),
+            )
+
+            ToolStrip(
+                selected = ui.tool,
+                onSelect = { tool -> state.selectTool(tool) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
+            )
+        }
     }
 }
 
