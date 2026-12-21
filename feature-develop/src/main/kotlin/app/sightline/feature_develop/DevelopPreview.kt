@@ -624,7 +624,7 @@ private fun buildSurfaceHost(context: Context): HostAttempt {
     // below (PreviewPipeline, renderKey, the bitmap overlay) is built and tested; the moment the
     // factory exists this function attempts the surface again and nothing else changes.
     Log.i(TAG, "Preview rendering is not available in this build: no shader pass factory")
-    return HostAttempt.Failed(NoRendererNote)
+    return HostAttempt.Failed(RendererFailedNote)
 }
 
 private fun sourceImageOf(
