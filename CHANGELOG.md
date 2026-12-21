@@ -4,6 +4,43 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.2 — 2026-12-21
+
+The build you can test yourself, and the first one where the editor can actually render.
+
+**Added**
+- **On-device self-test.** A debug chip on the camera screen runs 14 automated checks —
+  camera bind, analysis frames, the person detector, bracket projection, coaching, capture,
+  gallery write, storage permission, GL — and writes a JSON report you can send back.
+  No more "install it and tell me what you see".
+- Manual zoom: pinch, plus `0.5x / 1x / 2x` chips. Touching zoom stops the coach zooming
+  until your next ✦ scan.
+- `StandardPassFactory` — the GL renderer's missing keystone. Nothing in the project ever
+  implemented it, so the editor has never drawn a pixel. 17 passes, sampler-only contract.
+
+**Fixed**
+- **The yellow bracket.** `setPreviewGeometry` accepted `NaN` (a 0×0 layout reports `0f/0f`),
+  and `NaN <= 0` is false, so the bad value installed itself permanently and every
+  projection returned an empty rect that was then dropped in silence.
+- The aspect chip now shows the chosen ratio and is honest that the photo is not cropped yet.
+- A capture no longer ejects you into the editor; the thumbnail fills in and opens it.
+- `Photo` exits guidance from every mode, including the one it used to ignore.
+- The mode strip no longer claims `Photo` while a bracket is up, and `Scan` is disabled
+  when the camera cannot analyse frames.
+- The zoom readout shows the applied ratio, never the lens maximum.
+- A failed capability probe no longer hides the flip button.
+- On Android 9 the gallery save now asks for the storage permission instead of failing.
+- Orphaned masters in app-private storage can finally be swept (they leaked ~1 GB per 300 shots).
+- Four tests that could never fail were repaired; four `@Ignore` entries that were not even
+  tests are now real tests. Two surviving mutants (the zoom guard, the position dead-band)
+  are now killed.
+
+**Known gaps**
+- The editor preview renders through GL only once `DevelopPreview` is wired to the factory;
+  until then it shows the bitmap with a visible notice.
+- The saved photo is still the original — the editor says so on screen rather than pretending.
+- Poses, the library screen and full-resolution export are not in this build.
+
 ## 0.9.0 — 2026-12-19
 
 The first build where the coaching loop exists end to end.
