@@ -86,6 +86,13 @@ jobs:
   emulator:
     name: Launch on an emulator
     needs: build
+    # The workflow cancels in-progress runs so a push gets a fast answer. That rule is right for
+    # the two-minute build job and wrong for this one: cancelling a twenty-minute emulator run on
+    # every push means it never finishes during active work, which is exactly what happened twice.
+    # A job-level group overrides the workflow's, so pushes now queue here instead of killing it.
+    concurrency:
+      group: emulator-${{ github.ref }}
+      cancel-in-progress: false
     # Not on pull requests: a software-rendered AVD plus three instrumented suites is 10-20
     # minutes, and a check that slow in front of every PR is a check that gets muted. Every
     # merge to main is verified, and the nightly run catches drift on a quiet week.
