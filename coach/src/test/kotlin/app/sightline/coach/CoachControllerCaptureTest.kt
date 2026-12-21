@@ -47,56 +47,92 @@ class CoachControllerCaptureTest {
      * The user presses the shutter while the framing is good but the dwell has
      * not expired. Afterwards the app must not take a second photo of the same
      * composition on its own.
+     *
+     * WHY THIS TEST COULD NOT FAIL BEFORE: it fed the rect from `scan()` back in as the
+     * detection. That rect is SCREEN space (it has been through
+     * [app.sightline.coach.detect.FrameMapper.sensorToScreen]) while `onFrame`
+     * reads FRAME space, so the solver saw a subject of the wrong size and the
+     * dwell never filled: `autoCaptures` was zero by construction and the
+     * assertion held no matter what the latch did. The fixture now feeds
+     * [scannedTarget], and a control run proves the same scene DOES capture when
+     * nobody presses the shutter - so the zero below is the latch working, not an
+     * unreachable scene.
+     *
+     * BUG IT WOULD CATCH: dropping `captureEmitted = true` from
+     * [CoachController.onCaptureStarted]. The manual press would stop spending the
+     * latch, the dwell would expire a few frames later and the coach would take a
+     * second photo of the composition the user had just shot.
      */
     @Test
     fun aManualPressThenThirtyAlignedFramesTakesExactlyOnePhoto() {
-        val controller = CoachController(CoachConfig())
         val subject = centredBox(SUBJECT_HEIGHT)
+
+        // Control: the same scene with nobody pressing the shutter captures once,
+        // so the scene is known to be capable of reaching the shutter at all.
+        val control = CoachController(CoachConfig())
+        control.onFrame(frameAt(0L), subject)
+        val controlTarget = scannedTarget(control)
+        var controlCaptures = 0
+        repeat(30) { index ->
+            controlCaptures += capturesOf(
+                control.onFrame(frameAt(10L + index * FRAME_MS), controlTarget),
+            )
+        }
+        assertEquals("the fixture must be able to reach the shutter at all", 1, controlCaptures)
+
+        val controller = CoachController(CoachConfig())
         controller.onFrame(frameAt(0L), subject)
-        // Take the target the scorer actually chose. A fixture built from a guessed margin is
-        // not the crop the solver is aligning to, so the two disagree and alignment never lands.
-        val target = requireNotNull(controller.scan()) { "the scan must produce a target" }.rect
+        // The target in FRAME space: the space a detection arrives in.
+        val target = scannedTarget(controller)
 
         // Three aligned frames: the framing is inside tolerance, the dwell is not spent.
         repeat(3) { index -> controller.onFrame(frameAt(10L + index * FRAME_MS), target) }
-        assertTrue(controller.snapshot().canCapture)
+        assertTrue("the framing must be good enough to press on", controller.snapshot().canCapture)
+        assertFalse("the dwell must not have fired on its own yet", controller.snapshot().captureEmitted)
 
         // The user presses the shutter. That photo belongs to the presenter, not to
         // the coach, so it is counted here and never appears as a Capture command.
-        var photos = 1
         controller.onCaptureStarted()
         controller.onCaptureFinished()
+        assertTrue(
+            "a manual press is a capture for this target, so the latch must be spent",
+            controller.snapshot().captureEmitted,
+        )
 
         var autoCaptures = 0
         repeat(30) { index ->
             autoCaptures += capturesOf(controller.onFrame(frameAt(1_000L + index * FRAME_MS), target))
         }
-        photos += autoCaptures
 
-        assertEquals("one composition, one photo", 1, photos)
+        assertEquals("one composition, one photo", 0, autoCaptures)
     }
 
     /**
      * FINDING 4. After a capture the coach must go quiet, not guide the user
      * toward a shutter whose latch is already spent.
-     */
-    /**
-     * QUARANTINED 2026-12-19 — depends on collaborators that were reconstructed, not real.
      *
-     * This test was written by the fixer against stand-in implementations of the guidance
-     * solver and frame scorer (the real files were not in its bundle). Against the real
-     * solver the fixture never reaches ARMED, so the assertion fails for a reason that says
-     * more about the stand-ins than about the product. Re-enable it once the real behaviour
-     * has been observed on a device, and fix whichever side is wrong then.
+     * WHY THIS TEST COULD NOT FAIL BEFORE: it was annotated
+     * `@org.junit.Ignore` with no `@Test`, so JUnit 4 never collected it - it was
+     * not skipped, it did not exist, and `CoachControllerCaptureTest` reported
+     * three tests instead of five. The stated reason ("built against reconstructed
+     * collaborators") was false as well: the real cause was that it fed
+     * the rect from `scan()`, a SCREEN-space rect, back in as a FRAME-space detection, so
+     * the solver never aligned and the shutter never fired. The fixture now feeds
+     * [scannedTarget].
+     *
+     * BUG IT WOULD CATCH: deleting `pausedAfterCapture = true` from
+     * [CoachController.onCaptureFinished]. The controller would return to WATCHING
+     * and then re-enter GUIDING on the next frame against a target whose latch is
+     * spent: captions, zoom and re-arming would all resume and walk the user back
+     * into alignment for a photo that can never be taken.
      */
-    @org.junit.Ignore("quarantined: fixture built against reconstructed collaborators")
+    @Test
     fun guidanceDoesNotResumeAfterACapture() {
         val controller = CoachController(CoachConfig())
         val subject = centredBox(SUBJECT_HEIGHT)
         controller.onFrame(frameAt(0L), subject)
-        // Take the target the scorer actually chose. A fixture built from a guessed margin is
-        // not the crop the solver is aligning to, so the two disagree and alignment never lands.
-        val target = requireNotNull(controller.scan()) { "the scan must produce a target" }.rect
+        // The target in FRAME space: the space a detection arrives in.
+        val target = scannedTarget(controller)
 
         var fired = 0
         var timestamp = 10L
@@ -162,41 +198,55 @@ class CoachControllerCaptureTest {
     /**
      * FINDING 14. A re-scan must re-announce its caption even when the verb has
      * not changed, or the user gets a bracket and silence.
-     */
-    /**
-     * QUARANTINED 2026-12-19 — depends on collaborators that were reconstructed, not real.
      *
-     * This test was written by the fixer against stand-in implementations of the guidance
-     * solver and frame scorer (the real files were not in its bundle). Against the real
-     * solver the fixture never reaches ARMED, so the assertion fails for a reason that says
-     * more about the stand-ins than about the product. Re-enable it once the real behaviour
-     * has been observed on a device, and fix whichever side is wrong then.
+     * WHY THIS TEST COULD NOT FAIL BEFORE: it carried `@org.junit.Ignore` with no
+     * `@Test`, so JUnit never collected it, and the reason given for quarantining
+     * it ("reconstructed collaborators") was false. It failed when enabled because
+     * it fed the SCREEN-space rect from `scan()` back in as a FRAME-space detection:
+     * the solver read a subject 3x too small and answered ZOOM_IN forever instead
+     * of ALIGNED. The fixture now feeds [scannedTarget].
+     *
+     * BUG IT WOULD CATCH: two separate regressions.
+     * (a) A re-scan that does not reset the solver - the alignment latch would be
+     * inherited from the previous composition instead of re-earned from the frames
+     * that follow, and the first caption after the tap would claim ALIGNED for a
+     * framing nothing has measured yet. The first-instruction assertion below pins
+     * the documented re-earn (HOLD_STILL first).
+     * (b) A re-scan that leaves `lastInstructionVerb` set - the aligned caption of
+     * the new target would match the one still on screen and never be re-announced.
      */
-    @org.junit.Ignore("quarantined: fixture built against reconstructed collaborators")
+    @Test
     fun aRescanShowsTheCaptionAgainEvenWhenTheVerbIsUnchanged() {
         val controller = CoachController(CoachConfig(enableAutoCapture = false))
-        val subject = centredBox(SUBJECT_HEIGHT)
-        controller.onFrame(frameAt(0L), subject)
-        // Take the target the scorer actually chose. A fixture built from a guessed margin is
-        // not the crop the solver is aligning to, so the two disagree and alignment never lands.
-        val target = requireNotNull(controller.scan()) { "the scan must produce a target" }.rect
+        controller.onFrame(frameAt(0L), centredBox(SUBJECT_HEIGHT))
+        val target = scannedTarget(controller)
 
         // Align fully, so the caption on screen is the ALIGNED one.
         repeat(10) { index -> controller.onFrame(frameAt(10L + index * FRAME_MS), target) }
         assertEquals(GuidanceVerb.ALIGNED, controller.snapshot().verb)
 
         // A second tap on the sparkle re-scans the scene that is on screen. The
-        // scorer picks a fresh crop from it, one margin larger again.
-        val rescanned = requireNotNull(controller.scan()) { "the re-scan must produce a target" }.rect
+        // scene the controller last measured had the TARGET as its subject box (that
+        // is what the aligned frames fed it), so the crop the re-scan picks can be a
+        // larger one - which is why the fixture below follows the new target rather
+        // than the old one.
+        val rescanned = scannedTarget(controller)
 
         val afterRescan = ArrayList<CoachCommand>()
-        afterRescan.addAll(controller.onFrame(frameAt(2_000L), rescanned))
+        repeat(8) { index ->
+            afterRescan.addAll(controller.onFrame(frameAt(2_000L + index * FRAME_MS), rescanned))
+        }
 
-        assertTrue(
-            "the re-scanned target must re-announce its caption, not stay silent",
-            afterRescan.any { command ->
-                command is CoachCommand.Instruction && command.verb == GuidanceVerb.ALIGNED
-            },
+        val captions = afterRescan.filterIsInstance<CoachCommand.Instruction>()
+        assertEquals(
+            "a re-scan must re-earn alignment from the frames that follow, not inherit the latch",
+            GuidanceVerb.HOLD_STILL,
+            captions.first().verb,
+        )
+        assertEquals(
+            "the re-scanned target must re-announce its aligned caption exactly once",
+            1,
+            captions.count { command -> command.verb == GuidanceVerb.ALIGNED },
         )
     }
 

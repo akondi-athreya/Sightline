@@ -26,34 +26,77 @@ package app.sightline.library
  * [MAX_ENTRIES]. Every factory routes through the private constructor, so no
  * caller can build an index that violates either rule. [toJson] therefore
  * always writes a sorted, capped document and a reload is a no-op.
+ *
+ * ## Eviction is recorded, not silent
+ *
+ * The cap has to exist - the whole document is parsed and rewritten on every
+ * save - but a row that leaves the index must not simply vanish, because a row
+ * is the only thing that makes the master JPEG in `filesDir/originals`
+ * deletable: [ShotStore.deleteShot] finds the file *through* the row. A row
+ * dropped without a record is a photo the app can never show and never remove,
+ * which is precisely how the unreclaimable-storage defect was fed from a second
+ * direction.
+ *
+ * So [evicted] carries every row the cap pushed out, and [ShotStore] deletes
+ * the payload files for those rows as soon as it has persisted the index that
+ * dropped them. The alternative - growing the cap - was rejected because it
+ * does not fix anything, it postpones the same eviction by a few hundred shots
+ * while making every save slower; the cap is what bounds parse time and memory,
+ * and an unbounded library would eventually be a several-megabyte document
+ * rewritten on every shutter press. Refusing the add instead was rejected for
+ * the opposite reason: the shot being added is the one the user just took, and
+ * refusing to index it loses the newest photo to protect the oldest.
  */
-class ShotIndex private constructor(raw: List<ShotEntry>) {
+class ShotIndex private constructor(
+    raw: List<ShotEntry>,
+    previouslyEvicted: List<ShotEntry> = emptyList(),
+) {
+
+    /** Rows sorted newest-first. The cap is applied to [entries], never to this. */
+    private val sorted: List<ShotEntry> = raw.sortedByDescending { it.capturedAt }
 
     /**
-     * All rows, newest first.
+     * All rows, newest first, at most [MAX_ENTRIES] of them.
      *
      * Sorted by [ShotEntry.capturedAt] descending. Kotlin's sort is stable, so
      * rows captured in the same millisecond keep their existing relative order
      * and a load followed by a save does not shuffle the file.
      */
-    val entries: List<ShotEntry> = raw.sortedByDescending { it.capturedAt }.take(MAX_ENTRIES)
+    val entries: List<ShotEntry> = sorted.take(MAX_ENTRIES)
+
+    /**
+     * Rows that [MAX_ENTRIES] pushed out of [entries] and that have not been
+     * reclaimed yet, oldest last.
+     *
+     * Their payload files are still on disk. [ShotStore] deletes them right
+     * after it commits the index that dropped them, and clears this list with
+     * [clearedEvictions] so the same file is never deleted twice. A standalone
+     * user of this class that ignores [evicted] gets the old behaviour: the rows
+     * are gone from the index and their files are left alone.
+     */
+    val evicted: List<ShotEntry> = previouslyEvicted + sorted.drop(MAX_ENTRIES)
 
     val size: Int get() = entries.size
 
     fun isEmpty(): Boolean = entries.isEmpty()
+
+    /** True when rows have been dropped and their files are still to be reclaimed. */
+    val hasEvictions: Boolean get() = evicted.isNotEmpty()
 
     /**
      * Returns a new index with [entry] added, re-sorted and re-capped.
      *
      * If this pushes the index past [MAX_ENTRIES] the oldest shot is dropped,
      * not the newest: the cap exists to bound parse time and memory, and the
-     * shot the user just took is the one they are most likely to want. A shot
-     * dropped this way is not deleted from disk - only the index row goes.
+     * shot the user just took is the one they are most likely to want. The
+     * dropped rows are reported in [evicted] rather than discarded, so the
+     * caller can reclaim their files - dropping the row alone leaves a photo
+     * that nothing can find and nothing can delete.
      */
-    fun add(entry: ShotEntry): ShotIndex = of(listOf(entry) + entries)
+    fun add(entry: ShotEntry): ShotIndex = ShotIndex(listOf(entry) + entries, evicted)
 
     /** Returns a new index without the row for [id]. Unknown ids are a no-op. */
-    fun remove(id: String): ShotIndex = of(entries.filterNot { it.id == id })
+    fun remove(id: String): ShotIndex = withRows(entries.filterNot { it.id == id })
 
     /**
      * Returns a new index with the row for [id] replaced by `transform(row)`.
@@ -62,17 +105,30 @@ class ShotIndex private constructor(raw: List<ShotEntry>) {
      */
     fun update(id: String, transform: (ShotEntry) -> ShotEntry): ShotIndex {
         if (entries.none { it.id == id }) return this
-        return of(entries.map { row -> if (row.id == id) transform(row) else row })
+        return withRows(entries.map { row -> if (row.id == id) transform(row) else row })
     }
 
     fun find(id: String): ShotEntry? = entries.firstOrNull { it.id == id }
 
-    /** The bare collection document: `{"entries":[...]}`. No schema version. */
+    /**
+     * A copy with the same rows and an empty [evicted] list, for a caller that
+     * has already deleted the payloads of the evicted rows.
+     *
+     * Without this, an index held in memory after reclaiming would hand the
+     * same rows to the next caller and delete files that are already gone.
+     */
+    fun clearedEvictions(): ShotIndex = ShotIndex(entries)
+
     fun toJson(): String = "{\"entries\":" + entriesJson() + "}"
 
     /**
      * The `[...]` array alone, so [ShotStoreCodec] can wrap it in a versioned
      * envelope without serialising the rows twice or re-parsing its own output.
+     *
+     * Only [entries] is serialised. [evicted] is deliberately not persisted: a
+     * row that is out of the index is not part of the library, and a file whose
+     * payload could not be deleted at reclaim time is picked up by the retention
+     * sweep instead, which is the component that owns "files with no row".
      */
     internal fun entriesJson(): String {
         val out = StringBuilder()
@@ -85,7 +141,11 @@ class ShotIndex private constructor(raw: List<ShotEntry>) {
         return out.toString()
     }
 
-    override fun toString(): String = "ShotIndex(size=$size)"
+    override fun toString(): String =
+        "ShotIndex(size=$size, evicted=${evicted.size})"
+
+    /** Rebuilds from [rows], keeping the pending eviction record. */
+    private fun withRows(rows: List<ShotEntry>): ShotIndex = ShotIndex(rows, evicted)
 
     companion object {
 
@@ -94,7 +154,8 @@ class ShotIndex private constructor(raw: List<ShotEntry>) {
          * rewritten whole on every save: at 2000 rows that is well under a
          * megabyte and a couple of milliseconds on a mid-range phone, and it
          * is far more than a phone gallery needs. Past the cap the oldest rows
-         * fall out of the index (their files are left alone).
+         * fall out of the index, are reported through [evicted], and their
+         * master files are deleted - not orphaned.
          */
         const val MAX_ENTRIES: Int = 2000
 

@@ -25,6 +25,9 @@
         It cannot simply be deleted while minSdk is 28 either: the modern path's RELATIVE_PATH and
         IS_PENDING columns were both added in API 29, so on API 28 there is no permission-free way
         to put a photo into the shared gallery.
+
+        The self-test's `storage_permission` check reads this grant on API 28 and reports it, because
+        the audit found the gallery can never work there without it.
     -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
@@ -51,6 +54,21 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!--
+                The self-test action, so a headless run can be started without naming the component:
+
+                    adb shell am start -a app.sightline.SELF_TEST -n app.sightline/.MainActivity
+
+                The activity is already exported, so this filter adds no reachability that did not
+                exist; what it adds is a name for the one thing a scripted device run wants to do.
+                MainActivity ignores the action entirely on a release build, so the filter cannot be
+                used to make a shipped app do anything a user could not already do by launching it.
+            -->
+            <intent-filter>
+                <action android:name="app.sightline.SELF_TEST" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
     </application>

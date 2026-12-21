@@ -53,3 +53,45 @@ internal fun expanded(rect: DetectRect, by: Float = 0.05f): DetectRect = DetectR
 /** How many photos the coach asked for in one frame's command list. */
 internal fun capturesOf(commands: List<CoachCommand>): Int =
     commands.count { command -> command == CoachCommand.Capture }
+
+/**
+ * The target a fresh scan chose, in FRAME (sensor) space.
+ *
+ * WHY this exists instead of `requireNotNull(controller.scan()).rect`: those two
+ * rects live in different coordinate spaces, and confusing them is the bug that
+ * made four tests pass or fail for the wrong reason. [CoachController.scan]
+ * returns [CoachCommand.ShowTarget], whose `rect` has been through
+ * [app.sightline.coach.detect.FrameMapper.sensorToScreen] - it is SCREEN space,
+ * rotated and cropped for the preview view. [CoachController.onFrame] takes the
+ * detection in FRAME space. Feeding the screen rect back in as a detection makes
+ * `deltaCx`/`deltaCy`/`scaleRatio` describe a scene that does not exist, so the
+ * solver never aligns and any assertion about ARMED or [CoachCommand.Capture]
+ * becomes unreachable rather than true.
+ *
+ * [CoachSnapshot.targetFrame] is the same target before the mapping, which is the
+ * space the detection is in.
+ *
+ * @return the target, in normalised frame coordinates.
+ */
+internal fun scannedTarget(controller: CoachController): DetectRect {
+    requireNotNull(controller.scan()) { "the scan must produce a target" }
+    return requireNotNull(controller.snapshot().targetFrame) {
+        "a successful scan must commit a target in frame space"
+    }
+}
+
+/**
+ * A subject box of [height] centred on [at], in frame space.
+ *
+ * WHY not [centredBox]: a subject centred in the FRAME is not a subject centred
+ * in the TARGET - the scorer's crop is rarely the whole frame - so a fixture
+ * built with [centredBox] against a real crop carries a constant positional
+ * error in `deltaCx`/`deltaCy` and can sit outside the solver's dead-band even
+ * though the user has done exactly what they were told.
+ */
+internal fun subjectOfSize(at: DetectRect, height: Float): DetectRect = DetectRect(
+    left = at.cx - height * 0.75f / 2f,
+    top = at.cy - height / 2f,
+    right = at.cx + height * 0.75f / 2f,
+    bottom = at.cy + height / 2f,
+)

@@ -1,14 +1,35 @@
 package app.sightline
 
+import android.content.Intent
 import android.os.Bundle
 import android.util.Log
+import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import app.sightline.camera.probe.CameraProbe
 import app.sightline.camera.probe.toJson
 import app.sightline.core_ui.theme.SightlineTheme
+import app.sightline.selftest.SELF_TEST_INTENT_ACTION
+import app.sightline.selftest.SELF_TEST_INTENT_EXTRA
+import app.sightline.selftest.SELF_TEST_TAG
+import app.sightline.selftest.SelfTestEntryPoint
+import app.sightline.selftest.SelfTestRunner
+import app.sightline.selftest.SelfTestScreen
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
@@ -25,16 +46,105 @@ import kotlinx.coroutines.launch
  * from its own `ON_DESTROY` observer, so the sensor is released when this activity is destroyed
  * and a recreated activity binds a fresh session rather than inheriting a stale one. Adding a
  * second teardown here would at best be a no-op and at worst fight CameraX for the camera.
+ *
+ * ## The on-device self-test
+ *
+ * This class is the only place the self-test is reachable from, for two reasons. It is allowed to
+ * change, and the shell is not: [SightlineApp] has no version label to long-press and the probe
+ * screen is owned by a module this change does not touch. So the debug-build entry point is a chip
+ * drawn beside the shell ([SightlineRoot]) and the headless entry point is an intent extra handled
+ * in [onCreate] before any content is set.
+ *
+ * Both paths are DEBUG-only. A release build ignores the extra and shows no chip, because a screen
+ * that takes the camera and writes a hardware fingerprint is an instrument, not a feature of the
+ * product a user installs.
  */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Headless first, and return: the self-test must not share the process with a live
+        // viewfinder, because two CameraX bindings compete for one sensor and the second fails with
+        // "already in use" - which would be reported as a camera_bind failure that is really a
+        // harness collision.
+        if (startSelfTestIfRequested()) return
         scheduleProbeReport()
         setContent {
             SightlineTheme {
-                SightlineApp()
+                SightlineRoot()
             }
         }
+    }
+
+    /**
+     * Handles a self-test request that arrives while the activity is already running.
+     *
+     * Why [recreate] instead of running the suite from here: the viewfinder is mounted, and it owns
+     * the camera. Recreating disposes that composition - which releases the sensor through the
+     * viewfinder's own `DisposableEffect` - and then [onCreate] takes the headless path with nothing
+     * else holding the camera. It is one extra activity start, once, for a diagnostic run.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (BuildConfig.DEBUG && isSelfTestRequested(intent)) {
+            recreate()
+        }
+    }
+
+    /**
+     * Runs the suite without showing UI, writes the report, and finishes.
+     *
+     * WHY this exists: the user who runs this may never type an `adb` command, but the one time he
+     * can be talked through a single `adb shell am start` line - or a scripted device run is set up -
+     * the whole suite runs, writes `filesDir/selftest/report-<timestamp>.json` and logs every check
+     * under [SELF_TEST_TAG], with no one tapping anything.
+     *
+     * @return true when the caller must not set content because a headless run owns the activity.
+     */
+    private fun startSelfTestIfRequested(): Boolean {
+        if (!isSelfTestRequested(intent)) return false
+        if (!BuildConfig.DEBUG) {
+            Log.w(SELF_TEST_TAG, "a self-test was requested on a release build; ignoring it")
+            return false
+        }
+        // A one-pixel PreviewView in the window: CameraX binds a surface provider for the preview
+        // use case, and a provider whose view is not in a hierarchy can leave the bind waiting.
+        val previewView = PreviewView(this)
+        addContentView(previewView, ViewGroup.LayoutParams(1, 1))
+        lifecycleScope.launch {
+            val runner = SelfTestRunner(
+                context = this@MainActivity,
+                previewView = previewView,
+                lifecycleOwner = this@MainActivity,
+            )
+            try {
+                val run = runner.runAndWrite()
+                Log.i(SELF_TEST_TAG, "headless run finished: " + run.checks.size + " checks")
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Throwable) {
+                Log.w(SELF_TEST_TAG, "headless run failed", error)
+            } finally {
+                finish()
+            }
+        }
+        return true
+    }
+
+    /**
+     * True when this launch is asking for a self-test.
+     *
+     * Both spellings are accepted - a boolean extra and the action - because the documented command
+     * uses the extra and a scripted run is easier to write with the action. The extra is read as
+     * `Any` and compared rather than read with `getBooleanExtra`, which throws
+     * `ClassCastException` when the caller passed `--es ... true` instead of `--ez`.
+     */
+    private fun isSelfTestRequested(intent: Intent?): Boolean {
+        if (intent == null) return false
+        if (intent.action == SELF_TEST_INTENT_ACTION) return true
+        val extra: Any? = intent.extras?.get(SELF_TEST_INTENT_EXTRA)
+        if (extra == true || extra == 1) return true
+        return (extra as? String)?.equals("true", ignoreCase = true) == true
     }
 
     /**
@@ -77,5 +187,39 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         const val PROBE_LOG_TAG = "SIGHTLINE_PROBE"
+    }
+}
+
+/**
+ * The shell, plus the debug-build self-test entry point.
+ *
+ * Why the self-test REPLACES the shell rather than drawing over it: the viewfinder holds the camera
+ * for as long as it is composed, and the self-test needs the camera. Drawing the self-test on top
+ * would leave two bindings competing for one sensor, and the report would say the camera does not
+ * bind - which is true, and is the harness's fault rather than the app's. Unmounting the viewfinder
+ * lets its own `DisposableEffect` release the sensor, which is the same path a user takes when they
+ * leave the camera.
+ *
+ * Why a chip and not a long-press on the version label: there is no version label in the shell, and
+ * adding one would mean editing `SightlineApp` - outside this change. A tap is also the right
+ * gesture for the person who actually runs this.
+ */
+@Composable
+private fun SightlineRoot() {
+    var selfTestOpen by remember { mutableStateOf(false) }
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (BuildConfig.DEBUG && selfTestOpen) {
+            SelfTestScreen(onClose = { selfTestOpen = false })
+        } else {
+            SightlineApp()
+            if (BuildConfig.DEBUG) {
+                SelfTestEntryPoint(
+                    onOpen = { selfTestOpen = true },
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 12.dp, top = 48.dp),
+                )
+            }
+        }
     }
 }

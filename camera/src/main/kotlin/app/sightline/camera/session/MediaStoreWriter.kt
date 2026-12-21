@@ -1,8 +1,10 @@
 package app.sightline.camera.session
 
+import android.Manifest
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.database.Cursor
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -11,6 +13,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.IOException
@@ -140,6 +143,22 @@ class MediaStoreWriter(
         capturedAt: Long,
         onRowInserted: (Uri) -> Unit,
     ): GalleryPublishResult {
+        // Last line of defence for the permission rule. [CaptureController] asks for the grant
+        // before it calls this, but a writer that is driven directly (a test double, a future
+        // export path, a caller that forgot) must not attempt a write the platform will refuse: on
+        // API 28 the attempt would throw SecurityException inside the insert and the user would be
+        // told "publish failed", which names the wrong problem and suggests nothing they can do.
+        // Refusing here returns a result that says the storage grant is missing, so the
+        // confirmation can say the same thing.
+        if (MediaStoreNaming.needsLegacyWritePermission(apiLevel) && !hasLegacyWritePermission()) {
+            val refusal = MediaStoreWriteException(LegacyWritePermission.refusalDetail(apiLevel))
+            Log.w(
+                TAG,
+                "Publish skipped for ${source.name}: ${LegacyWritePermission.refusalDetail(apiLevel)}",
+            )
+            return GalleryPublishResult.storagePermissionRefused(refusal)
+        }
+
         if (!source.isFile) {
             val failure = MediaStoreWriteException(
                 "Cannot publish ${source.absolutePath}: the file does not exist or is not a file.",
@@ -257,6 +276,19 @@ class MediaStoreWriter(
             attemptFailures = ArrayList(attemptFailures),
         )
     }
+
+    /**
+     * Whether `WRITE_EXTERNAL_STORAGE` is held right now.
+     *
+     * Only meaningful on the legacy levels; on API 29+ the permission is declared with
+     * `maxSdkVersion="28"`, so the probe answers "denied" on every modern device and consulting it
+     * there would produce a permanent false refusal. Callers must gate on
+     * [MediaStoreNaming.needsLegacyWritePermission] first, as [publish] does.
+     */
+    private fun hasLegacyWritePermission(): Boolean = ContextCompat.checkSelfPermission(
+        appContext,
+        Manifest.permission.WRITE_EXTERNAL_STORAGE,
+    ) == PackageManager.PERMISSION_GRANTED
 
     /**
      * Deletes a row this writer inserted, for a caller that was cancelled after the insert.
@@ -1165,6 +1197,10 @@ data class AttemptFailure(
  * @param exifCopied whether the metadata was carried over. False is a warning, never a failure.
  * @param failure the combined failure when nothing was published, null on success.
  * @param attemptFailures each attempt that lost, in the order they ran.
+ * @param storagePermissionRefused true when the publish was skipped because the storage grant an
+ *   API 28 device needs was not held. Kept as its own flag rather than folded into [failure]
+ *   because it changes what the user is told: "publish failed" is a dead end, "allow storage
+ *   access" is something they can do.
  */
 data class GalleryPublishResult(
     val uri: Uri?,
@@ -1173,6 +1209,7 @@ data class GalleryPublishResult(
     val exifCopied: Boolean,
     val failure: Throwable?,
     val attemptFailures: List<AttemptFailure>,
+    val storagePermissionRefused: Boolean = false,
 ) {
 
     /** True when the photo reached the gallery, by either route. */
@@ -1180,7 +1217,11 @@ data class GalleryPublishResult(
 
     /** What the confirmation should say. See [PublishPolicy.confirmationFor]. */
     val confirmation: CaptureConfirmation
-        get() = PublishPolicy.confirmationFor(published = succeeded, exifCopied = exifCopied)
+        get() = PublishPolicy.confirmationFor(
+            published = succeeded,
+            exifCopied = exifCopied,
+            storagePermissionRefused = storagePermissionRefused,
+        )
 
     /** One line for the log, so a single grep answers "what happened to this shot". */
     fun summary(): String = if (succeeded) {
@@ -1202,6 +1243,23 @@ data class GalleryPublishResult(
             failure = failure,
             attemptFailures = emptyList(),
         )
+
+        /**
+         * No attempt was made because the storage grant an API 28 device needs is not held.
+         *
+         * Distinct from [invalidSource] only in the flag it sets, but that flag is the difference
+         * between telling the user their photo is stuck and telling them how to unstick it.
+         */
+        fun storagePermissionRefused(failure: Throwable): GalleryPublishResult =
+            GalleryPublishResult(
+                uri = null,
+                absolutePath = null,
+                attempt = null,
+                exifCopied = false,
+                failure = failure,
+                attemptFailures = emptyList(),
+                storagePermissionRefused = true,
+            )
     }
 }
 
@@ -1406,6 +1464,15 @@ enum class CaptureConfirmation(val message: String) {
 
     /** The photo exists in app storage only; the gallery has nothing. */
     SavedToAppOnly("Saved to app only"),
+
+    /**
+     * The photo exists in app storage only *and* the user can fix it.
+     *
+     * The gallery publish on Android 9 needs `WRITE_EXTERNAL_STORAGE`, and a refusal is not a
+     * publish failure the user has to live with: it is a settings change they can make. Wording it
+     * as "publish failed" would send them looking for a bug instead of a switch.
+     */
+    SavedToAppOnlyStoragePermissionRefused(LegacyWritePermission.refusalMessage()),
 }
 
 /**
@@ -1460,11 +1527,19 @@ object PublishPolicy {
      *
      * @param published whether the photo reached the gallery by either attempt.
      * @param exifCopied whether the metadata came with it. Ignored when [published] is false.
+     * @param storagePermissionRefused whether the publish was skipped because the storage grant an
+     *   API 28 device needs was not held. Checked before the plain "app only" answer because it is
+     *   the same outcome with a different next step for the user.
      */
-    fun confirmationFor(published: Boolean, exifCopied: Boolean): CaptureConfirmation = when {
-        !published -> CaptureConfirmation.SavedToAppOnly
-        exifCopied -> CaptureConfirmation.SavedToGallery
-        else -> CaptureConfirmation.SavedToGalleryMetadataIncomplete
+    fun confirmationFor(
+        published: Boolean,
+        exifCopied: Boolean,
+        storagePermissionRefused: Boolean = false,
+    ): CaptureConfirmation = when {
+        published && exifCopied -> CaptureConfirmation.SavedToGallery
+        published -> CaptureConfirmation.SavedToGalleryMetadataIncomplete
+        storagePermissionRefused -> CaptureConfirmation.SavedToAppOnlyStoragePermissionRefused
+        else -> CaptureConfirmation.SavedToAppOnly
     }
 
     /**

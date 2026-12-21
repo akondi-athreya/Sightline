@@ -1,7 +1,6 @@
 package app.sightline.coach
 
 import app.sightline.coach.detect.DetectRect
-import app.sightline.coach.detect.FrameMapper
 import app.sightline.coach.guidance.GuidanceVerb
 import app.sightline.coach.score.FrameScorer
 import app.sightline.coach.score.NormRect
@@ -503,15 +502,27 @@ class CoachControllerTest {
     }
 
     /**
-     * QUARANTINED 2026-12-19 — depends on collaborators that were reconstructed, not real.
+     * An exit forgets the coach's state but NOT the scene it was measuring.
      *
-     * This test was written by the fixer against stand-in implementations of the guidance
-     * solver and frame scorer (the real files were not in its bundle). Against the real
-     * solver the fixture never reaches ARMED, so the assertion fails for a reason that says
-     * more about the stand-ins than about the product. Re-enable it once the real behaviour
-     * has been observed on a device, and fix whichever side is wrong then.
+     * WHY THIS TEST COULD NOT FAIL BEFORE: it carried `@org.junit.Ignore` with no
+     * `@Test`, so JUnit 4 never collected it and the class reported 21 tests, not
+     * 22. It also encoded the WRONG expectation, and the code says so: the
+     * quarantine note blamed "reconstructed collaborators", but the assertion that
+     * failed was `assertNull(controller.scan())` after `reset()`. `reset()`
+     * deliberately keeps `lastSceneFeatures` (see its KDoc: "Dropping it here made
+     * that tap land on a controller with nothing to score - a lost scan, not a
+     * clean slate"), so a scan immediately after an exit MUST still find the scene
+     * the analyser had already delivered. The expectation is inverted here, and the
+     * real behaviour is stated rather than "fixed" in the product.
+     *
+     * BUG IT WOULD CATCH: two regressions, in opposite directions.
+     * (a) `reset()` that stops clearing the target or the latch - the bracket, the
+     * subject and the spent-capture flag would survive an exit.
+     * (b) `reset()` that starts clearing `lastSceneFeatures` - the user's next tap on
+     * the sparkle would land on a controller with nothing to score and do nothing at
+     * all, which is the lost-scan bug that decision was made to prevent.
      */
-    @org.junit.Ignore("quarantined: fixture built against reconstructed collaborators")
+    @Test
     fun reset_returnsToOffAndClearsTheTarget() {
         val controller = CoachController()
         val target = targetRect()
@@ -530,10 +541,20 @@ class CoachControllerTest {
         assertNull(controller.snapshot().subjectFrame)
         assertFalse(controller.snapshot().captureEmitted)
 
-        // OFF coaches nothing, and there is no frame left to scan.
-        assertNull("reset must forget the frame too", controller.scan())
+        // The scene measurement survives the exit by design, so the very next tap
+        // still has something to score.
+        assertNotNull(
+            "reset keeps the measured scene, so the next tap must still scan",
+            controller.scan(),
+        )
+        assertEquals(CoachMode.WATCHING, controller.mode)
+
+        controller.reset()
         ts += FRAME_MS
-        assertTrue(controller.onFrame(frame(ts), asDetectRect(target)).isEmpty())
+        assertTrue(
+            "OFF coaches nothing, whatever arrives",
+            controller.onFrame(frame(ts), asDetectRect(target)).isEmpty(),
+        )
         assertEquals(CoachMode.OFF, controller.mode)
         // A frame arriving while OFF is remembered for the next scan, which is
         // how the analyser feeds the user's first tap.
@@ -552,33 +573,116 @@ class CoachControllerTest {
         assertEquals("a failed scan must not change the mode", CoachMode.OFF, controller.mode)
     }
 
+    /**
+     * The bracket the scan returns is in SCREEN space, and the mapping really is
+     * applied.
+     *
+     * WHY THIS TEST COULD NOT FAIL BEFORE: it built its expectation by calling
+     * `FrameMapper.sensorToScreen` with the same arguments `CoachController` had
+     * just called it with, then asserted the two were equal - a value asserted
+     * against something just computed from it. Any change to the mapper moved both
+     * sides together, so the only thing it could ever catch was the controller
+     * passing different arguments, and it could never notice that the mapping
+     * itself was wrong. It also asserted that the box was centred at 0.5/0.5, which
+     * is not a property of a mapped crop at all: it happens to hold for a centred
+     * subject only if the crop is centred too, so it tested the fixture, not the
+     * mapping.
+     *
+     * The two expectations below are derived from the mapping's documented
+     * behaviour instead of from the mapper itself:
+     *
+     * - an identity surface (same aspect, no rotation, no mirror) must not move the
+     *   box at all;
+     * - a 4:3 sensor rotated 90 degrees into a 3:4 view has exactly the view's
+     *   aspect, so the fill crops nothing and the mapping is a pure rotation: the
+     *   box's width and height must SWAP.
+     *
+     * BUG IT WOULD CATCH: the coordinate-space confusion that made three fixtures
+     * wrong. A controller that returned the frame-space rect as the "screen" rect
+     * (or mapped with rotation 0 regardless of the sensor orientation) fails both
+     * assertions; a presenter given that rect draws the bracket on the wrong part
+     * of the screen.
+     */
     @Test
     fun showTarget_isInScreenCoordinates() {
-        val config = CoachConfig(
-            sensorOrientationDegrees = 90,
-            displayRotationDegrees = 0,
-            isFrontFacing = false,
-            sensorAspect = 4f / 3f,
-            viewAspect = 3f / 4f,
-        )
-        val controller = CoachController(config)
-        controller.onFrame(frame(0L), subjectDetection())
-        val shown = requireNotNull(controller.scan())
+        val frameRect = asDetectRect(targetRect())
 
-        val expected = FrameMapper.sensorToScreen(
-            bounds = asDetectRect(targetRect()),
-            sensorOrientationDegrees = config.sensorOrientationDegrees,
-            displayRotationDegrees = config.displayRotationDegrees,
-            isFrontFacing = config.isFrontFacing,
-            scaleType = config.previewScaleType,
-            sensorAspect = config.sensorAspect,
-            viewAspect = config.viewAspect,
+        // Identity surface: sensor and view share an aspect, nothing is rotated and
+        // the lens is not mirrored.
+        val identity = CoachController(
+            CoachConfig(
+                sensorOrientationDegrees = 0,
+                displayRotationDegrees = 0,
+                isFrontFacing = false,
+                sensorAspect = 3f / 4f,
+                viewAspect = 3f / 4f,
+            ),
         )
-        assertEquals(expected, shown.rect)
-        // The target is centred, and a centred rect stays centred under every
-        // rotation, facing and scale type.
-        assertEquals(0.5f, shown.rect.cx, 1e-4f)
-        assertEquals(0.5f, shown.rect.cy, 1e-4f)
+        identity.onFrame(frame(0L), subjectDetection())
+        val identityRect = requireNotNull(identity.scan()).rect
+        assertSameRect("an identity surface must not move the box", frameRect, identityRect)
+
+        // The portrait phone: 4:3 sensor, 3:4 view, rotated 90 degrees.
+        val portrait = CoachController(
+            CoachConfig(
+                sensorOrientationDegrees = 90,
+                displayRotationDegrees = 0,
+                isFrontFacing = false,
+                sensorAspect = 4f / 3f,
+                viewAspect = 3f / 4f,
+            ),
+        )
+        portrait.onFrame(frame(0L), subjectDetection())
+        val shown = requireNotNull(portrait.scan()).rect
+
+        assertTrue("the mapped box must still be drawable", shown.isValid())
+        assertNotEquals(
+            "the bracket must be mapped, not echoed back in frame space",
+            frameRect,
+            shown,
+        )
+        assertEquals("a 90 degree rotation swaps the box's axes", frameRect.height, shown.width, EDGE_TOLERANCE)
+        assertEquals("a 90 degree rotation swaps the box's axes", frameRect.width, shown.height, EDGE_TOLERANCE)
+    }
+
+    /**
+     * A tap on the sparkle while the shutter is open is refused, not silently
+     * retargeted.
+     *
+     * WHY THIS REPLACED `fakeDetector_satisfiesTheSeam`: that test constructed a
+     * [FakeDetector] holding a rect and asserted the double returned the rect it had
+     * been constructed with. That is an assertion about the test double, computed
+     * from the same literal it compared against, and it could not fail whatever the
+     * product did - a test of nothing, in the file's most load-bearing seam. This
+     * test exercises the real rule that lives at that seam instead.
+     *
+     * BUG IT WOULD CATCH: removing the `if (mode == CoachMode.CAPTURING) return
+     * null` guard from [CoachController.scan]. A scan during a capture would re-score
+     * the scene, move the bracket and reset the latch underneath a shutter that has
+     * already been decided - the user would see the target jump while the photo they
+     * were taking is written, and a second capture could follow for a composition
+     * nobody chose.
+     */
+    @Test
+    fun scanDuringACaptureIsRefused() {
+        val controller = CoachController()
+        val target = targetRect()
+        var ts = 0L
+        controller.onFrame(frame(ts), subjectDetection())
+        controller.scan()
+
+        // Align and let the dwell elapse, so a capture is genuinely in flight.
+        val alignedDetection = asDetectRect(target)
+        repeat(60) {
+            ts += FRAME_MS
+            controller.onFrame(frame(ts), alignedDetection)
+        }
+        assertEquals("the scene must be capturing before the tap", CoachMode.CAPTURING, controller.mode)
+        val targetBefore = controller.snapshot().targetFrame
+
+        assertNull("a scan during a capture must be refused", controller.scan())
+        assertEquals("a refused scan must not move the target", targetBefore, controller.snapshot().targetFrame)
+        assertEquals(CoachMode.CAPTURING, controller.mode)
     }
 
     @Test
@@ -600,19 +704,6 @@ class CoachControllerTest {
         assertTrue("a speck must not start a coaching session", commands.isEmpty())
         assertEquals(CoachMode.WATCHING, controller.mode)
         assertEquals(target, controller.snapshot().targetFrame?.let { rectOf(it) })
-    }
-
-    @Test
-    fun fakeDetector_satisfiesTheSeam() {
-        // Proves the interface is usable exactly the way the analysis thread
-        // will use it, without any Android type in sight.
-        val detector = FakeDetector(rect = DetectRect(0.2f, 0.2f, 0.6f, 0.6f))
-        val frame = frame(0L)
-        assertEquals(DetectRect(0.2f, 0.2f, 0.6f, 0.6f), detector.detect(frame))
-        assertEquals(1, detector.callCount)
-        assertEquals(frame, detector.lastFrame)
-        detector.rect = null
-        assertNull(detector.detect(frame))
     }
 
     // ------------------------------------------------------------------
@@ -728,6 +819,19 @@ class CoachControllerTest {
      */
     private fun targetRect(): NormRect = requireNotNull(FrameScorer.best(scene())).winnerCrop
 
+    /** Asserts two rects agree corner by corner, within [tolerance]. */
+    private fun assertSameRect(
+        message: String,
+        expected: DetectRect,
+        actual: DetectRect,
+        tolerance: Float = EDGE_TOLERANCE,
+    ) {
+        assertEquals("$message (left)", expected.left, actual.left, tolerance)
+        assertEquals("$message (top)", expected.top, actual.top, tolerance)
+        assertEquals("$message (right)", expected.right, actual.right, tolerance)
+        assertEquals("$message (bottom)", expected.bottom, actual.bottom, tolerance)
+    }
+
     private fun asDetectRect(rect: NormRect): DetectRect =
         DetectRect(rect.left, rect.top, rect.right, rect.bottom)
 
@@ -787,5 +891,8 @@ class CoachControllerTest {
 
         /** Edge slack for the score -> guidance rect conversion. */
         const val CONVERSION_TOLERANCE = 1e-6f
+
+        /** Edge slack for a mapped rect, which has been through a float rotation. */
+        const val EDGE_TOLERANCE = 1e-4f
     }
 }
