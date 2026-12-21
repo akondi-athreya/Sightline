@@ -80,8 +80,8 @@ class TraceRecorder(
     private var lastInfoAtMs: Long = 0L
 
     /** How many events were discarded because the buffer was full. Never negative. */
-    val droppedCount: Int
-        @Synchronized get() = droppedEvents
+    @Synchronized
+    fun droppedCount(): Int = droppedEvents
 
     /** How many repeated identical [Level.INFO] events were suppressed by the throttle. */
     val throttledCount: Int
@@ -133,7 +133,7 @@ class TraceRecorder(
      *   detail; may be null.
      */
     @Synchronized
-    fun error(area: String, event: String, detail: String? = null, throwable: Throwable? = null) {
+    fun error(area: String, event: String, throwable: Throwable, detail: String? = null) {
         absorb(Unit) { record(Level.ERROR, area, event, detail, throwable) }
     }
 
@@ -147,8 +147,8 @@ class TraceRecorder(
      * way. Both call shapes are exercised in `TraceRecorderTest`.
      */
     @Synchronized
-    fun error(area: String, event: String, throwable: Throwable) {
-        absorb(Unit) { record(Level.ERROR, area, event, null, throwable) }
+    fun error(area: String, event: String, detail: String? = null) {
+        absorb(Unit) { record(Level.ERROR, area, event, detail, null) }
     }
 
     /**
@@ -197,7 +197,7 @@ class TraceRecorder(
      * @return the number of lines appended; 0 when there was nothing new or the write failed.
      */
     @Synchronized
-    fun flushTo(file: File): Int = absorb(0) {
+    fun flushTo(file: File): Boolean = absorb(false) {
         val pending = buffer.size - flushedEvents
         if (pending <= 0) {
             return@absorb 0
@@ -219,7 +219,7 @@ class TraceRecorder(
      * [flushTo] for a path string, so a call site holding a path does not have to build a [File].
      */
     @Synchronized
-    fun flushTo(path: String): Int = absorb(0) { flushTo(File(path)) }
+    fun flushTo(path: String): Boolean = flushTo(File(path))
 
     /**
      * The counts to hand to [TraceReport], read under one lock so the header agrees with a
