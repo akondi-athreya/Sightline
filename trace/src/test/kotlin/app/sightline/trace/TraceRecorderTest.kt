@@ -64,7 +64,7 @@ class TraceRecorderTest {
         val events = recorder.snapshot()
         assertEquals(5, events.size)
         assertEquals(listOf("e3", "e4", "e5", "e6", "e7"), events.map { it.event })
-        assertEquals(3, recorder.droppedCount)
+        assertEquals(3, recorder.droppedCount())
         assertEquals(0, recorder.failureCount)
     }
 
@@ -77,10 +77,10 @@ class TraceRecorderTest {
             recorder.info("camera", "e$index")
         }
         assertEquals(3, recorder.eventCount)
-        assertEquals(0, recorder.droppedCount)
+        assertEquals(0, recorder.droppedCount())
         recorder.info("camera", "e3")
         assertEquals(3, recorder.eventCount)
-        assertEquals(1, recorder.droppedCount)
+        assertEquals(1, recorder.droppedCount())
     }
 
     @Test
@@ -169,7 +169,7 @@ class TraceRecorderTest {
 
         assertEquals("a worker was interrupted", 0, failures.get())
         assertEquals("the recorder absorbed an exception", 0, recorder.failureCount)
-        assertEquals("the recorder dropped an event it had room for", 0, recorder.droppedCount)
+        assertEquals("the recorder dropped an event it had room for", 0, recorder.droppedCount())
 
         val events = recorder.snapshot()
         assertEquals(threadCount * perThread, events.size)
@@ -526,7 +526,7 @@ class TraceRecorderTest {
     @Test
     fun errorKeepsBothTheContextAndTheException() {
         val recorder = recorderOf(FakeClock())
-        recorder.error("capture", "write_failed", "output: /dcim/a.jpg", IllegalArgumentException("bad uri"))
+        recorder.error("capture", "write_failed", IllegalArgumentException("bad uri"), "output: /dcim/a.jpg")
         val detail = recorder.snapshot().single().detail
         assertNotNull(detail)
         assertTrue(detail.orEmpty().startsWith("output: /dcim/a.jpg"))
@@ -563,11 +563,11 @@ class TraceRecorderTest {
             clock.elapsed = index.toLong()
             recorder.info("camera", "e$index")
         }
-        assertEquals(2, recorder.droppedCount)
+        assertEquals(2, recorder.droppedCount())
         recorder.clear()
         assertEquals(0, recorder.eventCount)
         assertEquals(0, recorder.snapshot().size)
-        assertEquals(0, recorder.droppedCount)
+        assertEquals(0, recorder.droppedCount())
         assertEquals(0, recorder.throttledCount)
         assertEquals(0, recorder.failureCount)
         recorder.info("camera", "after")
@@ -630,7 +630,7 @@ class TraceRecorderTest {
         assertEquals(2, recorder.flushTo(file))
         clock.elapsed = 4_000L
         recorder.info("camera", "e")
-        assertEquals(1, recorder.droppedCount)
+        assertEquals(1, recorder.droppedCount())
         assertEquals(1, recorder.flushTo(file))
 
         val written = file.readLines(StandardCharsets.UTF_8).map { it.substringAfterLast(' ') }
