@@ -185,8 +185,13 @@ object TraceReport {
         builder.append(device.versionName).append(" (").append(device.versionCode).append(")\n")
         builder.append(device.manufacturer).append(' ').append(device.model)
         builder.append(" - Android ")
-        if (device.release.isNotEmpty()) builder.append(device.release).append(' ')
-        builder.append("(API ").append(device.sdkInt).append(")\n")
+        if (device.release.isEmpty()) {
+            // No release string supplied: keep the original wording rather than "Android (API 33)".
+            builder.append("API ").append(device.sdkInt)
+        } else {
+            builder.append(device.release).append(" (API ").append(device.sdkInt).append(')')
+        }
+        builder.append('\n')
         if (device.screenWidthPx > 0 && device.screenHeightPx > 0) {
             builder.append("screen ").append(device.screenWidthPx).append('x')
             builder.append(device.screenHeightPx).append(" px")

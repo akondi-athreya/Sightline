@@ -587,7 +587,7 @@ class TraceRecorderTest {
         recorder.info("camera", "a")
         clock.elapsed = 2_000L
         recorder.info("camera", "b")
-        assertEquals(2, recorder.flushTo(file))
+        assertTrue(recorder.flushTo(file))
         val afterFirst = file.readLines(StandardCharsets.UTF_8)
         assertEquals(2, afterFirst.size)
         assertTrue(afterFirst[0].endsWith("a"))
@@ -595,17 +595,17 @@ class TraceRecorderTest {
 
         clock.elapsed = 3_000L
         recorder.info("camera", "c")
-        assertEquals(1, recorder.flushTo(file))
+        assertTrue(recorder.flushTo(file))
         val afterSecond = file.readLines(StandardCharsets.UTF_8)
         assertEquals(3, afterSecond.size)
         assertTrue(afterSecond[2].endsWith("c"))
 
         // A third flush with nothing new must write nothing at all, not repeat the last two.
-        assertEquals(0, recorder.flushTo(file))
+        assertFalse(recorder.flushTo(file))
         assertEquals(3, file.readLines(StandardCharsets.UTF_8).size)
 
         // The same via the path overload, for a call site that holds a String.
-        assertEquals(0, recorder.flushTo(file.absolutePath))
+        assertFalse(recorder.flushTo(file.absolutePath))
         directory.deleteRecursively()
     }
 
@@ -619,7 +619,7 @@ class TraceRecorderTest {
         clock.elapsed = 1_000L
         recorder.info("camera", "a")
         recorder.info("camera", "b")
-        assertEquals(2, recorder.flushTo(file))
+        assertTrue(recorder.flushTo(file))
 
         // Two more events fit; the fifth evicts "a" from the head, so the flushed offset must
         // follow it or the next flush repeats "b" and skips "e".
@@ -627,11 +627,11 @@ class TraceRecorderTest {
         recorder.info("camera", "c")
         clock.elapsed = 3_000L
         recorder.info("camera", "d")
-        assertEquals(2, recorder.flushTo(file))
+        assertTrue(recorder.flushTo(file))
         clock.elapsed = 4_000L
         recorder.info("camera", "e")
         assertEquals(1, recorder.droppedCount())
-        assertEquals(1, recorder.flushTo(file))
+        assertTrue(recorder.flushTo(file))
 
         val written = file.readLines(StandardCharsets.UTF_8).map { it.substringAfterLast(' ') }
         assertEquals(listOf("a", "b", "c", "d", "e"), written)
@@ -662,7 +662,7 @@ class TraceRecorderTest {
         val directory = Files.createTempDirectory("sightline-trace-empty").toFile()
         val file = File(directory, "trace.txt")
         val recorder = recorderOf(FakeClock())
-        assertEquals(0, recorder.flushTo(file))
+        assertFalse(recorder.flushTo(file))
         assertFalse(file.exists())
         assertEquals(0, recorder.failureCount)
         directory.deleteRecursively()
