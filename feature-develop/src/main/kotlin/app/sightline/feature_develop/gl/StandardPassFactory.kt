@@ -1,6 +1,7 @@
 package app.sightline.feature_develop.gl
 
 import android.opengl.GLES30
+import app.sightline.render.graph.UniformValue
 import java.nio.Buffer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
