@@ -118,7 +118,9 @@ class CaptureFlowTest {
     private fun shutterIsEnabled(): Boolean {
         val nodes = composeRule.onAllNodesWithTag(SightlineTestTags.SHUTTER).fetchSemanticsNodes()
         if (nodes.isEmpty()) return false
-        return nodes.first().config.getOrNull(SemanticsProperties.Disabled) == null
+        // contains() rather than a nullable lookup: this Compose version's SemanticsConfiguration
+        // has no getOrNull, and presence of the Disabled key is exactly the fact being tested.
+        return !nodes.first().config.contains(SemanticsProperties.Disabled)
     }
 
     private companion object {
