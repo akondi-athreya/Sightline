@@ -36,6 +36,9 @@ dependencies {
     implementation(libs.compose.ui.tooling.preview)
     debugImplementation(libs.compose.ui.tooling)
     testImplementation(libs.junit)
+    // JUnit 5 is available so a test may use either API; the vintage engine runs the JUnit 4
+    // tests that make up most of this module.
+    testImplementation(libs.junit.jupiter)
 }
 
 kotlin {
