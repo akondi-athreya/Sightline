@@ -436,6 +436,8 @@ class CoachEscapeTest {
                 width = FRAME_WIDTH,
                 height = FRAME_HEIGHT,
                 luma = luma,
+                rotationDegrees = 0,
+                sensorOrientation = 90,
                 timestampMs = timestampMs,
             )
         }
