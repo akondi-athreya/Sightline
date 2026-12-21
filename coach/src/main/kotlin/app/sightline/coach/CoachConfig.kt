@@ -18,14 +18,63 @@ import app.sightline.coach.detect.PreviewScaleType
  * millisecond timings halve, which is why they are expressed in frames (a
  * dwell of "8 frames" still means "about a quarter second" on either).
  *
- * @property autoCaptureDwellFrames how many CONSECUTIVE frames the solver must
- *   report ALIGNED before the shutter fires. Default 8 = about 265 ms at 30 fps.
- *   WHY this and not 1: the solver already requires five good frames to say
- *   ALIGNED, but a hand-held phone keeps drifting, and firing on the first
+ * @property autoCaptureDwellFrames the length of the dwell window, in frames,
+ *   that has to be filled before the shutter fires. Default 8 = about 265 ms at
+ *   30 fps. WHY this and not 1: the solver already requires five good frames to
+ *   say ALIGNED, but a hand-held phone keeps drifting, and firing on the first
  *   aligned frame produced photos taken a frame or two before the user stopped
  *   moving. A quarter second is long enough that the phone has visibly settled
  *   and short enough that it does not feel like the app hesitated. It is also
  *   the shortest dwell that hides a single dropped analysis frame.
+ *   It is a WINDOW, not a consecutive run - see
+ *   [autoCaptureNearMissFrames] for what may sit inside it.
+ * @property autoCaptureNearMissFrames how many NON-aligned frames the dwell
+ *   window of [autoCaptureDwellFrames] may contain while the shutter still
+ *   fires. Default 5, i.e. at least 3 of the last 8 frames must be aligned and
+ *   the current frame must be aligned. Set it to 0 for the old, strict
+ *   consecutive-run rule.
+ *   WHY the tolerance exists at all: a strict consecutive run can never complete
+ *   on a scene held at the edge of tolerance. The solver's ALIGNED is a heavily
+ *   filtered signal - it needs five consecutive good frames and a released
+ *   250 ms persistence gate (about eight frames at 30 fps) to be entered, and
+ *   only three consecutive bad frames to be dropped - so a scene at the boundary
+ *   produces aligned bursts of about three frames separated by about nine
+ *   unaligned ones. Eight consecutive aligned frames never happen: measured
+ *   against such a scene the strict rule tops out at seven in a row, one short,
+ *   and the armed ring lights and goes out and lights again while the shutter
+ *   never fires. A window that tolerates misses lets the shot fire while still
+ *   requiring the phone to have been settled recently and to be settled now.
+ *   WHY 5 and not 1 or 2: the number that matters is the ALIGNED count the
+ *   window demands, autoCaptureDwellFrames minus this value - three frames. Any
+ *   smaller tolerance demands four or more aligned frames inside eight, which
+ *   the burst length above makes impossible in exactly the case the tolerance
+ *   was added for, so 1 and 2 reproduce the strobe. WHY not 6 or more: that
+ *   demands only two aligned frames, and two is a burst the solver can produce
+ *   from a pan that merely paused, which is the trigger-happy capture the dwell
+ *   exists to prevent. Note what is NOT lost at 5: on a genuinely settled scene
+ *   the window fills with aligned frames and the shutter fires on the eighth
+ *   frame, exactly as the old rule did - the tolerance changes nothing there and
+ *   only forgives the marginal case.
+ *   Must be below [autoCaptureDwellFrames] - a tolerance that could cover the
+ *   whole window would fire on the first aligned frame.
+ * @property autoCaptureGiveUpFrames how many frames may be spent with the shot
+ *   in reach - aligned, or with at least one aligned frame still inside the dwell
+ *   window - without capturing, before the coach stops arming the ring and tells
+ *   the user to press the shutter. Default 90 = about three seconds at 30 fps of
+ *   waiting. The instruction is emitted once, and no automatic capture happens
+ *   for the rest of the attempt; a manual press still works.
+ *   WHY a ceiling at all: from the user's side a dwell that will never complete
+ *   looks exactly like one that is about to, so without a bound the app can hold
+ *   someone still indefinitely for a photo that cannot happen. A one-time
+ *   instruction turns an unbounded wait into something the user can act on, and
+ *   it is what makes the dark ring honest rather than broken.
+ *   WHY 90 and not 30: three seconds is long enough to cover a genuinely slow
+ *   settle - a subject walking into place, a phone being steadied against
+ *   something - so the ceiling does not pre-empt a shot that was about to
+ *   happen, and short enough that no one is left holding still long enough to
+ *   conclude the app has hung. Must exceed [autoCaptureDwellFrames]: a budget
+ *   shorter than one dwell would hand over before the app had been given a
+ *   chance to fire.
  * @property zoomRateLimitFrames minimum number of frames between two [CoachCommand.SetZoom]
  *   commands. Default 6 = 5 zoom commands per second at 30 fps. WHY: the camera
  *   needs several frames to apply and stabilise a zoom step, and the solver's
@@ -91,6 +140,8 @@ import app.sightline.coach.detect.PreviewScaleType
  */
 data class CoachConfig(
     val autoCaptureDwellFrames: Int = 8,
+    val autoCaptureNearMissFrames: Int = 5,
+    val autoCaptureGiveUpFrames: Int = 90,
     val zoomRateLimitFrames: Int = 6,
     val zoomStepLimit: Float = 2.0f,
     val minSubjectAreaFraction: Float = 0.002f,
@@ -115,6 +166,24 @@ data class CoachConfig(
         // zero would let the zoom command be issued every frame.
         require(autoCaptureDwellFrames >= 1) {
             "autoCaptureDwellFrames must be at least 1, was $autoCaptureDwellFrames"
+        }
+        require(autoCaptureNearMissFrames >= 0) {
+            "autoCaptureNearMissFrames must not be negative, was $autoCaptureNearMissFrames"
+        }
+        // A tolerance that could cover the whole window would mean the shutter
+        // fires on the first aligned frame after a window of misses, which is
+        // precisely the trigger-happy capture the dwell exists to prevent.
+        require(autoCaptureNearMissFrames < autoCaptureDwellFrames) {
+            "autoCaptureNearMissFrames ($autoCaptureNearMissFrames) must be below " +
+                "autoCaptureDwellFrames ($autoCaptureDwellFrames), or the dwell could " +
+                "be satisfied by a single aligned frame"
+        }
+        // A budget no longer than one dwell would hand the shutter over before
+        // the automatic path had any chance to fire.
+        require(autoCaptureGiveUpFrames > autoCaptureDwellFrames) {
+            "autoCaptureGiveUpFrames ($autoCaptureGiveUpFrames) must exceed " +
+                "autoCaptureDwellFrames ($autoCaptureDwellFrames), or the coach would " +
+                "give up before a full dwell could ever complete"
         }
         require(zoomRateLimitFrames >= 1) {
             "zoomRateLimitFrames must be at least 1, was $zoomRateLimitFrames"

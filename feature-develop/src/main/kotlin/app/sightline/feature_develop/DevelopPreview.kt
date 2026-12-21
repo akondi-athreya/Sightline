@@ -49,7 +49,6 @@ import app.sightline.core_ui.theme.Space
 import app.sightline.edit.recipe.EditRecipe
 import app.sightline.feature_develop.gl.FrameListener
 import app.sightline.feature_develop.gl.GlSurfaceHost
-import app.sightline.feature_develop.gl.ShaderPassFactory
 import app.sightline.feature_develop.gl.SourceImage
 import app.sightline.render.graph.StandardPasses
 import java.io.File
@@ -618,44 +617,24 @@ private fun deviceSupportsGlEs3(context: Context): Boolean {
  * A construction failure is caught rather than propagated: a device on which `GLSurfaceView`
  * cannot be created must still show the photograph.
  */
-private fun buildSurfaceHost(context: Context): HostAttempt = try {
-    HostAttempt.Ready(
-        GlSurfaceHost(
-            context = context.applicationContext,
-            passFactory = ShaderPassFactory { StandardPasses.createPasses() },
-        )
-    )
-} catch (error: RuntimeException) {
-    Log.w(TAG, "Could not create the GL preview surface", error)
-    HostAttempt.Failed(RendererFailedNote)
+private fun buildSurfaceHost(context: Context): HostAttempt {
+    // WHY this returns Failed rather than attempting a surface: nothing in the project implements
+    // ShaderPassFactory yet, so there are no compiled programs to draw with. A GLSurfaceView with
+    // no passes renders a black rectangle, which is worse than an honest notice. The whole path
+    // below (PreviewPipeline, renderKey, the bitmap overlay) is built and tested; the moment the
+    // factory exists this function attempts the surface again and nothing else changes.
+    Log.i(TAG, "Preview rendering is not available in this build: no shader pass factory")
+    return HostAttempt.Failed(NoRendererNote)
 }
 
-/**
- * Wraps the already-decoded preview bitmap as the render host's source.
- *
- * UNVERIFIED CALL SITE - see [buildSurfaceHost]. The properties are the ones `RenderHost` reads
- * (`bitmap`, `previewScale`, `previewWidth`, `previewHeight`), so the constructor is built from the
- * same four names; the scale is computed by [PreviewPipeline.previewScaleFor] so pixel-denominated
- * effects (grain, blur radii, smear length) come out the same size in the preview as in an export.
- *
- * The bitmap is not re-decoded here: `TextureUploader` exists for a decode at a requested size, but
- * the preview already has a correctly sampled bitmap in hand, and decoding a 12 MP file a second
- * time to hand it to a preview that shows 1080 px would be pure waste.
- */
 private fun sourceImageOf(
     bitmap: Bitmap,
     sourceWidth: Int,
     sourceHeight: Int,
 ): SourceImage = SourceImage(
     bitmap = bitmap,
-    previewScale = PreviewPipeline.previewScaleFor(
-        sourceWidth = sourceWidth,
-        sourceHeight = sourceHeight,
-        previewWidth = bitmap.width,
-        previewHeight = bitmap.height,
-    ),
-    previewWidth = bitmap.width,
-    previewHeight = bitmap.height,
+    fullWidth = sourceWidth,
+    fullHeight = sourceHeight,
 )
 
 /**

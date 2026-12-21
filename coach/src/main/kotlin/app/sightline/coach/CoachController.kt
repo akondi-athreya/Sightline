@@ -43,12 +43,19 @@ import app.sightline.coach.track.TrackRect
  *   OFF ---------------> WATCHING -----------------------------> GUIDING
  *    ^                     ^                                       |
  *    | reset()             | subject lost                          | solver says ALIGNED
- *    |                     | (ClearGuidance)                       v
- *    +---------------------+------------------------------------ ARMED
- *                          ^                                       |
- *                          | onCaptureFinished()                   | dwell elapsed
- *                          +------------------------------ CAPTURING
+ *    | exitGuidance()      | (ClearGuidance)                       v
+ *    |                     +------------------------------------ ARMED
+ *    |                     ^                                       |
+ *    |                     | onCaptureFinished()                   | dwell elapsed
+ *    |                     +------------------------------ CAPTURING
+ *    |                                                             |
+ *    +-------------------------------------------------------------+
+ *                        onCaptureFailed() -> GUIDING (not WATCHING)
  * ```
+ *
+ * Both escape hatches - [reset] and [exitGuidance] - are edges from EVERY state
+ * to OFF, including [CoachMode.CAPTURING] and [CoachMode.ARMED]. See the
+ * escape rule below.
  *
  * [CoachMode.CAPTURING] has no edge to [CoachMode.ARMED] that does not pass
  * through [CoachMode.WATCHING] and at least one frame: [onCaptureFinished]
@@ -82,10 +89,13 @@ import app.sightline.coach.track.TrackRect
  * second photo of the same scene that nobody asked for.
  *
  * The dwell is what makes the one shot the right one: the shutter fires only
- * after [CoachConfig.autoCaptureDwellFrames] CONSECUTIVE aligned frames
- * (default 8, about 265 ms at 30 fps), and any frame that breaks alignment
- * resets the count. So the app waits for the phone to actually settle rather
- * than firing on the first frame that happened to be inside tolerance.
+ * after a dwell window of [CoachConfig.autoCaptureDwellFrames] frames has been
+ * filled with no more than [CoachConfig.autoCaptureNearMissFrames] non-aligned
+ * frames in it, on an aligned frame. So the app waits for the phone to actually
+ * settle rather than firing on the first frame that happened to be inside
+ * tolerance. See the tolerant-dwell rule below for WHY it is a window and not a
+ * consecutive run, and the bounded-attempt rule for what happens when the
+ * window never fills.
  *
  * ## RULE: after a capture the coach goes quiet
  *
@@ -99,6 +109,100 @@ import app.sightline.coach.track.TrackRect
  * way out is to notice that the sparkle means "scan again". The box stays
  * because it is a record of where the shot was taken from, not an invitation to
  * take another one.
+ *
+ * ## RULE: the dwell tolerates a near-miss
+ *
+ * The dwell is a WINDOW, not a streak. The shutter fires when the last
+ * [CoachConfig.autoCaptureDwellFrames] frames contain at most
+ * [CoachConfig.autoCaptureNearMissFrames] non-aligned frames and the current
+ * frame is aligned. A single non-aligned frame no longer resets the count to
+ * zero; it just occupies a slot in the window that the next aligned frames push
+ * out.
+ *
+ * WHY: the old rule - N *consecutive* aligned frames, reset on any one bad one -
+ * made the armed ring strobe forever at the edge of tolerance. [GuidanceSolver]
+ * only enters ALIGNED after five consecutive good frames and a released 250 ms
+ * persistence gate (about eight frames at 30 fps), and drops it after three
+ * consecutive bad ones, so a scene held on the boundary emits aligned bursts of
+ * about three frames separated by about nine unaligned ones. Eight consecutive
+ * aligned frames never happen: measured against such a scene, the old rule tops
+ * out at SEVEN in a row, one short, for as long as the user is willing to stand
+ * there. The ring lights, goes out, lights again, and the shutter never fires
+ * while the app has already told the user their framing was good.
+ *
+ * The tolerance is therefore sized by the ALIGNED count it demands rather than by
+ * the misses it forgives: the default window of eight tolerating five misses is a
+ * demand for three aligned frames inside the last eight, and three is what the
+ * burst length above allows. What is NOT lost by tolerating that many: on a
+ * genuinely settled scene the window fills with aligned frames and the shutter
+ * fires on the eighth, exactly as the strict rule did - the tolerance changes
+ * nothing there and only forgives the marginal case. Nor can it fire while the
+ * phone is moving, because a moving scene produces no aligned frames at all.
+ *
+ * WHY a tolerance and not simply a longer dwell: a longer consecutive run makes
+ * the failure worse, not better (there is more room for the reset to land), and it
+ * delays a genuinely settled shot. It is also configurable, so the value can be
+ * lowered to zero by anyone who wants the old, stricter behaviour - at the cost of
+ * the ring strobing, which is now reported to the user instead of hidden (see the
+ * bounded-attempt rule below).
+ *
+ * ## RULE: the attempt is bounded, and then the shutter is the user's
+ *
+ * Frames spent with the shot in reach - aligned, or with an aligned frame still
+ * inside the dwell window - are counted. After
+ * [CoachConfig.autoCaptureGiveUpFrames] of them (default 90, about three seconds
+ * at 30 fps of waiting) the controller emits ONE [CoachCommand.Instruction]
+ * telling the user to press the shutter, and it stops arming the ring for the rest
+ * of the attempt: [CoachMode.ARMED] is never entered again until the next [scan],
+ * [reset] or capture, so the ring cannot glow over a shutter that will not fire by
+ * itself. The latch is untouched, so the user's own press still produces a photo.
+ *
+ * WHY a ceiling at all: a dwell that never completes is indistinguishable, from
+ * the user's side, from a dwell that is about to complete. Without a bound the app
+ * can hold someone still indefinitely for a photo that cannot happen, and the only
+ * escape is to give up and put the phone down - which reads as the app being
+ * broken rather than as the app handing over. A one-time instruction converts an
+ * unbounded wait into a decision the user can act on.
+ *
+ * WHY the ring must go dark, not just quiet: an armed ring is a promise that the
+ * shutter will fire on its own. Once the app has said "press the shutter", leaving
+ * the ring lit makes that sentence a lie and leaves the user waiting for a
+ * capture that will never come. Disarming is what makes the hand-over honest.
+ *
+ * WHY the hand-over is one-shot and not repeated: it is a change of mode, not a
+ * per-frame status. Re-emitting it every frame would recompose the caption thirty
+ * times a second, and re-emitting it whenever the scene re-aligns would contradict
+ * itself against the correction captions in between. It is said once, the ring
+ * stays dark, and the coach keeps offering ordinary framing advice if the user
+ * drifts.
+ *
+ * ## RULE: guidance can always be left
+ *
+ * [exitGuidance] and [reset] both work from EVERY mode - [CoachMode.OFF],
+ * WATCHING, GUIDING, ARMED and CAPTURING - and both leave the controller in a
+ * state where a fresh [scan] succeeds on the very next call.
+ *
+ * WHY this is stated as a rule: the presenter used to defer the exit to the next
+ * analysis frame, and a lens switch tears the analyser down, so the frame the exit
+ * was waiting for never arrived and the user was stuck inside guidance with no way
+ * out. The controller cannot fix a presenter that defers, but it can make the
+ * operation unconditional and complete, so that whenever it IS called - from any
+ * mode, mid-capture included - it lands. Every field that a later frame or a later
+ * scan would read is cleared here: the target, the latch, the dwell window, the
+ * attempt budget, the give-up flag, the caption verb, the zoom bookkeeping and
+ * both stateful collaborators.
+ *
+ * ## RULE: a failed capture is not a completed one
+ *
+ * [onCaptureFailed] restores the [captureEmitted] latch, returns to
+ * [CoachMode.GUIDING] and clears every partial field, so the shot can be retried
+ * against the same target.
+ *
+ * WHY: [onCaptureFinished] is called by the presenter whether the capture
+ * succeeded or threw, and it spends the latch and pauses. A shot that failed then
+ * looked exactly like one that worked - the box stayed up, the coach went quiet,
+ * and nothing ever retried - so the user was left holding a framing the app had
+ * silently abandoned. Spending the latch is only correct when a photo exists.
  *
  * ## RULE: never zoom while armed
  *
@@ -216,6 +320,49 @@ class CoachController(
     private var alignedFrames: Int = 0
 
     /**
+     * The dwell window: the alignment of each of the last
+     * [CoachConfig.autoCaptureDwellFrames] frames, oldest first.
+     *
+     * WHY a window and not a counter: a counter can only describe a consecutive
+     * run, and a consecutive run is exactly what the near-miss tolerance has to
+     * replace. The window is what makes "at most N misses in the last M frames"
+     * expressible. See the tolerant-dwell rule in the class KDoc.
+     */
+    private val dwellWindow: ArrayDeque<Boolean> = ArrayDeque()
+
+    /**
+     * Number of `false` entries currently in [dwellWindow], kept incrementally.
+     *
+     * WHY a maintained count rather than a scan per frame: the window is read
+     * twice per frame (once by [dwellSatisfied], once by [countsTowardAttempt]),
+     * and at the default size that is sixteen comparisons per frame for a number
+     * that changes by at most one. The count is cheap and cannot disagree with the
+     * window as long as every mutation goes through [pushDwellFrame] and
+     * [clearDwell].
+     */
+    private var dwellNonAligned: Int = 0
+
+    /**
+     * Frames spent at or near ARMED since the current attempt began.
+     *
+     * Reset by [scan], [reset], a capture start and a failed capture; NOT reset by
+     * a lost subject, because the budget bounds the whole attempt rather than one
+     * alignment episode - a user who can dodge the ceiling by briefly losing the
+     * subject has no ceiling at all. See the bounded-attempt rule.
+     */
+    private var attemptFrames: Int = 0
+
+    /**
+     * True once the attempt budget has run out and the user has been told to press
+     * the shutter. While set, the ring is never armed and no [CoachCommand.Capture]
+     * is emitted; the latch is untouched, so a manual press still works.
+     *
+     * Cleared only by [scan], [reset], a capture start and a failed capture - i.e.
+     * only by starting a new attempt. See the bounded-attempt rule.
+     */
+    private var gaveUp: Boolean = false
+
+    /**
      * True once a [CoachCommand.Capture] has been emitted for the current
      * target. Cleared only by [scan] and [reset]. See the exactly-once rule.
      */
@@ -299,7 +446,10 @@ class CoachController(
     fun scan(): CoachCommand.ShowTarget? {
         // A scan while the shutter is open would move the target under a capture
         // that has already been decided; the presenter can scan again after
-        // onCaptureFinished().
+        // onCaptureFinished(). This null is DELIBERATE and silent: the presenter
+        // is expected to retry the same tap after the capture lands, and the frame
+        // the tap shared is not the frame the new target should be chosen from.
+        // It is not an error and must not be reported as one.
         if (mode == CoachMode.CAPTURING) return null
 
         val features = lastSceneFeatures ?: return null
@@ -324,6 +474,13 @@ class CoachController(
         lastInstructionVerb = null
         alignedFrames = 0
         captureEmitted = false
+        // The dwell window and the attempt budget belong to the OLD target: a new
+        // target is a new shot, so both start empty. Carrying them over would let
+        // a scan inherit near-misses and a spent budget from a composition the
+        // user has already abandoned.
+        clearDwell()
+        attemptFrames = 0
+        gaveUp = false
         // A fresh scan is the user asking to be coached again, which is exactly
         // what the post-capture pause suppresses. It is also a fresh decision
         // about size, so a lens that refused the last request may be asked again.
@@ -424,8 +581,39 @@ class CoachController(
             return commands
         }
 
+        // ---- the tolerant, bounded dwell ----------------------------------
+        // Decided BEFORE the mode and the caption, because running out of budget
+        // changes both: it disarms the ring for the rest of the attempt and it
+        // replaces whatever caption is up with the hand-over instruction.
+        var captureDue = false
+        var giveUpNow = false
+        if (config.enableAutoCapture && !captureEmitted && !gaveUp) {
+            pushDwellFrame(guidance.isAligned)
+            captureDue = guidance.isAligned && dwellSatisfied()
+            // The budget is only spent on frames where the shot was in reach:
+            // aligned, or with an aligned frame still inside the window. Counting
+            // every frame of the session would hand over during a slow walk toward
+            // the subject, which is coaching the user asked for and is making
+            // progress.
+            if (!captureDue && countsTowardAttempt(guidance.isAligned)) {
+                attemptFrames++
+                giveUpNow = attemptFrames >= config.autoCaptureGiveUpFrames
+            }
+        }
+        if (giveUpNow) {
+            // The ring goes dark and stays dark, and the partial dwell is thrown
+            // away rather than kept: this attempt is over. See the bounded-attempt
+            // rule in the class KDoc.
+            gaveUp = true
+            clearDwell()
+            alignedFrames = 0
+        }
+
         val previousMode = mode
-        mode = if (guidance.isAligned) CoachMode.ARMED else CoachMode.GUIDING
+        // ARMED is the ring, and a given-up attempt never lights it again: the
+        // user has been told to press the shutter, so a ring that keeps glowing
+        // would promise a capture the controller will not emit.
+        mode = if (guidance.isAligned && !gaveUp) CoachMode.ARMED else CoachMode.GUIDING
 
         // The box is re-issued only when the mapped rect actually changed, so a
         // stable scene produces exactly one ShowTarget rather than one per
@@ -438,9 +626,23 @@ class CoachController(
             commands.add(CoachCommand.ShowTarget(screenTarget))
         }
 
-        // Only on a change. The presenter is free to hold the caption; re-setting
-        // the identical string 30 times a second is pure recomposition.
-        if (guidance.verb != lastInstructionVerb) {
+        if (giveUpNow) {
+            // The hand-over, emitted exactly once, in place of this frame's
+            // guidance caption. lastInstructionVerb is set to the give-up verb so
+            // the aligned frames that follow do not overwrite it.
+            lastInstructionVerb = GIVE_UP_VERB
+            commands.add(CoachCommand.Instruction(GIVE_UP_TEXT, GIVE_UP_VERB))
+        } else if (!(gaveUp && guidance.isAligned) && guidance.verb != lastInstructionVerb) {
+            // Only on a change. The presenter is free to hold the caption;
+            // re-setting the identical string 30 times a second is pure
+            // recomposition.
+            //
+            // While a given-up attempt sits on an aligned frame nothing is emitted
+            // at all: the user is acting on "press the shutter", and replacing it
+            // with "Hold it there" would retract the one instruction that still
+            // matters. A drift out of alignment does resume ordinary advice, which
+            // is why the suppression is scoped to the aligned frame rather than to
+            // the whole give-up state.
             lastInstructionVerb = guidance.verb
             commands.add(CoachCommand.Instruction(instructionFor(guidance.verb), guidance.verb))
         }
@@ -454,28 +656,34 @@ class CoachController(
         // and it is a veto rather than a priority: on the frame that reaches
         // ARMED the mode is already ARMED, so the zoom cannot fire even if the
         // ratio still asks for one. See the class KDoc.
-        if (mode == CoachMode.GUIDING) {
+        //
+        // The veto is on the MEASUREMENT as well as on the mode, because the two
+        // can now disagree: a given-up attempt sits in GUIDING while the framing is
+        // aligned, and a zoom issued there would move the lens under a shot the
+        // user is about to take - the exact pathology the veto exists to prevent.
+        if (mode == CoachMode.GUIDING && !guidance.isAligned) {
             val zoom = nextZoomCommand(guidance.scaleRatio)
             if (zoom != null) commands.add(zoom)
         }
 
-        // Auto-capture: count consecutive aligned frames, fire once on the dwell,
-        // then hand over to CAPTURING.
+        // Auto-capture: fire once on a satisfied dwell window, then hand over to
+        // CAPTURING. The decision itself was taken above, before the mode and the
+        // caption, because running out of budget also decides both.
         if (guidance.isAligned) {
             alignedFrames++
-            if (config.enableAutoCapture &&
-                !captureEmitted &&
-                alignedFrames >= config.autoCaptureDwellFrames
-            ) {
-                captureEmitted = true
-                mode = CoachMode.CAPTURING
-                commands.add(CoachCommand.Capture)
-            }
         } else {
-            // Any frame that breaks alignment restarts the dwell. A shot that was
-            // aligned, drifted and re-aligned has not been held for a quarter
-            // second yet.
+            // The consecutive count is still published in the snapshot, and it is
+            // still the honest description of a streak. It is no longer what gates
+            // the shutter - the window is - so breaking alignment only ends the
+            // streak here, it does not restart the dwell.
             alignedFrames = 0
+        }
+
+        if (captureDue) {
+            captureEmitted = true
+            mode = CoachMode.CAPTURING
+            clearDwell()
+            commands.add(CoachCommand.Capture)
         }
 
         return commands
@@ -490,7 +698,7 @@ class CoachController(
      * point of view the only thing that matters is that the analyser must not
      * drive the UI while the sensor is busy.
      */
-    fun onCaptureStarted() {
+    fun onCaptureStarted(): List<CoachCommand> {
         // A manual press is a capture for this target, so it spends the same
         // latch the automatic path uses. Leaving it open let the dwell expire
         // again a fraction of a second after the manual photo and fire a second
@@ -501,9 +709,23 @@ class CoachController(
         currentVerb = null
         subjectFrame = null
         pendingZoom = null
-        // The caption is cleared by the presenter, which owns the text; the
-        // verb is cleared here so the next real instruction is a change.
+        clearDwell()
+        // A capture is a new attempt, whichever way it started: the budget and the
+        // hand-over belong to the shot that is now being taken, not to the one
+        // after it.
+        attemptFrames = 0
+        gaveUp = false
+        // The verb is cleared here so the next real instruction is a change.
         lastInstructionVerb = null
+        // The caption is the presenter's text, so the controller cannot blank it
+        // itself - it has to ask. Without this the last instruction stayed on
+        // screen over the exposure, describing a framing that is no longer being
+        // measured and, if the capture came from a given-up attempt, contradicting
+        // the hand-over that put the user's finger on the shutter. ClearGuidance
+        // is the right request rather than a blank Instruction: it removes the
+        // caption and stops coaching while leaving the target box, which is
+        // exactly the state of the world while the shutter is open.
+        return listOf(CoachCommand.ClearGuidance)
     }
 
     /**
@@ -531,6 +753,14 @@ class CoachController(
         mode = CoachMode.WATCHING
         pausedAfterCapture = true
         alignedFrames = 0
+        // The shot is taken, so there is no attempt left to bound and no dwell
+        // left to finish. Both are cleared here rather than left to the next scan,
+        // because a paused machine that still carries a nearly-satisfied window
+        // would arm on the first frame after the pause if the pause were ever
+        // lifted without a scan.
+        clearDwell()
+        attemptFrames = 0
+        gaveUp = false
         currentVerb = null
         subjectFrame = null
         pendingZoom = null
@@ -540,6 +770,93 @@ class CoachController(
         solver.reset()
         tracker.reset()
         lastInstructionVerb = null
+    }
+
+    /**
+     * The capture threw: nothing was written, so nothing was spent.
+     *
+     * Restores the [captureEmitted] latch, returns to [CoachMode.GUIDING] and
+     * clears every partial field, so the same target can be shot again and the
+     * coach resumes on the next frame.
+     *
+     * WHY this exists next to [onCaptureFinished]: the presenter calls
+     * onCaptureFinished() on BOTH outcomes, and that path spends the latch and
+     * pauses. A failed shot therefore looked exactly like a successful one - the
+     * box stayed up, the coach went quiet, and the shutter could not fire again -
+     * so the user was left holding a framing the app had silently abandoned, with
+     * no instruction and no retry. Spending the latch is a claim that a photo
+     * exists; only a successful capture may make it.
+     *
+     * WHY GUIDING and not WATCHING or ARMED: the target is still valid and the
+     * user is still pointing at it, so the honest state is the one that is actively
+     * coaching. WATCHING would wait for a subject that is already there, and ARMED
+     * would claim a framing that has not been re-measured since the failure. The
+     * solver is reset, so ALIGNED is re-earned from the frames that follow rather
+     * than inherited from the ones before the failure.
+     *
+     * WHY a no-op outside [CoachMode.CAPTURING]: a failure report that arrives when
+     * no capture is in flight (a duplicate callback, a stale platform error after
+     * the presenter already moved on) must not clear a latch that belongs to a
+     * live attempt, reopen a paused session, or drop the controller out of OFF. A
+     * no-op is the only answer that cannot corrupt state it does not own.
+     */
+    fun onCaptureFailed() {
+        if (mode != CoachMode.CAPTURING) return
+        // The latch is restored FIRST: everything below is about making the retry
+        // possible, and the retry is impossible while the target believes it has
+        // already been photographed.
+        captureEmitted = false
+        mode = CoachMode.GUIDING
+        // Explicitly not the post-capture pause: that state exists because a photo
+        // was taken, and no photo was.
+        pausedAfterCapture = false
+        alignedFrames = 0
+        clearDwell()
+        attemptFrames = 0
+        gaveUp = false
+        currentVerb = null
+        subjectFrame = null
+        pendingZoom = null
+        lastInstructionVerb = null
+        // Both collaborators carry state from before the shutter opened: the
+        // solver's aligned latch and EMA describe a scene up to a second old, and
+        // the tracker's box describes where the subject was when the capture was
+        // requested. Re-earning both from the frames after the failure is what
+        // makes the retry a measurement rather than a memory.
+        solver.reset()
+        tracker.reset()
+    }
+
+    /**
+     * The user asked to leave guidance: stop coaching, drop the target, and get
+     * out of any mode at all.
+     *
+     * Safe and complete from EVERY mode, [CoachMode.CAPTURING] and
+     * [CoachMode.ARMED] included, and it leaves the controller in a state where a
+     * fresh [scan] works on the very next call.
+     *
+     * WHY this is a method of its own and not just "the presenter calls reset()":
+     * leaving guidance is a user action with a UI consequence, so it has to be
+     * expressible as a command rather than only as a state change. [reset] is the
+     * silent form, for a session teardown where the overlay is already gone;
+     * this is the form that also tells the presenter to take the caption down.
+     *
+     * WHY it must not be deferred to the next frame: the presenter used to apply
+     * the exit on the next analysis frame, and a lens switch tears the analyser
+     * down, so that frame never came and the user was stuck in guidance. Nothing
+     * here waits for a frame - the whole exit happens in this call.
+     *
+     * @return [CoachCommand.ClearGuidance] when something was actually on screen,
+     *   or an empty list when the coach was already off. The command is issued
+     *   BEFORE the state is cleared, so the presenter is told about a caption that
+     *   existed rather than about one the controller has already forgotten.
+     */
+    fun exitGuidance(): List<CoachCommand> {
+        val wasShowing = mode != CoachMode.OFF ||
+            targetFrame != null ||
+            currentVerb != null
+        reset()
+        return if (wasShowing) listOf(CoachCommand.ClearGuidance) else emptyList()
     }
 
     /**
@@ -565,6 +882,14 @@ class CoachController(
         lastInstructionVerb = null
         alignedFrames = 0
         captureEmitted = false
+        // The dwell window, the attempt budget and the give-up flag are the three
+        // pieces of state that survive a target change if they are not cleared
+        // here: a reset that left them behind would let the next scan arm the ring
+        // on a window that belongs to the previous shot, or hand over to the user
+        // before the new attempt had spent a single frame.
+        clearDwell()
+        attemptFrames = 0
+        gaveUp = false
         frameIndex = 0
         lastZoomFrameIndex = -1
         currentZoom = config.initialZoom
@@ -613,6 +938,63 @@ class CoachController(
             mode != CoachMode.CAPTURING
 
     /**
+     * Appends this frame's alignment to the dwell window, dropping the oldest
+     * frame once the window is full.
+     *
+     * The window is exactly [CoachConfig.autoCaptureDwellFrames] frames long, so
+     * "the last M frames" is the window itself and no index arithmetic is needed.
+     */
+    private fun pushDwellFrame(aligned: Boolean) {
+        if (dwellWindow.size >= config.autoCaptureDwellFrames) {
+            val dropped = dwellWindow.removeFirst()
+            if (!dropped) dwellNonAligned--
+        }
+        dwellWindow.addLast(aligned)
+        if (!aligned) dwellNonAligned++
+    }
+
+    /**
+     * True when the dwell window is full and holds at most
+     * [CoachConfig.autoCaptureNearMissFrames] non-aligned frames.
+     *
+     * The caller additionally requires the current frame to be aligned: a shot
+     * taken on a frame the solver has just called misaligned would be the
+     * trigger-happy capture the dwell exists to prevent, whatever the rest of the
+     * window says.
+     */
+    private fun dwellSatisfied(): Boolean =
+        dwellWindow.size >= config.autoCaptureDwellFrames &&
+            dwellNonAligned <= config.autoCaptureNearMissFrames
+
+    /** Forgets the dwell window. Every path that ends an attempt calls this. */
+    private fun clearDwell() {
+        dwellWindow.clear()
+        dwellNonAligned = 0
+    }
+
+    /**
+     * True when this frame should be charged to the bounded attempt's budget.
+     *
+     * A frame is charged when the solver calls it aligned, or when an aligned frame
+     * is still inside the dwell window - i.e. when the shot has been in reach
+     * within the last [CoachConfig.autoCaptureDwellFrames] frames.
+     *
+     * WHY "in reach" and not "aligned": the budget exists to bound TIME SPENT
+     * WAITING, and the scene this ceiling most needs to cover is the one that
+     * oscillates, where aligned frames are a minority of the stream. Charging only
+     * aligned frames would make the ceiling three to four times slower to arrive
+     * in exactly the case it was added for, which is the same as having no ceiling.
+     *
+     * WHY not every frame: a user walking toward their subject is being coached
+     * (STEP_CLOSER) with no shot in reach at all, and telling them to press the
+     * shutter after three seconds would be advice about a photo they cannot take
+     * yet. A frame with no aligned frame anywhere in the window is not waiting for
+     * the shutter, so it is not charged.
+     */
+    private fun countsTowardAttempt(aligned: Boolean): Boolean =
+        aligned || dwellWindow.size > dwellNonAligned
+
+    /**
      * Stops coaching and returns to WATCHING, emitting [CoachCommand.ClearGuidance]
      * exactly once.
      *
@@ -630,6 +1012,11 @@ class CoachController(
         tracker.reset()
         solver.reset()
         alignedFrames = 0
+        // A subject that vanished cannot have been held still for, so the dwell
+        // restarts. The ATTEMPT BUDGET deliberately does not: it bounds the whole
+        // attempt, and a ceiling that a brief loss of the subject resets is a
+        // ceiling the user can never reach.
+        clearDwell()
         subjectFrame = null
         currentVerb = null
         // The caption is gone, so whatever verb comes back after recovery is a
@@ -993,5 +1380,27 @@ class CoachController(
 
         /** Sign of a zoom-out request, as recorded in the controller's refusal flag. */
         const val ZOOM_OUT_DIRECTION = -1
+
+        /**
+         * The verb carried by the hand-over instruction.
+         *
+         * WHY [GuidanceVerb.ALIGNED]: at the moment the budget runs out the framing
+         * is, or was a frame ago, inside every tolerance - that is what the budget
+         * was being spent on. ALIGNED is the only verb that is true of that scene,
+         * and it is what tells a presenter to draw the shutter affordance rather
+         * than an arrow.
+         */
+        val GIVE_UP_VERB: GuidanceVerb = GuidanceVerb.ALIGNED
+
+        /**
+         * What the user is told when the automatic shutter gives up.
+         *
+         * Phrased as an instruction about the PHONE, like every other caption in
+         * this class, and deliberately about the shutter rather than about the
+         * framing: the framing is fine, the app simply will not take the photo for
+         * them any more. "Press the shutter" is also the only sentence that makes
+         * the now-dark ring make sense.
+         */
+        const val GIVE_UP_TEXT = "Framing is good - press the shutter"
     }
 }

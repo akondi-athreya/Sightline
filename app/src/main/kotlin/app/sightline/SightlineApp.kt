@@ -43,7 +43,10 @@ import app.sightline.camera.session.CaptureResult
 import app.sightline.core_ui.theme.MinTouchTarget
 import app.sightline.core_ui.theme.SightlineColors
 import app.sightline.core_ui.theme.Space
+import app.sightline.feature_camera.CaptureAppliesShotAspect
 import app.sightline.feature_camera.ViewfinderScreen
+import app.sightline.feature_camera.captureFailureMessage
+import app.sightline.feature_camera.shotAspectLabel
 import app.sightline.feature_develop.DevelopScreen
 import java.util.Locale
 import kotlinx.coroutines.launch
@@ -127,6 +130,20 @@ private enum class SightlineDestination {
  * keeping it was always about the team's device matrix, and the team runs debug builds - and
  * [reportProbeForAutomation] in MainActivity needs no chip at all.
  *
+ * ## What a capture does, and what it no longer does
+ *
+ * A successful capture STAYS on the viewfinder. It used to navigate to the editor unconditionally,
+ * which unmounted the viewfinder, released the camera, and reset the grid, the flash and the aspect
+ * on the way back - so a user could not take two photos in a row, and the "Saved" confirmation
+ * appeared on the editor screen rather than on the camera the user was still looking at. Every
+ * camera app keeps the user on the viewfinder and puts the new photo in the corner; the thumbnail
+ * is now the way into the editor, and the editor is still one tap away.
+ *
+ * The aspect the user picked is passed WITH the capture ([ViewfinderScreen.onCapture]) instead of
+ * being reported and forgotten. See [savedMessage] for what the confirmation says about it: until
+ * `CaptureController.capture()` can take a shot shape, the shell says plainly that the saved file
+ * keeps the full frame rather than implying a crop that did not happen.
+ *
  * @param modifier applied to the root box.
  * @param imageCaptureProvider supplies the `ImageCapture` use case that is bound at the instant the
  *   shutter runs, which is what [CaptureController] requires. See [boundImageCapture] for why the
@@ -150,13 +167,26 @@ fun SightlineApp(
     // bounced back to the camera with the photo they were editing gone.
     var developUri by rememberSaveable(saver = DevelopUriStateSaver) { mutableStateOf<Uri?>(null) }
 
-    // The shot shape the next capture should be cropped to. Recorded here rather than inside the
-    // screen because the crop is applied by CropGeometry at capture time, which is the caller's
-    // side of the boundary; the screen only reports what the user picked (including the lens
-    // default when the preview comes up). Plain `remember` is enough: the screen re-reports its
-    // default whenever the bound lens changes, so a configuration change that loses this value
-    // re-seeds itself on the next capability emission instead of staying silently stale.
+    // The shot shape the user picked, mirrored here so the shell can say what the saved file is.
+    //
+    // This value used to be reported up and never read by anyone: the screen told the host "4:5"
+    // and the host cropped nothing, so the photo was always the lens default while the chip showed
+    // the user's choice. It is now passed WITH each capture ([ViewfinderScreen.onCapture]), and
+    // [savedMessage] uses it to describe the file honestly - including saying that the shape is not
+    // applied yet while `CaptureController.capture()` cannot take one.
+    //
+    // Plain `remember` is enough: the screen re-reports its default whenever the bound lens changes,
+    // so a configuration change that loses this value re-seeds itself on the next capability
+    // emission instead of staying silently stale.
     var selectedAspect by remember { mutableStateOf<ShotAspect?>(null) }
+
+    // The last photo this session captured. It fills the viewfinder's library thumb and is what the
+    // thumb opens in the editor, because a capture no longer navigates away.
+    //
+    // Why saveable, with the same saver as `developUri`: a configuration change right after a shot
+    // must not empty the thumb the user is about to tap. Null before the first capture, which is
+    // what makes the thumb absent rather than dimmed.
+    var lastShotUri by rememberSaveable(saver = DevelopUriStateSaver) { mutableStateOf<Uri?>(null) }
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -196,17 +226,34 @@ fun SightlineApp(
     // flight (`capturing` is set synchronously before the coroutine is launched), so this lambda
     // must not add a guard of its own: a second guard would be a second source of truth about
     // whether a shot is running, and the two can disagree after cancellation. One path, one flag.
-    val onCapture: suspend () -> Unit = {
+    val onCapture: suspend (aspect: ShotAspect?) -> Unit = { aspect ->
         when (val result = captureController.capture()) {
             is CaptureResult.Success -> {
-                showMessage(savedMessage(result))
+                // The thumbnail, not a navigation. `destination` is deliberately untouched: leaving
+                // the viewfinder here released the camera and reset the controls, so a second shot
+                // meant setting everything up again. The editor is one tap away on the thumb.
+                lastShotUri = result.uri
                 // Edit the private master, not the gallery share copy: CaptureResult's contract says
                 // sharing uses galleryUri and editing uses uri, and the publisher may still be
                 // finalising the gallery row when the editor opens.
                 developUri = result.uri
-                destination = SightlineDestination.Develop
+                showMessage(savedMessage(result, aspect))
             }
-            is CaptureResult.Failure -> showMessage(result.reason)
+            // The failure's `reason` is written for the log and names internal types, so it is not
+            // shown; CaptureController has already logged it with its cause.
+            is CaptureResult.Failure -> showMessage(captureFailureMessage(result.cause))
+        }
+    }
+
+    // The thumb's action: open the last shot in the editor. Dismissing any confirmation first keeps
+    // a "Saved ..." snackbar from following the user onto the editor screen, which is where it used
+    // to end up when a capture navigated.
+    val onOpenLastShot: () -> Unit = {
+        val uri = lastShotUri
+        if (uri != null) {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            developUri = uri
+            destination = SightlineDestination.Develop
         }
     }
 
@@ -236,8 +283,12 @@ fun SightlineApp(
                     modifier = Modifier.fillMaxSize(),
                     onCapture = onCapture,
                     onAspectSelected = { aspect -> selectedAspect = aspect },
-                    onCaptureError = { throwable -> showMessage(describe(throwable)) },
+                    // Never the throwable's own message: it names internal types and says nothing
+                    // about whether the photo exists. See captureFailureMessage.
+                    onCaptureError = { throwable -> showMessage(captureFailureMessage(throwable)) },
                     onSessionReady = { session -> readySession = session },
+                    recentShotUri = lastShotUri,
+                    onOpenLibrary = onOpenLastShot,
                 )
 
                 SightlineDestination.Develop -> {
@@ -310,12 +361,20 @@ private fun boundImageCapture(): ImageCapture? = null
  * the path is long, contains the app's sandbox root, and tells the user nothing they can act on.
  * The file name is the identity the library will use, and it is what a tester will look for.
  *
+ * ## The shot shape
+ *
+ * [aspect] is the shape the chip showed when the shutter ran. While
+ * [CaptureAppliesShotAspect] is false the capture path cannot crop to it, and the confirmation says
+ * so - "full frame, 4:5 not applied yet" - instead of printing "4:5" beside a photo that is the
+ * whole sensor frame. A confirmation that describes a crop nobody performed is exactly the class of
+ * lie this pass exists to remove; the chip makes the same admission, so the two cannot disagree.
+ *
  * The pixel dimensions are formatted with [Locale.ROOT] because they are digits inside an English
  * sentence: the default locale would render them in Devanagari or Eastern Arabic numerals on a
  * device set to those locales, next to ASCII text. A zero dimension is CameraX's way of saying it
  * could not measure the file, so it is left out rather than shown as "0 x 0".
  */
-private fun savedMessage(success: CaptureResult.Success): String {
+private fun savedMessage(success: CaptureResult.Success, aspect: ShotAspect?): String {
     // Prefer the published gallery copy: the private master is invisible to the user, so naming
     // it in a confirmation is technically true and practically a lie. If publishing failed we
     // say so, because "saved" with no photo in the gallery is the bug the user already reported.
@@ -325,28 +384,25 @@ private fun savedMessage(success: CaptureResult.Success): String {
     if (success.galleryUri == null) {
         return String.format(Locale.ROOT, "Saved to app only - %s (gallery publish failed)", name)
     }
-    val hasDimensions = success.width > 0 && success.height > 0
-    return if (hasDimensions) {
-        String.format(
-            Locale.ROOT,
-            "Saved %s (%d x %d)",
-            name,
-            success.width,
-            success.height,
-        )
+
+    val dimensions = if (success.width > 0 && success.height > 0) {
+        String.format(Locale.ROOT, "%d x %d", success.width, success.height)
     } else {
+        null
+    }
+    val shape = aspect?.let(::shotAspectLabel)
+    val shapeNote = when {
+        shape == null -> null
+        CaptureAppliesShotAspect -> shape
+        else -> String.format(Locale.ROOT, "full frame, %s not applied yet", shape)
+    }
+    val detail = listOfNotNull(shapeNote, dimensions).joinToString(", ")
+    return if (detail.isEmpty()) {
         String.format(Locale.ROOT, "Saved %s", name)
+    } else {
+        String.format(Locale.ROOT, "Saved %s (%s)", name, detail)
     }
 }
-
-/**
- * A short, human-readable reason for a throwable the viewfinder handed back.
- *
- * `CameraSession` and `CaptureController` already log their causes, so this exists only to put
- * something specific on screen instead of a class name where a message is available.
- */
-private fun describe(throwable: Throwable): String =
-    throwable.message ?: throwable.javaClass.simpleName
 
 /**
  * The small chip that opens the capability probe.

@@ -73,8 +73,113 @@ enum class ViewfinderFailure {
     /** The binding was rejected, typically because another client already holds the camera. */
     BindingRejected,
 
+    /**
+     * A lens switch failed, and `CameraSession.switchLens` left the session fully stopped.
+     *
+     * WHY this is a case of its own: the switch has one failure mode that the two above do not
+     * describe - the camera the user was happily using is still there, it is the *other* lens that
+     * could not be bound. Reporting that as [CameraUnavailable] told the user "Another app may be
+     * using it" about a camera they were looking through a second earlier, which is both false and
+     * unactionable: nothing else is using the camera, the flip is.
+     */
+    LensSwitchFailed,
+
     /** Anything the session could not classify. */
     Unknown,
+}
+
+/**
+ * What the failure panel says, and whether it still offers a way out.
+ *
+ * WHY a value type: the panel used to hardcode one sentence for every failure and always drew a
+ * retry button. The sentence was wrong after a failed flip (see
+ * [ViewfinderFailure.LensSwitchFailed]) and the button could be pressed forever on a device whose
+ * camera can never open, which is a loop with no exit and no explanation. Both halves are decided
+ * here, in a pure function, so the screen only draws what this returns.
+ *
+ * @property title the headline.
+ * @property body one or two sentences of explanation, naming what the user can actually do.
+ * @property retryOffered false once retrying has stopped being a reasonable thing to suggest.
+ */
+data class FailureCopy(
+    val title: String,
+    val body: String,
+    val retryOffered: Boolean,
+)
+
+/**
+ * How many times the screen re-runs the binding effect before it stops offering a retry.
+ *
+ * WHY a limit at all: `CameraSession.start()` is a suspend call that can fail in a fraction of a
+ * second (no camera, a rejected binding), so a retry button on a device that can never open the
+ * camera is a button the user can press as fast as they like with nothing changing. Three attempts
+ * is enough to ride out a transient failure - another app letting go of the camera, a provider that
+ * was still releasing - and short enough that the fourth press is not what the screen asks for.
+ */
+const val MaxCameraRetries: Int = 3
+
+/**
+ * The failure panel's copy, from what failed and how many retries have already been spent.
+ *
+ * @param failure what the session reported.
+ * @param attempts how many retries the user has already asked for. At or above [MaxCameraRetries]
+ *   the panel explains the situation instead of offering another press.
+ */
+fun failureCopyOf(failure: ViewfinderFailure, attempts: Int): FailureCopy {
+    val base = when (failure) {
+        ViewfinderFailure.CameraUnavailable -> FailureCopy(
+            title = "Camera unavailable",
+            body = "Sightline could not open the camera. Another app may be using it.",
+            retryOffered = true,
+        )
+        ViewfinderFailure.BindingRejected -> FailureCopy(
+            title = "Camera unavailable",
+            body = "Another app is using the camera. Close it, then try again.",
+            retryOffered = true,
+        )
+        // Distinct copy, because the cause is the flip rather than the camera: telling the user
+        // that another app holds the camera here sends them to close apps that are not running.
+        ViewfinderFailure.LensSwitchFailed -> FailureCopy(
+            title = "Could not switch camera",
+            body = "The other lens could not be opened, so the camera was stopped. " +
+                "Try again to go back to the camera you were using.",
+            retryOffered = true,
+        )
+        ViewfinderFailure.Unknown -> FailureCopy(
+            title = "Camera unavailable",
+            body = "Sightline could not open the camera.",
+            retryOffered = true,
+        )
+    }
+    if (attempts < MaxCameraRetries) return base
+    return FailureCopy(
+        title = base.title,
+        // No count in the sentence: a digit would have to be formatted with Locale.ROOT to keep
+        // ASCII numerals in every locale, and "several times" says the same thing without that
+        // trap. The instruction is the part that matters - retrying is no longer the answer.
+        body = base.body + " Sightline has already tried several times. Close any other app " +
+            "that uses the camera, then reopen Sightline.",
+        retryOffered = false,
+    )
+}
+
+/**
+ * What the user is told when a capture throws, instead of the exception's own message.
+ *
+ * WHY not `throwable.message`: it is written for a log, not for a screen. A real report from this
+ * build put `java.lang.IllegalStateException: ImageCapture is not bound` in front of a user who had
+ * just pressed the shutter - a class name, an internal type, and no statement about whether their
+ * photo exists. The cause is already logged by `CaptureController`; the screen's job is to say what
+ * happened to the photo and what to do next.
+ *
+ * @param throwable the throwable the capture path reported, or null when only a failed
+ *   [app.sightline.camera.session.CaptureResult.Failure] is known.
+ */
+fun captureFailureMessage(throwable: Throwable?): String = when (throwable) {
+    null -> "The photo could not be saved. Try again."
+    is SecurityException -> "Sightline is not allowed to save photos on this device."
+    is java.io.IOException -> "The photo could not be saved. Storage is unavailable."
+    else -> "The photo could not be saved. Try again."
 }
 
 /**
@@ -200,18 +305,53 @@ fun zoomUiStateOf(
     userOverride: Boolean,
 ): ZoomUiState {
     val stops = range?.let(::visibleStops).orEmpty()
-    val fallbackRatio = when {
-        range == null -> 1f
-        range.start <= 1f && range.endInclusive >= 1f -> 1f
-        else -> range.start
-    }
-    val ratio = appliedRatio ?: fallbackRatio
     return ZoomUiState(
-        ratio = ratio,
+        ratio = zoomRatioOf(appliedRatio = appliedRatio, range = range),
         stops = stops,
         userOverride = userOverride,
     )
 }
+
+/**
+ * The ratio the readout describes: what the LENS is at, or the most honest guess when it has not
+ * said yet.
+ *
+ * WHY this is a function of its own: the readout is the one number on the viewfinder that can be a
+ * silent lie. The defect it fixes was `zoomLabel(capabilities.maxZoomRatio)` - the lens's CEILING -
+ * drawn at rest, so a 1x lens displayed "8x" before the user touched anything, and the number never
+ * changed as the coach drove the zoom. A camera that says 8x while the picture is at 1x is worse
+ * than a camera with no readout at all: it makes every other number on the screen untrustworthy.
+ *
+ * The fallback is never the ceiling either. With no applied ratio the answer is 1x when the lens can
+ * reach it, because that is where a freshly bound lens sits, and the lens's MINIMUM otherwise - the
+ * only value the lens is guaranteed to be able to hold. [range] being malformed (`start >
+ * endInclusive`, which a vendor HAL can report) falls back the same way rather than throwing from
+ * `coerceIn`.
+ *
+ * @param appliedRatio `CameraSession.zoomRatio`, or null before the camera has reported one.
+ * @param range `CameraSession.zoomRange`, or null when nothing usable is bound.
+ */
+fun zoomRatioOf(appliedRatio: Float?, range: ClosedFloatingPointRange<Float>?): Float {
+    val usable = range?.takeIf { it.start.isFinite() && it.endInclusive.isFinite() && it.start <= it.endInclusive }
+    val applied = appliedRatio?.takeIf { it.isFinite() && it > 0f }
+    if (applied != null) {
+        return usable?.let { applied.coerceIn(it.start, it.endInclusive) } ?: applied
+    }
+    return when {
+        usable == null -> 1f
+        usable.start <= 1f && usable.endInclusive >= 1f -> 1f
+        else -> usable.start
+    }
+}
+
+/**
+ * The zoom readout text: the applied ratio, never the lens's maximum.
+ *
+ * See [zoomRatioOf] for why the fallback is not the ceiling. Kept as its own function so the screen
+ * has one call to make and the rule has one test.
+ */
+fun zoomReadout(appliedRatio: Float?, range: ClosedFloatingPointRange<Float>?): String =
+    zoomLabel(zoomRatioOf(appliedRatio = appliedRatio, range = range))
 
 /**
  * What the bound lens lets the UI do.
@@ -277,7 +417,13 @@ data class ViewfinderCapabilities(
     val showsAspectRatioChips: Boolean
         get() = shotAspects.size > 1
 
-    /** Label for the zoom affordance, or null when the lens reports no zoom range. */
+    /**
+     * Label for the lens's CEILING, or null when the lens reports no zoom range.
+     *
+     * Never the readout. This is `maxZoomRatio`, the largest ratio the lens can reach, and drawing
+     * it at rest is how a 1x lens came to display "8x". The readout is [ZoomUiState.readout], which
+     * describes the ratio the lens is actually at - see [zoomRatioOf].
+     */
     val zoomLabel: String?
         get() = maxZoomRatio?.let(::zoomLabel)
 
@@ -286,11 +432,15 @@ data class ViewfinderCapabilities(
          * The profile used when nothing is known about the lens: no report yet, or the probe
          * failed.
          *
-         * Every control is off. That is the honest reading of "no report", and it is what makes the
-         * screen safe to draw before the session has resolved a lens: no flash toggle that would
-         * fire nothing, no chip that promises a shape the sensor may reject, no pro affordance over
-         * a lens that may be LEGACY. Flipping is off because nothing is known yet: the session has
-         * not enumerated a second lens, so the button would be a promise it cannot keep.
+         * Every control the REPORT would decide is off. That is the honest reading of "no report",
+         * and it is what makes the screen safe to draw before the session has resolved a lens: no
+         * flash toggle that would fire nothing, no chip that promises a shape the sensor may
+         * reject, no pro affordance over a lens that may be LEGACY.
+         *
+         * `canFlipLens` is false HERE because this value is the base profile, not a decision about
+         * the device: [viewfinderCapabilitiesOf] copies the session's answer onto it when the report
+         * is null, so a failed probe no longer takes the flip button with it. This constant must
+         * never be returned directly to the screen - that was the defect.
          */
         val NothingKnown: ViewfinderCapabilities = ViewfinderCapabilities(
             hasFlash = false,
@@ -324,7 +474,10 @@ data class ViewfinderCapabilities(
  * previous implementation returned a fixed "no flash, 4:3 only" profile for every input.
  *
  * @param report the raw report for the bound lens, or null when the session has not resolved one
- *   (probe failure, camera not yet bound). Null maps to [ViewfinderCapabilities.NothingKnown].
+ *   (probe failure, camera not yet bound). A null report means "unknown", never "nothing": every
+ *   control the report would have decided stays off, but [canFlipLens] is carried through
+ *   unchanged, because the lens count is the session's fact and the probe failing says nothing
+ *   about it.
  * @param canFlipLens whether the session enumerated a lens on the other side of the device. Comes
  *   from the session, not from the report: see [ViewfinderCapabilities.canFlipLens].
  */
@@ -332,7 +485,13 @@ fun viewfinderCapabilitiesOf(
     report: CameraCapabilities?,
     canFlipLens: Boolean,
 ): ViewfinderCapabilities {
-    if (report == null) return ViewfinderCapabilities.NothingKnown
+    // The flip affordance is NOT dropped here. Returning [ViewfinderCapabilities.NothingKnown]
+    // discarded the caller's argument and hardcoded `canFlipLens = false`, so a device whose probe
+    // failed lost the selfie camera entirely: the button disappeared, nothing said why, and the
+    // only way back was to close and reopen the app and hope the probe succeeded. A missing report
+    // is an absence of evidence about the *sensor*; it is not evidence about how many lenses the
+    // device has, which the session answered from its own enumeration.
+    if (report == null) return ViewfinderCapabilities.NothingKnown.copy(canFlipLens = canFlipLens)
 
     val available: Set<ShotAspect> = report.availableShotAspects.toSet()
     return ViewfinderCapabilities(
@@ -467,4 +626,179 @@ data class CoachUiState(
             analysisAvailable = false,
         )
     }
+}
+
+// ---- The mode strip --------------------------------------------------------
+
+/**
+ * Which of the mode strip's two words is the current one.
+ *
+ * WHY an enum and not two Booleans: "Photo and Scan are both selected" is not a state the strip can
+ * render, and with two Booleans it is a state the caller can build. One value makes the illegal
+ * combination unrepresentable, the same reason [ViewfinderState] is sealed.
+ */
+enum class StripSelection {
+    Photo,
+    Scan,
+}
+
+/**
+ * The mode strip's selection, from what the coach is doing.
+ *
+ * WHY `mode != OFF` and not [CoachUiState.isGuiding]: the strip used to be derived from
+ * `isGuiding`, which excludes [CoachMode.WATCHING] - and `WATCHING` is exactly the state the app is
+ * in right after a scan and after every capture, i.e. whenever a bracket is on screen. So the strip
+ * read "Photo" while the viewfinder was showing a target box and a shutter that would fire on its
+ * own, and the one control that names the mode disagreed with the picture. Anything other than
+ * `OFF` means the coach has a target or an instruction, and that is what "Scan" names.
+ *
+ * The `when` is exhaustive over [CoachMode], so a sixth mode cannot be added without this function
+ * being updated - the failure mode of an `if` here is a silently wrong strip, which is the defect.
+ */
+fun stripSelection(mode: CoachMode): StripSelection = when (mode) {
+    CoachMode.OFF -> StripSelection.Photo
+    CoachMode.WATCHING,
+    CoachMode.GUIDING,
+    CoachMode.ARMED,
+    CoachMode.CAPTURING,
+    -> StripSelection.Scan
+}
+
+/**
+ * Whether a scan can start, for the strip and the sparkle alike.
+ *
+ * WHY one function for both affordances: the strip's "Scan" and the sparkle are the same action, and
+ * they had two different enable states - the sparkle was gated on `analysisAvailable` and the strip
+ * was gated on nothing at all, so a device without analysis frames offered a tappable "Scan" beside
+ * a dimmed sparkle. Two controls for one action must agree, so they are computed once.
+ *
+ * Both halves are required. Without analysis frames the request queue never drains, so the scan is
+ * not slow, it is impossible; and with the camera not ready (permission, starting, failed) there is
+ * no session to queue onto.
+ *
+ * @param controlsEnabled true only in [ViewfinderState.Ready].
+ * @param analysisAvailable true when the bound camera is delivering analysis frames.
+ */
+fun scanEnabled(controlsEnabled: Boolean, analysisAvailable: Boolean): Boolean =
+    controlsEnabled && analysisAvailable
+
+/**
+ * What a tap on one of the strip's two words does.
+ *
+ * WHY a value and not two lambdas: the strip had two click handlers written inline, and the Photo
+ * one was `if (guidanceActive) coach.exitGuidance()`. `guidanceActive` is [CoachUiState.isGuiding],
+ * which is false in [CoachMode.WATCHING] - the state right after a scan and right after every
+ * capture - so the Photo label did nothing at exactly the moment a bracket was on screen and the
+ * user wanted it gone. The rule is that Photo always means "no guidance"; expressing it here means
+ * the screen cannot accidentally reintroduce a condition.
+ */
+sealed interface StripAction {
+
+    /** Leave guidance: drop the target, the caption and the capture latch. */
+    object ExitGuidance : StripAction
+
+    /** Ask the coach for a new scan. */
+    object Scan : StripAction
+
+    /** The entry cannot act. Nothing happens, which is why it is drawn dimmed. */
+    object Noop : StripAction
+}
+
+/**
+ * The action a tap on [entry] performs.
+ *
+ * @param entry which word was tapped.
+ * @param mode what the coach is doing. Deliberately ignored by the Photo branch: `exitGuidance` is
+ *   idempotent, so "no guidance" is the correct answer in every mode - OFF, WATCHING and CAPTURING
+ *   included. Taking the parameter at all is what makes that independence testable rather than
+ *   merely asserted in a comment.
+ * @param canScan [scanEnabled] for the current screen.
+ */
+fun stripActionOf(entry: StripSelection, mode: CoachMode, canScan: Boolean): StripAction = when (entry) {
+    // Unconditional, and the unused `mode` is the point: see the KDoc above.
+    StripSelection.Photo -> StripAction.ExitGuidance
+    StripSelection.Scan -> if (canScan) StripAction.Scan else StripAction.Noop
+}
+
+// ---- The aspect control ----------------------------------------------------
+
+/**
+ * Whether the capture path applies the selected shot aspect to the file it saves.
+ *
+ * WHY a named constant and not a promise: `CaptureController.capture()` takes no aspect, and the
+ * crop it would need is already sitting in `:camera` as the pure `CropGeometry` - the missing piece
+ * is one parameter and one `cropForRotation` call on the capture side, which is not this screen's
+ * file to change. The honest thing for the UI to do until then is to stop pretending: the chip
+ * shows the ratio the user picked, and says in as many words that the saved file keeps the full
+ * frame. Flip this to `true` in the same change that teaches the capture path about the aspect, and
+ * the chip, the confirmation and the tests follow with no other edit.
+ *
+ * Applying it here instead was considered and rejected: `CaptureResult` reports the stored pixel
+ * dimensions but not the EXIF orientation, and CameraX writes a portrait JPEG as landscape pixels
+ * plus an orientation tag. A crop computed from those dimensions alone would cut the frame on the
+ * wrong axis and rotate the user's photo - a worse defect than an inert chip, and one that would
+ * need Android code no test here could compile.
+ */
+const val CaptureAppliesShotAspect: Boolean = false
+
+/**
+ * Everything the aspect control is allowed to claim, derived in one place.
+ *
+ * WHY this exists: the control was drawn as a bare icon with no label and no `active` argument, so
+ * 3:4, 4:5, 1:1 and 9:16 rendered identically and the only feedback for a tap was a haptic. The
+ * user could cycle the whole row and never learn which shape the next photo would be - and, because
+ * nothing read the value back, the answer was "3:4" every time anyway.
+ *
+ * @property label the ratio as text ("3:4"), or null when no shape is known.
+ * @property visible false when the lens offers no choice: a cycle control with one stop cannot
+ *   change anything and reads as broken.
+ * @property highlighted true when the selection is a deliberate choice rather than the lens's
+ *   default AND that choice is what the capture will honour.
+ *
+ *   WHY the second condition: in this app the accent means "this is in effect" - a lit flash toggle
+ *   means the flash will fire. Tinting the aspect chip while the capture still saves the whole
+ *   frame would be the same lie in a different colour, so the chip stays plain and says the rest in
+ *   words. The LABEL still changes with every tap, which is the part the user needs to see.
+ * @property pendingApplication true when the user's choice is not yet what gets saved.
+ * @property description the accessible name, which states [pendingApplication] plainly rather than
+ *   letting a sighted-only cue carry it.
+ */
+data class AspectChip(
+    val label: String?,
+    val visible: Boolean,
+    val highlighted: Boolean,
+    val pendingApplication: Boolean,
+    val description: String,
+)
+
+/**
+ * The aspect control's state, from what the lens offers, what the user picked and whether the
+ * capture path honours it.
+ *
+ * @param options the shapes the bound lens can deliver, in chip order.
+ * @param selected the current selection, or null before the lens has reported one.
+ * @param appliesToCapture [CaptureAppliesShotAspect], injectable so a test can assert both halves
+ *   without waiting for the capture path to change.
+ */
+fun aspectChipOf(
+    options: List<ShotAspect>,
+    selected: ShotAspect?,
+    appliesToCapture: Boolean = CaptureAppliesShotAspect,
+): AspectChip {
+    val label = selected?.let(::shotAspectLabel)
+    val pending = label != null && !appliesToCapture
+    val description = when {
+        label == null -> "Aspect ratio"
+        // Said out loud, in the accessible name, because a chip that silently keeps saving a
+        // different shape than the one it displays is the defect this replaces.
+        pending -> "Aspect ratio $label. Saved photos keep the full frame for now"
+        else -> "Aspect ratio $label. Change the shot shape"
+    }
+    return AspectChip(
+        label = label,
+        visible = options.size > 1,
+        highlighted = selected != null && selected != options.firstOrNull() && appliesToCapture,
+        pendingApplication = pending,
+        description = description,
+    )
 }
