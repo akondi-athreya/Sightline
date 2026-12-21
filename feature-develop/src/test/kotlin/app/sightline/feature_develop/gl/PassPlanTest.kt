@@ -1,5 +1,12 @@
 package app.sightline.feature_develop.gl
 
+import app.sightline.render.graph.StandardPipeline
+import app.sightline.render.graph.StandardPasses
+import app.sightline.render.graph.ShaderPass
+import app.sightline.render.graph.UniformValue
+import app.sightline.render.graph.GlShaderPass
+import app.sightline.feature_develop.gl.StandardPassFactory
+
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
