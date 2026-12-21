@@ -135,8 +135,11 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', 'gradle/libs.versions.toml') }}
 
-      - name: Assemble the debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
+      - name: Assemble the debug APK and the instrumented test APK
+        # Both APKs are built HERE, before the emulator exists. Running Gradle inside the
+        # emulator-runner's script fails to resolve plugins — it did, twice — and there is no
+        # reason to need Gradle once the APKs are on disk.
+        run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace
 
       - name: Verify the debug APK carries an x86_64 native library
         run: |
@@ -156,9 +159,15 @@ jobs:
             -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
             -no-snapshot -camera-back emulated -camera-front emulated
           script: |
-            adb install -r app/build/outputs/apk/debug/app-debug.apk
+            set -e
+            APP_APK=$(find app/build/outputs/apk/debug -name 'app-debug.apk' | head -1)
+            TEST_APK=$(find app/build/outputs/apk/androidTest -name '*.apk' | head -1)
+            adb install -r -t "$APP_APK"
+            adb install -r -t "$TEST_APK"
             adb shell pm grant app.sightline android.permission.CAMERA || true
-            ./gradlew :app:connectedDebugAndroidTest --stacktrace
+            adb shell am instrument -w -r \
+              -e class app.sightline.LaunchTest,app.sightline.CaptureFlowTest,app.sightline.SelfTestInstrumentedTest \
+              app.sightline.test/androidx.test.runner.AndroidJUnitRunner
 
       - name: Show the self-test report and the logcat
         if: always()
