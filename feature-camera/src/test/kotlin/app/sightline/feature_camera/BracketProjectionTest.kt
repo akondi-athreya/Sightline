@@ -3,13 +3,13 @@ package app.sightline.feature_camera
 import app.sightline.coach.CoachFrame
 import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.detect.PreviewScaleType
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.DisplayName
-import org.junit.Test
+import org.junit.jupiter.api.Test
 
 /**
  * Pins the projection that draws the yellow bracket.
