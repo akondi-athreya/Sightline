@@ -220,7 +220,7 @@ internal object CoachSelfTestDrive {
     val FLAT_LUMA: Byte = 0x80.toByte()
 
     /** A rotation step of the pixel grid, in degrees. */
-    const val QUARTER_TURN_DEGREES: Int = 90
+    private const val QUARTER_TURN_DEGREES: Int = 90
 
     /** Spacing between the replayed frames, in milliseconds; 30 fps. */
     const val FRAME_INTERVAL_MS: Long = 33L
@@ -1572,3 +1572,6 @@ class SelfTest(
         const val GLES_3_MAJOR_VERSION = 3
     }
 }
+
+/** A quarter turn in degrees: the only rotations an analysis frame can legally report. */
+private const val QUARTER_TURN_DEGREES: Int = 90
