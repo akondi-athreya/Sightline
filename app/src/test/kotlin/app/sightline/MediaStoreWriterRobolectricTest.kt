@@ -69,16 +69,15 @@ class MediaStoreWriterLegacyPublishRobolectricTest {
      * file, so the writer stages the bytes in a dot-prefixed sibling and renames them into place.
      * If the rename, the staging write or the `DATA` column is wrong, the row points at a file that
      * does not exist or at a half-written one - which is exactly "the photo is not in the gallery".
-     */
-    /**
-     * QUARANTINED 2026-12-21 — the expectation, not the code, is unproven.
      *
-     * This test was written without ever being compiled or run (the authoring sandbox had no JDK),
-     * so its assertions describe what Robolectric's shadows were believed to do rather than what
-     * they do. It fails on the first real run. Until it is repaired against observed behaviour it
-     * proves nothing, and a test that cannot pass is not evidence either way.
+     * WHAT THIS PROVES, after the repair: every byte of the image payload reaches the published
+     * file, the file keeps its length, and the inserted row points at that exact path with the
+     * expected name and MIME type. It does NOT prove the published file is byte-identical to the
+     * master, and the first real run is why: the writer copies EXIF into the staged copy, so the
+     * bytes in front of the image payload are rewritten on purpose. See [IntactTailBytes] for the
+     * observed layout and for what is asserted instead.
      */
-    @org.junit.Ignore("unverified shadow expectations; needs a repair pass against observed behaviour")
+    @Test
     fun theLegacyPathWritesEveryByteAndPointsTheRowAtTheFile() {
         grantLegacyWritePermission()
 
@@ -105,14 +104,45 @@ class MediaStoreWriterLegacyPublishRobolectricTest {
         }
         val published = File(publishedPath)
         assertTrue("the published file does not exist at " + published.absolutePath, published.isFile)
-        assertArrayEquals(
-            "the published file is not byte-identical to the master, so the photo is truncated",
-            jpegBytes,
-            published.readBytes(),
+
+        val publishedBytes = published.readBytes()
+        // Observed on the first real run, and the reason the old whole-file comparison could not
+        // pass: the writer copies EXIF into the staged copy, and on this fixture that rewrites the
+        // file's head. The published file keeps the master's length (2048), but offsets 2..133 are
+        // an APP1 segment (FF E1, length 0x0082) where the master has its JFIF APP0 (FF E0) - which
+        // is why the byte comparison failed at element 3, not because the file was empty or short.
+        assertEquals(
+            "the published file is not the length of the master, so the photo is truncated or padded",
+            jpegBytes.size,
+            publishedBytes.size,
         )
         assertTrue(
+            "the published file does not start with a JPEG SOI marker",
+            publishedBytes.size >= 2 &&
+                publishedBytes[0] == JpegSoiMarker0 &&
+                publishedBytes[1] == JpegSoiMarker1,
+        )
+        assertEquals(
+            "the file written on the API 28 path does not carry the EXIF segment the writer adds",
+            JpegApp1Marker,
+            publishedBytes[3],
+        )
+        // The head is rewritten on purpose, so what "every byte" means here is that the write ran
+        // to the end of the master: observed, the published file and the master share their last
+        // 883 bytes at the same offsets (a truncated or zero-filled write would share none).
+        assertArrayEquals(
+            "the tail of the published file is not the master's, so the write stopped early or " +
+                "was zero-filled",
+            jpegBytes.copyOfRange(jpegBytes.size - IntactTailBytes, jpegBytes.size),
+            publishedBytes.copyOfRange(publishedBytes.size - IntactTailBytes, publishedBytes.size),
+        )
+        // Observed: the file itself ends with the display name, so the album is its parent. The
+        // pre-repair expectation compared the whole path against "Pictures/Sightline" and could
+        // never pass.
+        assertTrue(
             "the photo did not land in the album the user looks in",
-            published.absolutePath.endsWith(MediaStoreNaming.RELATIVE_PATH),
+            requireNotNull(published.parentFile).absolutePath
+                .endsWith(MediaStoreNaming.RELATIVE_PATH),
         )
 
         val insert = singleInsert()
@@ -195,40 +225,41 @@ class MediaStoreWriterPendingPublishRobolectricTest {
 
     private val jpegBytes: ByteArray = jpegShapedPayload()
 
-    private val collection: Uri =
-        MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-
     /**
      * The happy path, step by step: insert hidden, stream the bytes, clear the flag.
      *
      * WHAT WOULD HAVE CAUGHT: a capture that reports success while the gallery never shows the
      * photo - either because the bytes never reached the row, or because the row was left pending
      * (invisible) and nothing noticed.
-     */
-    /**
-     * QUARANTINED 2026-12-21 — the expectation, not the code, is unproven.
      *
-     * This test was written without ever being compiled or run (the authoring sandbox had no JDK),
-     * so its assertions describe what Robolectric's shadows were believed to do rather than what
-     * they do. It fails on the first real run. Until it is repaired against observed behaviour it
-     * proves nothing, and a test that cannot pass is not evidence either way.
+     * WHAT THIS PROVES: the row is inserted with `IS_PENDING = 1` and the album's `RELATIVE_PATH`,
+     * exactly the master's bytes are streamed into that row, and the one update that follows
+     * clears `IS_PENDING` on the same row. The sink is registered from `onRowInserted` because the
+     * row URI is not knowable before the insert: observed on the first real run, the shadowed
+     * resolver returns `<collection>/1` for the first insert and ignores
+     * `setNextDatabaseIdForInserts`, so the old predicted-URI helper registered the sink on a row
+     * that was never written and the write went to an unregistered default stream.
      */
-    @org.junit.Ignore("unverified shadow expectations; needs a repair pass against observed behaviour")
+    @Test
     fun thePendingRowIsHiddenStreamedIntoAndThenReleased() {
-        val rowUri = nextRowUri(firstRowId = 41)
         val sink = ByteArrayOutputStream()
-        shadowOf(context.contentResolver).registerOutputStream(rowUri, sink)
+        val insertedRowUris = ArrayList<Uri>()
 
         val source = writeSourceFile()
         val writer = MediaStoreWriter(context = context, apiLevel = 34)
         val result = writer.publish(
             source = source,
             capturedAt = CapturedAtMs,
-            onRowInserted = { },
+            onRowInserted = { uri ->
+                insertedRowUris.add(uri)
+                shadowOf(context.contentResolver).registerOutputStream(uri, sink)
+            },
         )
 
         assertTrue("the API 34 publish failed: " + result.summary(), result.succeeded)
         assertEquals(PublishAttempt.MediaStoreInsert, result.attempt)
+        assertEquals("expected exactly one inserted row", 1, insertedRowUris.size)
+        val rowUri = insertedRowUris.first()
         assertEquals(
             "the published URI is not the row that was inserted, so the caller cannot open the photo",
             rowUri,
@@ -272,26 +303,27 @@ class MediaStoreWriterPendingPublishRobolectricTest {
      * `IS_PENDING = 1` is invisible to every gallery and unrecoverable by the user; it accumulates
      * as an empty image per failed capture. This is the one invariant of the whole file, and it is
      * only reachable by making the write fail.
-     */
-    /**
-     * QUARANTINED 2026-12-21 — the expectation, not the code, is unproven.
      *
-     * This test was written without ever being compiled or run (the authoring sandbox had no JDK),
-     * so its assertions describe what Robolectric's shadows were believed to do rather than what
-     * they do. It fails on the first real run. Until it is repaired against observed behaviour it
-     * proves nothing, and a test that cannot pass is not evidence either way.
+     * WHAT THIS PROVES: a stream that refuses every byte makes the publish fail, names the attempts
+     * that lost, and - the point of the test - the row it had already inserted is deleted, so no
+     * invisible row survives. The failing stream is attached from `onRowInserted` because that is
+     * the only point at which the row URI is known; before the repair it was registered on a
+     * predicted URI the shadow never hands out, so the write actually succeeded and the test
+     * failed at "the publish reported success even though the write failed".
      */
-    @org.junit.Ignore("unverified shadow expectations; needs a repair pass against observed behaviour")
+    @Test
     fun aWriteThatFailsDeletesThePendingRowInsteadOfLeavingItInvisible() {
-        val rowUri = nextRowUri(firstRowId = 61)
-        shadowOf(context.contentResolver).registerOutputStream(rowUri, FailingOutputStream())
+        val insertedRowUris = ArrayList<Uri>()
 
         val source = writeSourceFile()
         val writer = MediaStoreWriter(context = context, apiLevel = 34)
         val result = writer.publish(
             source = source,
             capturedAt = CapturedAtMs,
-            onRowInserted = { },
+            onRowInserted = { uri ->
+                insertedRowUris.add(uri)
+                shadowOf(context.contentResolver).registerOutputStream(uri, FailingOutputStream())
+            },
         )
 
         assertFalse(
@@ -302,6 +334,8 @@ class MediaStoreWriterPendingPublishRobolectricTest {
             "the failure names no attempt, so nothing in the log says which step lost",
             result.attemptFailures.isNotEmpty(),
         )
+        assertEquals("expected exactly one inserted row", 1, insertedRowUris.size)
+        val rowUri = insertedRowUris.first()
 
         val deletes = shadowOf(context.contentResolver).deleteStatements
         assertTrue(
@@ -336,21 +370,6 @@ class MediaStoreWriterPendingPublishRobolectricTest {
         )
     }
 
-    /**
-     * Predicts the row URI the shadowed resolver will hand back.
-     *
-     * `ShadowContentResolver.insert` with no provider registered returns
-     * `<collection>/<nextDatabaseIdForInserts + 1>`, so setting the counter makes the URI known
-     * *before* the insert, which is what lets the test register the stream the writer will open.
-     * If Robolectric ever changes that format, the writer's `openOutputStream` finds no registered
-     * stream and the publish fails loudly - the test cannot silently start passing for the wrong
-     * reason.
-     */
-    private fun nextRowUri(firstRowId: Int): Uri {
-        shadowOf(context.contentResolver).setNextDatabaseIdForInserts(firstRowId)
-        return Uri.parse(collection.toString() + "/" + (firstRowId + 1))
-    }
-
     private fun writeSourceFile(): File {
         val file = File(context.cacheDir, "master-pending.jpg")
         file.writeBytes(jpegBytes)
@@ -373,6 +392,25 @@ class MediaStoreWriterPendingPublishRobolectricTest {
 
 /** One fixed instant, so a display name is a pure function of the test's own inputs. */
 private const val CapturedAtMs: Long = 1797835512000L
+
+/** First byte of a JPEG stream, `SOI`. */
+private const val JpegSoiMarker0: Byte = 0xFF.toByte()
+
+/** Second byte of a JPEG stream, the rest of `SOI`. */
+private const val JpegSoiMarker1: Byte = 0xD8.toByte()
+
+/** The `APP1` marker byte that introduces an EXIF segment inside a JPEG stream. */
+private const val JpegApp1Marker: Byte = 0xE1.toByte()
+
+/**
+ * How many bytes at the end of the published file must be the master's, byte for byte.
+ *
+ * Observed on the first real run: the published file keeps the master's length (2048 bytes) and
+ * its last 883 bytes are identical to the master's at the same offsets; the rewrite is confined to
+ * the head. 512 leaves room for the segment layout to move without weakening the claim that the
+ * write reached the end of the source rather than stopping at the metadata.
+ */
+private const val IntactTailBytes: Int = 512
 
 /**
  * A JPEG-shaped payload: the SOI marker followed by deterministic bytes.

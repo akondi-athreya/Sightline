@@ -217,7 +217,10 @@ class CameraPermissionState internal constructor(
                 isPermanentlyDenied = false
             }
             CameraPermissionStatus.DeniedPermanent -> {
-                isDeniedOnce = true
+                // Not also "denied once": that flag means "refused, but the system still offers the
+                // dialog" (see its KDoc), so setting both would report one refusal as two
+                // contradictory states and the panel would have two actions to choose between.
+                isDeniedOnce = false
                 isPermanentlyDenied = true
             }
         }

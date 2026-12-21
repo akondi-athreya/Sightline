@@ -161,16 +161,23 @@ class CameraPermissionRobolectricTest {
      * a tautology about a constant: it asserts that the holder and
      * [PermissionRequestPolicy] cannot disagree, and that the two flags stay mutually exclusive.
      * A holder that set both, or that set permanent where the policy says refusable, fails here.
-     */
-    /**
-     * QUARANTINED 2026-12-21 — the expectation, not the code, is unproven.
      *
-     * This test was written without ever being compiled or run (the authoring sandbox had no JDK),
-     * so its assertions describe what Robolectric's shadows were believed to do rather than what
-     * they do. It fails on the first real run. Until it is repaired against observed behaviour it
-     * proves nothing, and a test that cannot pass is not evidence either way.
+     * WHAT THIS PROVES, after the repair: with a refused CAMERA permission and an Activity in
+     * front of the holder, the refusal is classified exactly once - as permanent and not as
+     * refusable - and the holder agrees with [PermissionRequestPolicy] about it. The first real run
+     * is why this is written down: the holder used to set `isDeniedOnce = true` on the permanent
+     * branch as well, which contradicts its own KDoc ("the system still permits another prompt")
+     * and made the exclusivity assertion below fail.
+     *
+     * Why this one method pins API 35 while the class pins 34: creating an Activity window on the
+     * API 34 image throws `NoClassDefFoundError: android/companion/virtual/
+     * VirtualDeviceManager$VirtualDeviceListener`. That class first ships in API 35, and
+     * Robolectric 4.18.1's `ShadowVirtualDeviceManager` names it in a method signature, so the
+     * shadow cannot be built against the API 34 image at all. Nothing here depends on the API
+     * level: the expectation is derived from the platform's own answer rather than hard-coded.
      */
-    @org.junit.Ignore("unverified shadow expectations; needs a repair pass against observed behaviour")
+    @Test
+    @Config(sdk = [35])
     fun withAnActivityTheFlagsAgreeWithThePolicyAndAreExclusive() {
         denyCamera()
         val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
@@ -178,10 +185,24 @@ class CameraPermissionRobolectricTest {
             activity,
             Manifest.permission.CAMERA,
         )
+        // Observed on the pinned SDK, not assumed: the shadowed PackageManager keeps no record of
+        // a refusal, so the platform answers `false` here and the policy calls this a permanent
+        // refusal. If a future Robolectric starts answering `true`, this assertion says so instead
+        // of silently re-pointing the test at the other branch.
+        assertFalse(
+            "the shadowed platform reported a rationale for a refused permission, so the " +
+                "expectations below would be describing a different branch than they claim",
+            rationale,
+        )
         val expected = PermissionRequestPolicy.status(
             isGranted = false,
             hasRequestedOnce = true,
             shouldShowRationale = rationale,
+        )
+        assertEquals(
+            "the policy no longer classifies a refusal with no rationale as permanent",
+            CameraPermissionStatus.DeniedPermanent,
+            expected,
         )
 
         val state = permissionState(activity = activity, requestedOnce = true)
@@ -197,6 +218,12 @@ class CameraPermissionRobolectricTest {
             "the holder disagrees with the policy about a refusal the system will no longer show",
             expected == CameraPermissionStatus.DeniedPermanent,
             state.isPermanentlyDenied,
+        )
+        assertFalse(
+            "a permanent refusal was also reported as refusable (observed after the repair: " +
+                "isDeniedOnce=false, isPermanentlyDenied=true), so the panel would draw two " +
+                "contradictory actions",
+            state.isDeniedOnce,
         )
         assertFalse(
             "the refusal was recorded as both refusable and permanent at once, so the panel would " +
