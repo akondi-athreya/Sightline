@@ -309,6 +309,31 @@ object TraceReport {
      * @param selfTestBlock the already-rendered self-test text, or null when the suite did not run.
      * @param summary the counts to print in the header and in the JSON.
      */
+    /**
+     * The document, from the raw counters the exporter holds.
+     *
+     * WHY an overload rather than one wide signature: the exporter knows the start time and the
+     * drop count but not the throttle or absorb counts, and a caller should not have to fabricate
+     * a summary to render a report. This builds the summary it can and delegates.
+     */
+    fun document(
+        device: TraceDevice,
+        events: List<TraceEvent>,
+        startedAtMs: Long,
+        droppedEvents: Int,
+        selfTestText: String? = null,
+    ): String = document(
+        device = device,
+        events = events,
+        selfTestBlock = selfTestText,
+        summary = TraceSummary(
+            recorded = events.size,
+            dropped = droppedEvents,
+            startedAtMs = startedAtMs,
+            durationMs = if (events.isEmpty()) 0L else events.last().sinceStartMs,
+        ),
+    )
+
     fun document(
         device: TraceDevice,
         events: List<TraceEvent>,

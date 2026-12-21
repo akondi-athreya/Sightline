@@ -121,12 +121,12 @@ object TraceExport {
         val document = TraceReport.document(
             device = device,
             events = events,
-            startedAtMs = Trace.recorder.startedAtMs,
+            startedAtMs = Trace.recorder.startMs,
             droppedEvents = Trace.droppedCount(),
             selfTestText = selfTestText,
         )
         val directory = File(application.filesDir, REPORT_DIRECTORY)
-        val target = File(directory, fileName(device, Trace.recorder.startedAtMs))
+        val target = File(directory, fileName(device, Trace.recorder.startMs))
         return try {
             if (!directory.exists() && !directory.mkdirs()) {
                 Trace.warn(
