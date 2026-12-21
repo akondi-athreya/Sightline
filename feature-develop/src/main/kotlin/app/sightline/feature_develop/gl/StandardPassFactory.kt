@@ -2,6 +2,8 @@ package app.sightline.feature_develop.gl
 
 import android.opengl.GLES30
 import app.sightline.render.graph.UniformValue
+import app.sightline.render.graph.ShaderPass
+import app.sightline.render.graph.GlProgram
 import app.sightline.render.graph.PassDescription
 import app.sightline.render.graph.StandardPipeline
 import java.nio.Buffer
