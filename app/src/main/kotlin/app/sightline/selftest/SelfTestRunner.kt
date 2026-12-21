@@ -3,8 +3,6 @@ package app.sightline.selftest
 import app.sightline.coach.CoachFrame
 import app.sightline.coach.detect.DetectRect
 
-import app.sightline.coach.CoachFrame
-import app.sightline.coach.detect.DetectRect
 
 import android.content.Context
 import android.content.pm.PackageManager
