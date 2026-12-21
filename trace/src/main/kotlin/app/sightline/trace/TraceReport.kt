@@ -28,6 +28,13 @@ data class TraceDevice(
     val model: String,
     val sdkInt: Int,
     val manufacturer: String = "",
+    /** The OS release string, e.g. "14". Empty when the caller did not supply it. */
+    val release: String = "",
+    val screenWidthPx: Int = 0,
+    val screenHeightPx: Int = 0,
+    val screenWidthDp: Int = 0,
+    val screenHeightDp: Int = 0,
+    val minSdk: Int = 0,
 )
 
 /**
@@ -177,7 +184,19 @@ object TraceReport {
         builder.append(APP_NAME).append(" trace ")
         builder.append(device.versionName).append(" (").append(device.versionCode).append(")\n")
         builder.append(device.manufacturer).append(' ').append(device.model)
-        builder.append(" - Android API ").append(device.sdkInt).append('\n')
+        builder.append(" - Android ")
+        if (device.release.isNotEmpty()) builder.append(device.release).append(' ')
+        builder.append("(API ").append(device.sdkInt).append(")\n")
+        if (device.screenWidthPx > 0 && device.screenHeightPx > 0) {
+            builder.append("screen ").append(device.screenWidthPx).append('x')
+            builder.append(device.screenHeightPx).append(" px")
+            if (device.screenWidthDp > 0 && device.screenHeightDp > 0) {
+                builder.append(" (").append(device.screenWidthDp).append('x')
+                builder.append(device.screenHeightDp).append(" dp)")
+            }
+            builder.append('\n')
+        }
+        if (device.minSdk > 0) builder.append("minSdk ").append(device.minSdk).append('\n')
         builder.append(humanStamp(summary.startedAtMs)).append(" UTC, ")
         builder.append(formatSeconds(summary.durationMs))
         builder.append(", ").append(summary.recorded).append(" events")
