@@ -82,3 +82,82 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: warn
           retention-days: 14
+
+  emulator:
+    name: Launch on an emulator
+    needs: build
+    # Not on pull requests: a software-rendered AVD plus three instrumented suites is 10-20
+    # minutes, and a check that slow in front of every PR is a check that gets muted. Every
+    # merge to main is verified, and the nightly run catches drift on a quiet week.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', 'gradle/libs.versions.toml') }}
+
+      - name: Assemble the debug APK
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Verify the debug APK carries an x86_64 native library
+        run: |
+          APK=$(find app/build/outputs/apk/debug -name '*.apk' | head -1)
+          unzip -l "$APK" | grep -q 'lib/x86_64/' \
+            || { echo "The debug APK has no x86_64 library, so the emulator cannot run the detector."; exit 1; }
+
+      - name: Run instrumented tests on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          disable-animations: true
+          emulator-options: >-
+            -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+            -no-snapshot -camera-back emulated -camera-front emulated
+          script: |
+            adb install -r app/build/outputs/apk/debug/app-debug.apk
+            adb shell pm grant app.sightline android.permission.CAMERA || true
+            ./gradlew :app:connectedDebugAndroidTest --stacktrace
+
+      - name: Show the self-test report and the logcat
+        if: always()
+        run: |
+          adb logcat -d -s SightlineSelfTest SightlineCapture TestRunner AndroidRuntime > logcat.txt || true
+          adb shell run-as app.sightline cat files/selftest/report-*.json > selftest-report.json 2>/dev/null || true
+
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-results
+          path: |
+            logcat.txt
+            selftest-report.json
+            app/build/reports/androidTests/
