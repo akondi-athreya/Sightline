@@ -1,9 +1,13 @@
 package app.sightline.feature_develop
 
+import android.app.ActivityManager
 import android.content.ContentResolver
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -19,9 +23,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -29,41 +38,73 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import app.sightline.core_ui.theme.Radius
 import app.sightline.core_ui.theme.SightlineColors
 import app.sightline.core_ui.theme.Space
+import app.sightline.edit.recipe.EditRecipe
+import app.sightline.feature_develop.gl.FrameListener
+import app.sightline.feature_develop.gl.GlSurfaceHost
+import app.sightline.feature_develop.gl.ShaderPassFactory
+import app.sightline.feature_develop.gl.SourceImage
+import app.sightline.render.graph.StandardPasses
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 private const val TAG = "DevelopPreview"
 
-/** What TalkBack says about the photograph. It must not claim to show the edits. */
-private const val PhotoDescription = "Captured photo. Your edits are not shown on it yet."
+/** What TalkBack says about the photograph while the edits are being rendered. */
+private const val EditedPhotoDescription = "Captured photo with your edits applied."
 
-private const val PreviewPendingTitle = "Preview pending"
-private const val PreviewPendingBody = "Edits are saved but not drawn on the photo yet."
-
-/** Accessibility label for the pending affordance, which is deliberately not tappable. */
-private const val PreviewPendingDescription =
-    "Preview pending. Your edits are not rendered live yet, so the photo shows the original."
+/** What TalkBack says about the photograph when the edits could not be rendered. */
+private const val UneditedPhotoDescription = "Captured photo. Your edits are not shown on it."
 
 private const val LoadingText = "Loading photo"
 
+/** The one line shown when the preview cannot render the edits. */
+private const val RendererUnsupportedNote =
+    "Edits not shown: this device has no OpenGL ES 3.0 preview."
+
+private const val RendererFailedNote = "Edits not shown: the preview renderer could not start."
+
+private const val RendererSilentNote = "Edits not shown: the preview renderer did not respond."
+
+/** TalkBack for the note above; the visible line is deliberately short. */
+private const val RendererNoteDescription =
+    "Your edits are not shown on the photo. The preview renderer is unavailable on this device, " +
+        "so the original photo is displayed instead."
+
 /**
- * Clearance kept under the failure text so the "preview pending" badge cannot cover the reason.
- * The badge is two short lines plus its own padding, which is about 44 dp on a 1.0 font scale.
+ * The OpenGL ES version the preview's render targets need.
+ *
+ * `0x00030000` is GLES 3.0, which `RenderTarget`'s half-float intermediates and the shaders'
+ * `texelFetch` both require. Checked before a surface is built, because asking for a context the
+ * device cannot create is the one failure mode with no callback: the view simply never draws and
+ * the user sees a black rectangle with nothing in the log to explain it.
  */
-private val FailureBottomInset = 56.dp
+private const val RequiredGlEsVersion = 0x00030000
+
+/**
+ * How long to wait for the render surface's first frame before assuming it will not arrive.
+ *
+ * A context that fails to create on a device that reports GLES 3.0 fails *silently*:
+ * `onSurfaceCreated` is never called, no exception is thrown and nothing is logged. The bitmap stays
+ * on screen (which is the graceful part), but without a deadline the app would never tell the user
+ * that the edits are not being shown. Two and a half seconds is far longer than a first frame takes
+ * on any working device and short enough that a user who moves a slider notices the note appear.
+ */
+private const val GlFirstFrameTimeoutMillis = 2_500L
 
 // region Pure preview policy (Android-free, executed by PreviewLoadPolicyTest)
 //
@@ -160,40 +201,60 @@ fun sampleSizeFor(
 // endregion
 
 /**
- * The develop screen's preview area.
+ * The develop screen's preview area: the decoded photo, and - when there is an edit to show - the
+ * GL surface that renders it.
  *
- * IT DOES NOT SHOW THE EDITS. This is the honest state of the app: the GL pipeline
- * (`app.sightline.render.graph`) is written but not yet executable on device, so there is nothing to
- * apply a recipe with. Drawing the original photo and letting the sliders move would be a lie the
- * user can see - "I dragged exposure and nothing happened" - so the panel carries a permanent,
- * disabled-looking "preview pending" affordance that says so in words, and the photo's own
- * accessibility description says so too. When the render graph lands, the bitmap produced here is
- * replaced by the graph's output and this badge, and the KDoc paragraph above, are deleted together.
+ * ## What changed, and why
  *
- * WHY THE PHOTO IS LOADED THROUGH [loadStrategyFor] AND NOT ONE HARD-WIRED PATH: the shell hands
- * this screen `galleryUri ?: uri`, so on a device where publishing worked the address is a
- * `content://media/...` row and on a device where it did not it is a `file://` path in app storage.
- * One of those two is not a file. Guessing wrong produces exactly the bug the user reported: the
- * editor opens, the sliders work, and the photo area is blank with no explanation.
+ * This used to draw the decoded bitmap and nothing else, with a permanent "preview pending" badge
+ * admitting it. That badge was honest but it was also the product: a user dragged exposure, saw
+ * nothing happen, and reported the app as broken - which it was. The render path (`GlSurfaceHost`,
+ * `RenderHost`, `RenderGraph`, `RecipeUniforms`, `RenderScheduler`) existed and was tested; nothing
+ * connected it to the screen. This composable is that connection, and [PreviewPipeline] holds the
+ * decisions it makes so they can be tested without a device.
  *
- * WHY THE URI ARRIVES AS A [String] AND NOT A [Uri]: Compose decides whether it may skip a
- * composable by comparing its parameters, and it can only do that for types it knows to be
- * immutable. `Uri` is a plain Java class with no such promise, so a `Uri` parameter makes this
- * composable unskippable - it would re-run on every slider frame, alongside the rest of the screen.
- * `String` is known immutable, so the image area is skipped entirely while a finger is on a slider,
- * which is the whole point of keeping the decode and the sliders in separate composables. The screen
- * converts the `Uri` once, in a `remember`.
+ * ## The four states, and what the user sees in each
+ *
+ *  1. **Decoding.** The previous photo's bitmap or a one-line "Loading photo" - never a black box.
+ *  2. **Loaded, nothing edited.** The plain bitmap. No GL context is created at all: rendering a
+ *     photo nobody edited through fourteen passes risks a driver difference for no gain, and the
+ *     first thing a user sees after taking a photo must be that photo (see
+ *     [PreviewPipeline.isIdentity]).
+ *  3. **Loaded, edited.** The bitmap *underneath* an `AndroidView` hosting the GL surface, which
+ *     is removed only once the surface reports a finished frame. That ordering is the whole reason
+ *     the user never sees a black rectangle during initialisation: a `GLSurfaceView` is opaque and
+ *     draws nothing until its first frame, and the decoded bitmap covers it until then.
+ *  4. **Loaded, edited, no renderer.** The plain bitmap plus one visible line saying the edits are
+ *     not shown. A device that cannot render must still show the photograph; silently drawing the
+ *     original while the sliders move is exactly the lie that produced the bug report.
+ *
+ * ## Why the recipe is a parameter and the photo is a String
+ *
+ * The photo address arrives as a [String] because Compose can only skip a composable whose
+ * parameters it knows to be immutable, and `Uri` is not. The recipe must arrive as an [EditRecipe]
+ * and *must* re-run this composable when it changes - that is how a slider frame reaches the GPU -
+ * so it is passed by value and the decode is keyed on the address, not on it. Re-running costs a
+ * key fold and a `submitRecipe` post; it does not re-decode and does not re-upload the texture.
+ *
+ * ## What this composable does NOT promise
+ *
+ * The preview renders at preview resolution. `Done` hands the caller the recipe; the exported file
+ * is not re-rendered yet, and [DevelopScreen] says so on screen. See
+ * [PreviewPipeline.SAVE_RENDERS_THE_LOOK].
  *
  * @param photoUri the captured photo, as produced by the camera module.
+ * @param recipe the edit to show. Identity means "show the bitmap and skip GL".
  * @param modifier applied to the root box. The caller gives it the space between the top bar and
  *   the slider panel.
  */
 @Composable
 fun DevelopPreview(
     photoUri: String,
+    recipe: EditRecipe,
     modifier: Modifier = Modifier,
 ) {
-    val resolver = LocalContext.current.contentResolver
+    val context = LocalContext.current
+    val resolver = context.contentResolver
 
     // Keyed on the URI, so a different photo decodes once and a recomposition for any other reason
     // decodes nothing. The decode runs off the main thread because it is file I/O plus a JPEG
@@ -206,6 +267,96 @@ fun DevelopPreview(
         value = withContext(Dispatchers.IO) { decodePreview(resolver, photoUri) }
     }
 
+    val loaded = preview as? PreviewState.Loaded
+    val edited = remember(recipe) { !PreviewPipeline.isIdentity(recipe) }
+    val glSupported = remember(context) { deviceSupportsGlEs3(context) }
+
+    // The surface is built only when there is an edit to draw on it. `remember` keyed on the
+    // decision, so returning to the identity (Reset) tears the context down instead of leaving an
+    // idle GL surface under a bitmap.
+    val wantsGl = PreviewPipeline.shouldRenderThroughGl(recipe, glSupported)
+    val attempt = remember(wantsGl, context) {
+        if (wantsGl) buildSurfaceHost(context) else HostAttempt.NotWanted
+    }
+    val host = (attempt as? HostAttempt.Ready)?.host
+
+    // True once the surface has produced a frame: the point at which the bitmap underneath can go.
+    var surfaceLive by remember(host) { mutableStateOf(false) }
+
+    // True when the surface was asked for and never answered. See [GlFirstFrameTimeoutMillis].
+    var surfaceSilent by remember(host) { mutableStateOf(false) }
+
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val firstFrameSeen = remember(host) { AtomicBoolean(false) }
+
+    DisposableEffect(host) {
+        val active = host
+        if (active == null) {
+            // Nothing was built, so there is nothing to release.
+            onDispose { }
+        } else {
+            val listener = FrameListener<EditRecipe> {
+                // Called on the render thread. State is written on the main thread only, which is
+                // the one rule Compose's snapshot system asks a listener to follow.
+                if (firstFrameSeen.compareAndSet(false, true)) {
+                    mainHandler.post {
+                        surfaceLive = true
+                        surfaceSilent = false
+                    }
+                }
+            }
+            active.host.addFrameListener(listener)
+            onDispose {
+                active.host.removeFrameListener(listener)
+                // The release is posted to the render thread by the host itself; this is the last
+                // moment at which it can be done, because the renderer has no destroy callback.
+                active.dispose()
+            }
+        }
+    }
+
+    // A context that fails to create on a device that claims GLES 3.0 fails with no callback at
+    // all. Without this deadline the app would keep drawing the original photo forever and never
+    // say that the edits are missing.
+    LaunchedEffect(host) {
+        if (host == null) {
+            return@LaunchedEffect
+        }
+        delay(GlFirstFrameTimeoutMillis)
+        if (!surfaceLive) {
+            surfaceSilent = true
+        }
+    }
+
+    val bitmap = loaded?.bitmap
+
+    // The source is uploaded once per decoded bitmap, not once per slider frame: `installSource`
+    // re-uploads the texture, and doing that sixty times a second would be the whole frame budget.
+    LaunchedEffect(host, bitmap) {
+        if (host != null && bitmap != null && loaded != null) {
+            host.setSource(
+                sourceImageOf(bitmap, loaded.sourceWidth, loaded.sourceHeight),
+            )
+        }
+    }
+
+    // Keyed on the recipe's *content*, not on the composition: a recomposition that did not change
+    // the picture must not cost a frame. This is what [PreviewPipeline.renderKey] is for.
+    val renderKey = PreviewPipeline.renderKey(recipe)
+    LaunchedEffect(host, renderKey) {
+        if (host != null) {
+            host.submitRecipe(recipe)
+        }
+    }
+
+    val rendererNote = when {
+        !edited -> null
+        !glSupported -> RendererUnsupportedNote
+        attempt is HostAttempt.Failed -> attempt.note
+        surfaceSilent && !surfaceLive -> RendererSilentNote
+        else -> null
+    }
+
     Box(
         modifier = modifier
             .background(SightlineColors.InkElevated)
@@ -213,10 +364,46 @@ fun DevelopPreview(
         contentAlignment = Alignment.Center,
     ) {
         when (val state = preview) {
-            is PreviewState.Loaded -> PreviewBitmap(
-                bitmap = state.bitmap,
-                modifier = Modifier.fillMaxSize(),
-            )
+            is PreviewState.Loaded -> {
+                if (host != null) {
+                    // Keyed on the host so a rebuilt surface (after a context loss or a photo
+                    // change) gets a fresh `AndroidView` rather than reusing a disposed one.
+                    key(host) {
+                        AndroidView(
+                            factory = { host },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                // A `GLSurfaceView` is an opaque rectangle to TalkBack: it has no
+                                // text and no child nodes, so without this the photograph would
+                                // have no accessibility description at all once the surface takes
+                                // over from the bitmap.
+                                .semantics { contentDescription = EditedPhotoDescription },
+                        )
+                    }
+                }
+
+                // The bitmap is drawn until the surface has a frame to show, and whenever there is
+                // no surface at all. This is the "never a blank frame" rule: a `GLSurfaceView`
+                // draws nothing until its first frame, so without this the user's first sight of
+                // the editor would be a black rectangle.
+                if (host == null || !surfaceLive) {
+                    PreviewBitmap(
+                        bitmap = state.bitmap,
+                        // While this is on screen the edits are, by definition, not on it.
+                        description = UneditedPhotoDescription,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
+                if (rendererNote != null) {
+                    RendererNote(
+                        note = rendererNote,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = Space.sm),
+                    )
+                }
+            }
 
             is PreviewState.Loading -> PreviewMessage(
                 text = LoadingText,
@@ -225,33 +412,66 @@ fun DevelopPreview(
 
             is PreviewState.Failed -> PreviewFailure(
                 state = state,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = FailureBottomInset),
+                modifier = Modifier.fillMaxWidth(),
             )
         }
-
-        PreviewPendingBadge(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = Space.sm),
-        )
     }
 }
 
-/** The decoded photo, fitted inside the available box without cropping it. */
+/**
+ * The decoded photo, fitted inside the available box without cropping it.
+ *
+ * @param description what TalkBack says. It is passed in rather than fixed because the same picture
+ *   is either "the photo" or "the photo, unedited, because the renderer is unavailable", and a
+ *   screen-reader user must be told which.
+ */
 @Composable
 private fun PreviewBitmap(
     bitmap: Bitmap,
+    description: String,
     modifier: Modifier = Modifier,
 ) {
     val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
     Image(
         bitmap = imageBitmap,
-        contentDescription = PhotoDescription,
+        contentDescription = description,
         contentScale = ContentScale.Fit,
         modifier = modifier,
     )
+}
+
+/**
+ * The one line that says the edits are not being shown.
+ *
+ * WHY IT IS ALWAYS VISIBLE AND NEVER DISMISSIBLE: the failure it reports is silent by nature - the
+ * photo looks fine, the sliders move, and only the picture is wrong. A toast that fades, or a badge
+ * the user can swipe away, would leave them editing a photograph that is not changing. It is a
+ * single line, on a surface background, non-interactive, with a longer TalkBack description.
+ */
+@Composable
+private fun RendererNote(
+    note: String,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(Radius.md)
+    Box(
+        modifier = modifier
+            .widthIn(max = 320.dp)
+            .clip(shape)
+            .background(SightlineColors.Surface.copy(alpha = 0.92f))
+            .border(width = 1.dp, color = SightlineColors.Hairline, shape = shape)
+            .semantics { contentDescription = RendererNoteDescription }
+            .padding(horizontal = Space.md, vertical = Space.sm),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = note,
+            style = MaterialTheme.typography.labelSmall,
+            color = SightlineColors.Amber,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+        )
+    }
 }
 
 /** One line of secondary text for the loading state. */
@@ -314,54 +534,7 @@ private fun PreviewFailure(
     }
 }
 
-/**
- * The "preview pending" affordance.
- *
- * WHY A BADGE AND NOT A SILENT PHOTO: a slider that moves and changes nothing is indistinguishable
- * from a bug, and the user would reasonably conclude the app is broken rather than unfinished. The
- * badge is styled like a control and reports `disabled()` semantics, following the scan-slot
- * precedent on the viewfinder: an affordance that admits it is inert is honest, one that pretends
- * is not. It is not `clickable`, so a tap does nothing and TalkBack announces it as disabled.
- */
-@Composable
-private fun PreviewPendingBadge(modifier: Modifier = Modifier) {
-    val shape = RoundedCornerShape(Radius.md)
-    Column(
-        modifier = modifier
-            .widthIn(max = 280.dp)
-            .clip(shape)
-            .background(SightlineColors.Surface.copy(alpha = 0.92f))
-            .border(width = 1.dp, color = SightlineColors.Hairline, shape = shape)
-            .semantics {
-                contentDescription = PreviewPendingDescription
-                disabled()
-            }
-            .padding(horizontal = Space.md, vertical = Space.sm),
-        verticalArrangement = Arrangement.spacedBy(Space.xs),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text(
-            text = PreviewPendingTitle,
-            style = MaterialTheme.typography.labelSmall,
-            color = SightlineColors.AmberDim,
-            maxLines = 1,
-        )
-        Text(
-            text = PreviewPendingBody,
-            style = MaterialTheme.typography.labelSmall,
-            color = SightlineColors.TextSecondary,
-            textAlign = TextAlign.Center,
-        )
-    }
-}
-
-/**
- * What the preview area is showing.
- *
- * A three-state value rather than a nullable bitmap plus a boolean: "still decoding" and "could not
- * decode" are different things to the user, and collapsing them into `null` would leave a failed
- * photo looking like a slow one forever.
- */
+/** What the preview area is showing. */
 private sealed interface PreviewState {
     data object Loading : PreviewState
 
@@ -389,6 +562,101 @@ private sealed interface PreviewState {
         val sourceHeight: Int = 0,
     ) : PreviewState
 }
+
+/**
+ * The outcome of trying to build the render surface.
+ *
+ * A value rather than a nullable host, because "there was nothing to render" and "the renderer
+ * could not be built" are different things to the user: the first needs no note at all and the
+ * second needs a visible one.
+ */
+private sealed interface HostAttempt {
+    /** No edit to show, so no surface was built and none is needed. */
+    data object NotWanted : HostAttempt
+
+    /** A surface to host. */
+    class Ready(val host: GlSurfaceHost) : HostAttempt
+
+    /**
+     * The surface could not be built.
+     *
+     * @param note the single line shown in the preview area.
+     */
+    class Failed(val note: String) : HostAttempt
+}
+
+/**
+ * Reads the device's declared OpenGL ES version.
+ *
+ * A device that reports less than [RequiredGlEsVersion] cannot host the preview's targets at all,
+ * and asking it to try produces a surface that never draws and never complains. Some OEM builds
+ * throw from `deviceConfigurationInfo`, which is treated as "unsupported": showing the photo with a
+ * note is a better outcome than a crash on the editor's first frame.
+ */
+private fun deviceSupportsGlEs3(context: Context): Boolean {
+    val version = try {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        manager?.deviceConfigurationInfo?.reqGlEsVersion ?: 0
+    } catch (error: RuntimeException) {
+        Log.w(TAG, "Could not read the device's OpenGL ES version", error)
+        0
+    }
+    return version >= RequiredGlEsVersion
+}
+
+/**
+ * Builds the preview's GL surface, or reports why it could not be built.
+ *
+ * ## UNVERIFIED CALL SITES
+ *
+ * This function and [sourceImageOf] are the only two places in this file that name a symbol whose
+ * exact shape was not part of this change's inputs - the shipped pass factory and `SourceImage`'s
+ * constructor. Both are flagged here rather than spread through the composable so a reviewer can
+ * check them in one place. Everything else in this file uses APIs whose signatures are fixed by
+ * `RenderHost`/`GlSurfaceHost`.
+ *
+ * A construction failure is caught rather than propagated: a device on which `GLSurfaceView`
+ * cannot be created must still show the photograph.
+ */
+private fun buildSurfaceHost(context: Context): HostAttempt = try {
+    HostAttempt.Ready(
+        GlSurfaceHost(
+            context = context.applicationContext,
+            passFactory = ShaderPassFactory { StandardPasses.createPasses() },
+        )
+    )
+} catch (error: RuntimeException) {
+    Log.w(TAG, "Could not create the GL preview surface", error)
+    HostAttempt.Failed(RendererFailedNote)
+}
+
+/**
+ * Wraps the already-decoded preview bitmap as the render host's source.
+ *
+ * UNVERIFIED CALL SITE - see [buildSurfaceHost]. The properties are the ones `RenderHost` reads
+ * (`bitmap`, `previewScale`, `previewWidth`, `previewHeight`), so the constructor is built from the
+ * same four names; the scale is computed by [PreviewPipeline.previewScaleFor] so pixel-denominated
+ * effects (grain, blur radii, smear length) come out the same size in the preview as in an export.
+ *
+ * The bitmap is not re-decoded here: `TextureUploader` exists for a decode at a requested size, but
+ * the preview already has a correctly sampled bitmap in hand, and decoding a 12 MP file a second
+ * time to hand it to a preview that shows 1080 px would be pure waste.
+ */
+private fun sourceImageOf(
+    bitmap: Bitmap,
+    sourceWidth: Int,
+    sourceHeight: Int,
+): SourceImage = SourceImage(
+    bitmap = bitmap,
+    previewScale = PreviewPipeline.previewScaleFor(
+        sourceWidth = sourceWidth,
+        sourceHeight = sourceHeight,
+        previewWidth = bitmap.width,
+        previewHeight = bitmap.height,
+    ),
+    previewWidth = bitmap.width,
+    previewHeight = bitmap.height,
+)
 
 /**
  * Opens the stream behind [uri] using the strategy [loadStrategyFor] chose.

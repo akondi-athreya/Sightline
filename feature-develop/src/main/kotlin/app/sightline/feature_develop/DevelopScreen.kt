@@ -50,7 +50,16 @@ private const val UndoUnavailableDescription = "Undo. Nothing to undo."
 private const val RedoDescription = "Redo the last undone edit"
 private const val RedoUnavailableDescription = "Redo. Nothing to redo."
 private const val ResetDescription = "Reset all edits"
-private const val DoneDescription = "Done. Save these edits and close the editor."
+/**
+ * What TalkBack says about Done.
+ *
+ * WHY IT NAMES THE EDIT LIST AND NOT "THE EDITS": the preview now renders the recipe, but the
+ * export path does not, so tapping Done writes the original photograph plus a recipe file. A label
+ * that promised "save these edits" would be the same lie the user already reported, only spoken.
+ * This text is the honest form and it is the one the screen can back up today.
+ */
+private const val DoneDescription =
+    "Done. Saves your edit list and closes the editor. The saved photo is not re-rendered yet."
 
 /**
  * The tallest the slider panel may get.
@@ -95,11 +104,15 @@ private const val SliderPanelMaxHeightFraction = 0.4f
  * the controls under the thumb and the image above them - the arrangement every photo editor uses,
  * because the image is what is being judged and the controls are what the hand reaches for.
  *
- * WHAT THIS SCREEN DOES NOT DO: it does not render the edits. The GL pipeline exists as a
- * description model but is not executable on device yet, so the photo is shown as captured and the
- * preview says so in words ([DevelopPreview]). Everything else is real: the sliders move, the
- * recipe is updated, undo and redo work, and Done hands back an [EditRecipe] that is the complete,
- * replayable description of the session. Nothing here fakes a filter.
+ * WHAT THIS SCREEN DOES, AND WHAT IT STILL DOES NOT DO: the preview renders the edits. The recipe
+ * is handed to [DevelopPreview], which hosts the GL surface and draws the recipe through it, falling
+ * back to the plain bitmap (with a visible note) on a device that cannot render. What it does *not*
+ * do is re-render the photo on save: Done hands back the [EditRecipe], and the caller writes the
+ * original photograph. That gap is the one thing this screen must never hide, so it is stated in
+ * words above the photo whenever the recipe carries an edit ([PreviewPipeline.saveNotice]), and
+ * Done's own accessibility description says the same. Everything else is real: the sliders move,
+ * the recipe is updated, undo and redo work, and the recipe is the complete, replayable description
+ * of the session. Nothing here fakes a filter - and nothing here pretends the filter was saved.
  *
  * ALL FIVE TOOLS HAVE PANELS. Light, Color (tone curves and the HSL mixer), Effects, Looks and Frame
  * are wired to the recipe; the screen's only job here is to hand the selected tool's recipe block
@@ -117,7 +130,8 @@ private const val SliderPanelMaxHeightFraction = 0.4f
  * make the image area re-run on every frame of a slider drag. The conversion happens once, below.
  *
  * @param modifier applied to the root constraint box.
- * @param photoUri the captured photo to edit. Shown as-is until the render graph is wired.
+ * @param photoUri the captured photo to edit. Decoded once by [DevelopPreview] and rendered with
+ *   the current recipe.
  * @param initialRecipe the recipe to start from: the identity for a fresh shot, or a previously
  *   saved recipe when the user reopens one. Also the key of the state holder, so passing a different
  *   shot's recipe starts a fresh undo history rather than mixing two shots' edits.
@@ -174,11 +188,29 @@ fun DevelopScreen(
                 onDone = { onDone(state.recipe) },
             )
 
+            // The save gap, stated before the photo rather than in a toast after Done. It is shown
+            // only when there is an edit, because saving an untouched photo is not a lie; and it is
+            // driven by [PreviewPipeline.saveNotice], so the day the exporter lands the notice
+            // disappears from here without another edit to this file.
+            val edited = !PreviewPipeline.isIdentity(ui.recipe)
+            val saveNotice = PreviewPipeline.saveNotice(edited = edited)
+            if (saveNotice != null) {
+                SaveNoticeLine(
+                    text = saveNotice,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
             // The one weighted child, so it takes every pixel the other three do not claim. It is
             // also the reason the panel above is capped: an unweighted sibling that asks for more
             // than it should is what collapses this to zero height.
+            //
+            // The recipe is what makes the sliders work: DevelopPreview keys its GL re-render on
+            // the recipe's content, so this parameter changing is the whole signal the preview
+            // needs, and a recomposition that leaves the recipe alone costs it nothing.
             DevelopPreview(
                 photoUri = photoUriString,
+                recipe = ui.recipe,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
@@ -209,6 +241,38 @@ fun DevelopScreen(
                     .navigationBarsPadding(),
             )
         }
+    }
+}
+
+/**
+ * The one line that says what Done will and will not save.
+ *
+ * WHY IT SITS HERE, ABOVE THE PHOTO, AND NOT IN A DIALOG: a dialog is dismissed and forgotten, and
+ * a toast is gone before it is read. This is a standing statement about the current state of the
+ * screen, so it stands where the user is already looking, for as long as the state is true. It is
+ * one line of label text in the warning colour - not a banner, not a blocker - because the editor
+ * is still fully usable; only the export is missing.
+ *
+ * WHY IT IS NOT DISMISSIBLE: dismissing it would leave the user editing a photograph that is being
+ * previewed but not saved, which is exactly the experience that produced the bug report.
+ */
+@Composable
+private fun SaveNoticeLine(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .background(SightlineColors.Ink)
+            .padding(horizontal = Space.md, vertical = Space.xs),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = SightlineColors.Amber,
+            maxLines = 2,
+        )
     }
 }
 
