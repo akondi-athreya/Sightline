@@ -200,8 +200,11 @@ class CaptureController(
             Trace.error(Trace.AREA_CAMERA, "capture.failed", throwable, "stage=use-case")
             return failed("Camera is not available: ${describe(throwable)}", throwable)
         }
+        // `return` inside the elvis, not a bare `run`: the run block produces the function's
+        // result type, which widened the inferred type of imageCapture to Any and broke the
+        // takePicture call below.
         val imageCapture = providedUseCase
-            ?: run {
+            ?: return run {
                 Trace.warn(
                     Trace.AREA_CAMERA,
                     "capture.failed",
