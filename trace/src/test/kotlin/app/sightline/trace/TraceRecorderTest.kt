@@ -649,7 +649,7 @@ class TraceRecorderTest {
         recorder.info("camera", "a")
 
         val written = recorder.flushTo(impossible)
-        assertEquals("a failed write must report zero", 0, written)
+        assertFalse("a failed write must report failure", written)
         assertEquals("the absorbed failure must be counted", 1, recorder.failureCount)
         // The events are still pending: a failed write loses nothing.
         assertEquals(1, recorder.eventCount)
