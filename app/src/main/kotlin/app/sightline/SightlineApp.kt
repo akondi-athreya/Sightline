@@ -101,8 +101,12 @@ private val DevelopUriStateSaver: Saver<MutableState<Uri?>, String> = Saver(
  * Why an enum rather than a navigation library: there are two screens and no arguments between
  * them. A `when` over an enum is exhaustive, so a third screen cannot be added without this file
  * being updated, and it costs no dependency, no back-stack machinery and no saved-state graph.
+ *
+ * Why `internal` and not `private`: [shellAfterCapture] in `ShellNavigation.kt` takes one of these
+ * and is covered by a Robolectric test, so the type has to be visible to the module's own tests.
+ * `internal` is still invisible outside `:app`.
  */
-private enum class SightlineDestination {
+internal enum class SightlineDestination {
     Develop,
     /** The live camera. The default, because the app is a camera. */
     Viewfinder,
@@ -229,14 +233,20 @@ fun SightlineApp(
     val onCapture: suspend (aspect: ShotAspect?) -> Unit = { aspect ->
         when (val result = captureController.capture()) {
             is CaptureResult.Success -> {
-                // The thumbnail, not a navigation. `destination` is deliberately untouched: leaving
-                // the viewfinder here released the camera and reset the controls, so a second shot
-                // meant setting everything up again. The editor is one tap away on the thumb.
-                lastShotUri = result.uri
-                // Edit the private master, not the gallery share copy: CaptureResult's contract says
-                // sharing uses galleryUri and editing uses uri, and the publisher may still be
-                // finalising the gallery row when the editor opens.
-                developUri = result.uri
+                // The decision lives in `shellAfterCapture` so a JVM test can prove it without a
+                // camera. It returns the destination it was given: a capture fills the thumb and
+                // the editor target and never moves the user, because leaving the viewfinder here
+                // released the camera and reset the controls, so a second shot meant setting
+                // everything up again. The editor is one tap away on the thumb.
+                val after = shellAfterCapture(
+                    destination = destination,
+                    lastShotUri = lastShotUri,
+                    developUri = developUri,
+                    result = result,
+                )
+                destination = after.destination
+                lastShotUri = after.lastShotUri
+                developUri = after.developUri
                 showMessage(savedMessage(result, aspect))
             }
             // The failure's `reason` is written for the log and names internal types, so it is not

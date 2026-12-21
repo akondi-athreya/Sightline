@@ -12,6 +12,14 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    testOptions {
+        unitTests {
+            // Robolectric needs the merged manifest and the real resources: the permission tests
+            // below drive CameraPermissionState, which asks the Activity and the PackageManager for
+            // facts that only exist once the manifest has been merged.
+            isIncludeAndroidResources = true
+        }
+    }
     buildFeatures { compose = true }
 }
 
@@ -36,6 +44,11 @@ dependencies {
     implementation(libs.compose.ui.tooling.preview)
     debugImplementation(libs.compose.ui.tooling)
     testImplementation(libs.junit)
+    // Robolectric for the permission state machine: it needs a Context, an Activity and a
+    // PackageManager, but no camera, and it is the one place the "a request before the launcher was
+    // registered must not be recorded as an ask" bug can be pinned down in a second.
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core)
     // JUnit 5 is available so a test may use either API; the vintage engine runs the JUnit 4
     // tests that make up most of this module.
     testImplementation(libs.junit.jupiter)

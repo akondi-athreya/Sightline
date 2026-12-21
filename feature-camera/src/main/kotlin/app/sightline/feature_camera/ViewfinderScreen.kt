@@ -65,6 +65,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -665,7 +666,10 @@ fun ViewfinderScreen(
         modifier = modifier
             .fillMaxSize()
             // The stage surround: pure black, so the photo frame is the only lit rectangle.
-            .background(SightlineColors.Ink),
+            .background(SightlineColors.Ink)
+            // Named for the emulator job: "a capture must not navigate away" is asserted by
+            // checking that this node is still displayed afterwards. See SightlineTestTags.
+            .testTag(SightlineTestTags.VIEWFINDER),
     ) {
         Column(
             modifier = Modifier
@@ -728,6 +732,10 @@ fun ViewfinderScreen(
                         .size(frameWidth, frameHeight)
                         .align(Alignment.Center)
                         .clipToBounds()
+                        // The surface the camera binds to. Named so a test can tell "no frame" from
+                        // "no layout": this node existing while the shutter stays disabled is a
+                        // camera fault, not a Compose one.
+                        .testTag(SightlineTestTags.PREVIEW)
                         .pointerInput(Unit) {
                             // A tap anywhere but inside the target is "I am done": it is the only
                             // gesture on the picture, and it must not be swallowed by the preview.
@@ -1352,6 +1360,10 @@ private fun ShutterRow(
 
         Shutter(
             onCapture = onShutter,
+            // Tagged on the Shutter itself rather than on a wrapper: the click and the disabled
+            // state are semantics of this node, so a test can both assert readiness and press it
+            // through one tag. A wrapping Box would carry the tag but none of the actions.
+            modifier = Modifier.testTag(SightlineTestTags.SHUTTER),
             enabled = shutterEnabled,
             aligned = armed,
         )
@@ -1395,6 +1407,9 @@ private fun LibraryThumb(
         modifier = modifier
             .size(MinTouchTarget)
             .clip(CircleShape)
+            // Appears only after a successful capture, which makes it the end-to-end assertion
+            // that the bind, the writer and the permission path all worked. See SightlineTestTags.
+            .testTag(SightlineTestTags.THUMBNAIL)
             .clickable(
                 enabled = true,
                 role = Role.Button,
@@ -1682,7 +1697,9 @@ private fun FailurePanel(
             .clip(shape)
             .background(SightlineColors.Surface)
             .border(1.dp, SightlineColors.Hairline, shape)
-            .padding(Space.xl),
+            .padding(Space.xl)
+            // Lets a failing test read "the camera would not open" instead of just "no shutter".
+            .testTag(SightlineTestTags.STATUS_PANEL),
         verticalArrangement = Arrangement.spacedBy(Space.md),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -1730,7 +1747,11 @@ private fun PendingPanel(
         style = MaterialTheme.typography.bodyMedium,
         color = SightlineColors.TextSecondary,
         textAlign = TextAlign.Center,
-        modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        modifier = modifier
+            .semantics { liveRegion = LiveRegionMode.Polite }
+            // Same tag as the failure panel: a test asking "why is the shutter disabled?" gets one
+            // answer either way, and the panel's own text says which of the two it is.
+            .testTag(SightlineTestTags.STATUS_PANEL),
     )
 }
 

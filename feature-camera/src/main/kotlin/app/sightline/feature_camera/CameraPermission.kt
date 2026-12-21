@@ -35,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -321,7 +322,11 @@ fun CameraPermissionPanel(
             .clip(shape)
             .background(SightlineColors.Surface)
             .border(1.dp, SightlineColors.Hairline, shape)
-            .padding(Space.xl),
+            .padding(Space.xl)
+            // The third shape of the viewfinder's status panel, tagged with the same key as the
+            // failure and pending panels so an instrumented test that finds no shutter can read
+            // the reason off the screen instead of guessing.
+            .testTag(SightlineTestTags.STATUS_PANEL),
         verticalArrangement = Arrangement.spacedBy(Space.md),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {

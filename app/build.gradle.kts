@@ -79,6 +79,12 @@ android {
             commandLine("git", "rev-list", "--count", "HEAD")
         }.standardOutput.asText.get().trim().toIntOrNull() ?: 1
         versionName = providers.gradleProperty("sightline.versionName").getOrElse("0.9.0")
+        // Required for `connectedDebugAndroidTest` to find anything at all. AGP's default runner is
+        // the pre-JUnit4 `android.test.InstrumentationTestRunner`, which cannot run a
+        // @RunWith(AndroidJUnit4::class) class and reports zero tests rather than failing - the
+        // emulator job would then go green having executed nothing. Named explicitly so the job
+        // either runs the tests or fails.
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     /**
@@ -140,6 +146,15 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    testOptions {
+        unitTests {
+            // Robolectric reads the merged manifest and the real resources, so the theme, the
+            // declared CAMERA permission and the ComponentActivity from ui-test-manifest are all
+            // visible to a JVM test. Without this the permission tests would assert against an
+            // empty manifest and prove nothing.
+            isIncludeAndroidResources = true
+        }
+    }
     buildFeatures {
         compose = true
         buildConfig = true
@@ -181,9 +196,27 @@ dependencies {
     implementation(libs.compose.ui.tooling.preview)
     debugImplementation(libs.compose.ui.tooling)
 
+    // JVM unit tests. Robolectric is what makes the permission state machine, the MediaStore
+    // publish path and the shell's navigation testable without a device: each needs a real Android
+    // runtime (a Context, a ContentResolver, an Activity) but not a camera, and each has shipped a
+    // bug that a JVM test would have caught in seconds.
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core)
+
+    // Instrumentation. These run on the emulator only, because they launch the activity, bind the
+    // camera and press the shutter.
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.androidx.espresso.core)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.core)
+    androidTestImplementation(libs.kotlinx.coroutines.android)
+    androidTestImplementation(platform(libs.compose.bom))
+    androidTestImplementation(libs.compose.ui.test.junit4)
+    // Test-only manifest entries, debug variant only: the empty ComponentActivity that
+    // SelfTestInstrumentedTest drives, so the self-test gets a window without a viewfinder
+    // competing for the one camera.
+    debugImplementation(libs.compose.ui.test.manifest)
 }
 
 kotlin {

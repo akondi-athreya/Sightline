@@ -13,6 +13,18 @@ orgJson = "20240303"
 junitJupiter = "5.14.5"
 androidxTestExt = "1.2.1"
 espresso = "3.6.1"
+# Robolectric 4.18.1 is the current stable release on Maven Central
+# (https://repo1.maven.org/maven2/org/robolectric/robolectric/maven-metadata.xml). It is the first
+# line that carries an android-all-instrumented jar for every SDK this project pins in a test
+# (28, 29 and 34), which is why the Robolectric tests below can name an SDK instead of inheriting
+# targetSdk 36 and depending on the newest image existing.
+robolectric = "4.18.1"
+# androidx.test core and runner are kept on the 1.6.x line, the same release wave as the
+# ext:junit 1.2.1 and espresso 3.6.1 already in use. Mixing 1.6.x and 1.7.x artifacts inside one
+# instrumentation APK is not a supported combination, and upgrading the whole wave is a change this
+# pass does not need in order to launch the app.
+androidxTestCore = "1.6.1"
+androidxTestRunner = "1.6.2"
 mediapipe = "1.5.0"
 
 [libraries]
@@ -51,6 +63,19 @@ org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxTestExt" }
 androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espresso" }
+androidx-test-core = { group = "androidx.test", name = "core", version.ref = "androidxTestCore" }
+androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidxTestRunner" }
+
+# The JVM-level Android runtime. `robolectric` brings the shadows and the AndroidJUnit4-compatible
+# runner; `androidx.test:core` brings ApplicationProvider and ActivityScenario, which are the two
+# things a Robolectric test needs to obtain a Context and an Activity.
+robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }
+
+# Compose's own test artifacts are versioned by the BOM above, so they carry no version here.
+# ui-test-junit4 is the rule and the finders; ui-test-manifest contributes the empty ComponentActivity
+# the self-test drives, so the suite can run with a window and no viewfinder competing for the sensor.
+compose-ui-test-junit4 = { group = "androidx.compose.ui", name = "ui-test-junit4" }
+compose-ui-test-manifest = { group = "androidx.compose.ui", name = "ui-test-manifest" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
