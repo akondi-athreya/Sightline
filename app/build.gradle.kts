@@ -169,6 +169,8 @@ dependencies {
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.camera.core)
+    // The self-test binds a real PreviewView to prove the camera can be opened.
+    implementation(libs.camera.view)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
     // Used directly by MainActivity, which moves the probe report to Dispatchers.IO.
