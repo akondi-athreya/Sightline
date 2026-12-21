@@ -24,6 +24,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
 import app.sightline.camera.analysis.AnalysisController
 import app.sightline.camera.analysis.AnalysisFrame
 import app.sightline.camera.capabilities.CameraCapabilities
@@ -245,6 +247,29 @@ class CameraSession(
     val isRunning: Boolean
         get() = running
 
+    private val mutableZoomRatio = MutableStateFlow<Float?>(null)
+
+    /**
+     * The zoom ratio the LENS is actually at, or null while nothing is bound.
+     *
+     * This is CameraX's own `CameraInfo.zoomState`, observed rather than inferred, and that is the
+     * whole point: the coach asks for a ratio and the session clamps it to the lens's range, so a
+     * 4x device turns an 8x request into 4x, and a pinch may be applied a frame after it was made.
+     * A readout driven from the request would therefore show a number the sensor never reached -
+     * which is exactly the kind of small lie that makes a user distrust the whole control. The value
+     * published here is the one the camera reports, so the readout can only be true.
+     *
+     * Null before the first successful [start] and after [stop]; a lens switch republishes it from
+     * the newly bound camera.
+     */
+    val zoomRatio: StateFlow<Float?> = mutableZoomRatio.asStateFlow()
+
+    /** The LiveData this session is observing, so it can be released after the camera is gone. */
+    private var zoomLiveData: LiveData<ZoomState>? = null
+
+    /** The observer attached to [zoomLiveData]. Main thread only. */
+    private var zoomObserver: Observer<ZoomState>? = null
+
     /**
      * The bound capture use case, or null while stopped.
      *
@@ -406,13 +431,8 @@ class CameraSession(
      * lens and per device, and an out-of-range request makes CameraX throw.
      */
     suspend fun setZoomRatio(requestedRatio: Float): Float? {
-        if (requestedRatio.isNaN()) return null
-
         val camera = boundCamera ?: return null
-        val zoomState = currentZoomState() ?: return null
-        if (zoomState.minZoomRatio > zoomState.maxZoomRatio) return null
-
-        val clamped = requestedRatio.coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
+        val clamped = clampedZoomRatio(requestedRatio) ?: return null
         return try {
             onMainThread { camera.cameraControl.setZoomRatio(clamped) }
             clamped
@@ -424,6 +444,103 @@ class CameraSession(
             // would make the pinch feel laggy.
             Log.w(TAG, "Could not apply zoom ratio $clamped", throwable)
             null
+        }
+    }
+
+    /**
+     * Applies a zoom ratio for a continuous gesture, without suspending.
+     *
+     * WHY this exists next to [setZoomRatio]: a pinch reports a new ratio on every pointer event,
+     * dozens of times a second, and a suspend function per event makes the gesture pay a dispatch
+     * per frame for an answer nobody reads - the gesture already knows the ratio it asked for, and
+     * [zoomRatio] is where the truth about what was applied is published. So the fire-and-forget
+     * path hops to the main thread (inline when already there) and lets the camera's own zoom state
+     * do the reporting.
+     *
+     * The clamp is the same clamp: [clampedZoomRatio] is shared with [setZoomRatio], so the two
+     * paths cannot disagree about what a lens may be asked for.
+     *
+     * @param requestedRatio the ratio to apply. Out-of-range values are clamped to the bound lens;
+     *   NaN and a lens that is not bound are ignored.
+     */
+    fun applyGestureZoom(requestedRatio: Float) {
+        val camera = boundCamera ?: return
+        val clamped = clampedZoomRatio(requestedRatio) ?: return
+        runOnMain {
+            try {
+                camera.cameraControl.setZoomRatio(clamped)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (throwable: Throwable) {
+                // A gesture step that could not be applied is not worth interrupting the pinch for:
+                // the next pointer event asks again, and the published zoom state stays truthful.
+                Log.w(TAG, "Could not apply gesture zoom ratio $clamped", throwable)
+            }
+        }
+    }
+
+    /**
+     * The requested ratio clamped into the bound lens's usable range, or null when it cannot be
+     * applied at all.
+     *
+     * One implementation for both zoom paths, so a gesture and the coach are held to the same
+     * limits. Returns null for NaN, for no bound camera, for no zoom state, and for a device that
+     * reports an inverted range.
+     */
+    private fun clampedZoomRatio(requestedRatio: Float): Float? {
+        if (requestedRatio.isNaN()) return null
+        if (boundCamera == null) return null
+        val zoomState = currentZoomState() ?: return null
+        if (zoomState.minZoomRatio > zoomState.maxZoomRatio) return null
+        return requestedRatio.coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
+    }
+
+    /**
+     * Starts publishing the bound camera's applied zoom ratio. Main thread only.
+     *
+     * A rebind replaces the camera and therefore its `zoomState` LiveData, so the previous observer
+     * is always released first: leaving it attached would keep the old camera's LiveData alive and
+     * publish a dead lens's ratio over the live one.
+     */
+    private fun attachZoomObserver() {
+        detachZoomObserver()
+        val camera = boundCamera ?: return
+        val liveData = camera.cameraInfo.zoomState
+        val observer = Observer<ZoomState> { state ->
+            val applied = state.zoomRatio
+            if (!applied.isNaN() && applied > 0f) {
+                mutableZoomRatio.value = applied
+            }
+        }
+        zoomObserver = observer
+        zoomLiveData = liveData
+        try {
+            liveData.observeForever(observer)
+        } catch (throwable: Throwable) {
+            // A camera that will not report its zoom is not a reason to fail the binding: the
+            // readout falls back to the requested ratio and the preview still works.
+            zoomObserver = null
+            zoomLiveData = null
+            Log.w(TAG, "Could not observe the camera's zoom state", throwable)
+        }
+    }
+
+    /**
+     * Stops publishing the applied zoom ratio. Main thread only.
+     *
+     * The LiveData is held separately from [boundCamera] because a teardown clears the camera
+     * before the release runs, and an observer left attached to a dead LiveData is a leak.
+     */
+    private fun detachZoomObserver() {
+        val observer = zoomObserver
+        val liveData = zoomLiveData
+        zoomObserver = null
+        zoomLiveData = null
+        if (observer == null || liveData == null) return
+        try {
+            liveData.removeObserver(observer)
+        } catch (throwable: Throwable) {
+            Log.w(TAG, "Could not stop observing the camera's zoom state", throwable)
         }
     }
 
@@ -545,6 +662,10 @@ class CameraSession(
             } else {
                 lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
                 registerDisplayListener()
+                // The camera is bound and about to be published as running, so its zoom state can
+                // be observed from here: attaching earlier would watch a camera that may still be
+                // refused by the lifecycle.
+                attachZoomObserver()
                 ArmResult.ARMED
             }
         }
@@ -1050,6 +1171,7 @@ class CameraSession(
             analysisController = null
             mutableAnalysisAvailable.value = false
             mutableCapabilities.value = null
+            mutableZoomRatio.value = null
             providerToRelease ?: held
         }
         // Shut the analysis thread down before the unbind. This is graceful, so at most the one
@@ -1071,6 +1193,7 @@ class CameraSession(
                 }
             }
             unregisterDisplayListener()
+            detachZoomObserver()
             lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
         }
     }

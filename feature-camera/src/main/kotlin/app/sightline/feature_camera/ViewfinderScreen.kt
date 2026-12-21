@@ -11,6 +11,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -71,6 +75,7 @@ import app.sightline.camera.capabilities.CameraCapabilities
 import app.sightline.camera.session.CameraSession
 import app.sightline.coach.CoachMode
 import app.sightline.core_ui.components.Shutter
+import app.sightline.core_ui.components.SightlineChip
 import app.sightline.core_ui.components.chromeScrim
 import app.sightline.core_ui.icons.SightlineIcons
 import app.sightline.core_ui.theme.MinTouchTarget
@@ -78,6 +83,7 @@ import app.sightline.core_ui.theme.Radius
 import app.sightline.core_ui.theme.SightlineColors
 import app.sightline.core_ui.theme.SightlineTokens
 import app.sightline.core_ui.theme.Space
+import app.sightline.feature_camera.zoom.pinchToRatio
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -504,12 +510,58 @@ fun ViewfinderScreen(
     // complete. It is drawn disabled, with a description that says why, instead of doing nothing.
     val scanEnabled = controlsEnabled && analysisAvailable
 
-    // The zoom readout shows what the lens is actually doing while the coach is driving it, and
-    // the lens's own maximum at rest.
-    val zoomReadout: String? = if (coachState.zoomRatio > 1.001f) {
-        String.format(Locale.ROOT, "%.1fx", coachState.zoomRatio)
-    } else {
-        capabilities.zoomLabel
+    // ---- Zoom -----------------------------------------------------------
+    //
+    // The readout is the ratio the LENS reports, never the ratio the coach asked for and never the
+    // one the last gesture requested. A 4x lens asked for 8x is at 4x, and the number on screen has
+    // to describe the picture the user is about to take; anything else is a small lie that makes
+    // the whole control untrustworthy.
+    val appliedZoomRatio by session.zoomRatio.collectAsState()
+
+    // Read from the session rather than from a constant, and re-read when the binding changes: the
+    // range is a fact about the lens that is bound, so a flip can change it, and a lens that cannot
+    // zoom must not be offered a chip row.
+    val zoomRange: ClosedFloatingPointRange<Float>? = remember(capabilities, phase) {
+        session.zoomRange
+    }
+
+    // True once the user has taken the zoom for this target; the coach stops applying its own.
+    val userOverrideZoom by coach.userOverrideZoom.collectAsState()
+
+    val zoom: ZoomUiState = remember(zoomRange, appliedZoomRatio, userOverrideZoom) {
+        zoomUiStateOf(
+            range = zoomRange,
+            appliedRatio = appliedZoomRatio,
+            userOverride = userOverrideZoom,
+        )
+    }
+
+    // The gesture is installed once, so it reads the live range and ratio through these rather than
+    // through the values captured when it was installed - the same reason the tap handler uses
+    // `latestCoachState`. A pinch that clamped to a range from two lens switches ago would refuse
+    // ratios the current lens can reach.
+    val latestZoomRange = rememberUpdatedState(zoomRange)
+    val latestZoomRatio = rememberUpdatedState(zoom.ratio)
+
+    // Shared with the tap handler so a two-finger pinch can never be read as a tap, whatever order
+    // the two pointer detectors see the event in. Touched only from pointer handlers, which run on
+    // the main thread.
+    val zoomGesture = remember { ZoomGestureFlag() }
+
+    /**
+     * Applies a ratio the user asked for, and stands the coach down for this target.
+     *
+     * Both halves are required and neither is optional: applying the ratio without raising the
+     * override leaves the coach free to pull the lens back on the next frame, which is exactly the
+     * "if I want to zoom out, it is not coming back" report this change exists to fix.
+     *
+     * Fire-and-forget on purpose: the session clamps and applies on the main thread, and the
+     * applied value comes back through `session.zoomRatio`, so the readout and the active chip are
+     * driven by the camera rather than by this call.
+     */
+    fun applyUserZoom(ratio: Float) {
+        session.applyGestureZoom(ratio)
+        coach.onUserZoom(ratio)
     }
 
     Box(
@@ -589,6 +641,10 @@ fun ViewfinderScreen(
                             // was dropped. The state is read through rememberUpdatedState instead,
                             // so the closure is current without re-keying the gesture.
                             detectTapGestures { offset ->
+                                // A pinch is not a tap: the second finger landing is the user
+                                // zooming, and dismissing guidance under their fingers would be a
+                                // bug they could see.
+                                if (zoomGesture.active) return@detectTapGestures
                                 val state = latestCoachState
                                 if (state.mode == CoachMode.OFF) return@detectTapGestures
                                 val target = state.targetRect
@@ -599,7 +655,24 @@ fun ViewfinderScreen(
                                     offset.y <= target.bottom * size.height
                                 if (!inside) coach.exitGuidance()
                             }
-                        },
+                        }
+                        // Pinch to zoom. Installed as its own detector so the tap above keeps
+                        // working: this one consumes nothing until a second finger is down, so a
+                        // single-finger tap is never stolen by the zoom.
+                        .zoomPinch(
+                            rangeState = latestZoomRange,
+                            ratioState = latestZoomRatio,
+                            flag = zoomGesture,
+                            // The override is raised the instant the second finger lands, before any
+                            // ratio changes: the user has taken the zoom, so the coach stands down
+                            // now rather than after the next frame it would have zoomed on.
+                            onZoomStart = { startRatio -> coach.onUserZoom(startRatio) },
+                            onZoom = { ratio -> applyUserZoom(ratio) },
+                            // Commit: the final ratio is applied once more so the lens is left
+                            // exactly where the gesture ended, even if an intermediate step was
+                            // dropped while the main thread was busy.
+                            onZoomEnd = { ratio -> applyUserZoom(ratio) },
+                        ),
                 ) {
                     PreviewLayer(previewView = previewView, modifier = Modifier.fillMaxSize())
 
@@ -628,7 +701,7 @@ fun ViewfinderScreen(
 
             HintBand(
                 caption = coachState.instruction,
-                readout = zoomReadout,
+                readout = zoom.readout,
                 guidanceActive = guidanceActive,
                 scanEnabled = scanEnabled,
                 onScan = {
@@ -639,6 +712,22 @@ fun ViewfinderScreen(
                     haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                 },
             )
+
+            // The zoom stops, directly above the shutter where a thumb reaches them. Drawn only
+            // when the lens offers a choice: a single chip cannot change anything and reads as a
+            // broken control (the same rule the aspect chips follow).
+            if (zoom.showsStops) {
+                Spacer(modifier = Modifier.height(RowGap))
+
+                ZoomStops(
+                    zoom = zoom,
+                    enabled = controlsEnabled,
+                    onSelect = { stop ->
+                        applyUserZoom(stop)
+                        haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    },
+                )
+            }
 
             ShutterRow(
                 shutterEnabled = controlsEnabled && !capturing,
@@ -727,6 +816,159 @@ private fun PreviewLayer(previewView: PreviewView, modifier: Modifier = Modifier
         factory = { previewView },
         modifier = modifier,
     )
+}
+
+/**
+ * Whether a pinch is in progress on the preview.
+ *
+ * WHY a plain mutable holder and not a `MutableState`: the tap detector and the pinch detector both
+ * need to know, but nothing is DRAWN from it, so making it observable would recompose the whole
+ * viewfinder twice per pinch for a value no composable reads. Pointer handlers all run on the main
+ * thread, so no synchronisation is needed either.
+ */
+private class ZoomGestureFlag {
+    var active: Boolean = false
+}
+
+/**
+ * Pinch-to-zoom, as a pointer detector that refuses to be a general gesture.
+ *
+ * ## WHY it is written out rather than `detectTransformGestures`
+ *
+ * Two rules decide whether this feels like a camera or like a fight, and `detectTransformGestures`
+ * gets both wrong for this screen:
+ *
+ *  1. **The single-finger tap belongs to the tap detector.** That tap dismisses guidance, and it is
+ *     the only way out of it besides the Photo label. This detector therefore consumes nothing
+ *     while one finger is down - not the down, not the moves, not the up - so the tap detector
+ *     installed beside it sees an untouched stream and fires normally. It only starts consuming once
+ *     a SECOND finger is down, which is also what cancels a half-formed tap when a pinch begins.
+ *
+ *  2. **The ratio is accumulated from where the gesture started.** The start ratio is captured once,
+ *     when the second finger lands, and every step is `pinchToRatio(start, cumulativeScale, range)`.
+ *     Reading the live zoom back into the gesture would compound it against a value the camera has
+ *     not applied yet - see [pinchToRatio] for the full failure mode. Nothing here reads back what
+ *     it wrote, so a dropped step cannot desynchronise the fingers from the lens.
+ *
+ * A lens that cannot zoom (`range` null, or a single-ratio range) is left completely alone: the
+ * gesture consumes nothing and calls nothing, so a two-finger pinch on a fixed lens still behaves
+ * like a tap-and-hold rather than swallowing the touch.
+ *
+ * @param rangeState the lens's live zoom range. Read per event, not captured.
+ * @param ratioState the ratio the lens is live at, captured once per gesture as the start ratio.
+ * @param flag raised while the pinch runs, so the tap detector beside it can stand down.
+ * @param onZoomStart invoked with the start ratio when the pinch begins, before any ratio changes.
+ * @param onZoom invoked with each new ratio the gesture asks for.
+ * @param onZoomEnd invoked once with the final ratio when the last finger lifts.
+ */
+private fun Modifier.zoomPinch(
+    rangeState: State<ClosedFloatingPointRange<Float>?>,
+    ratioState: State<Float>,
+    flag: ZoomGestureFlag,
+    onZoomStart: (Float) -> Unit,
+    onZoom: (Float) -> Unit,
+    onZoomEnd: (Float) -> Unit,
+): Modifier = pointerInput(Unit) {
+    awaitEachGesture {
+        // Cleared at the start of every gesture: a previous pinch that was cancelled (a call
+        // arriving, a second consumer taking the stream) must not leave the tap handler disabled.
+        flag.active = false
+        // `requireUnconsumed = false`: the tap detector beside this one consumes its down event, and
+        // a zoom that refused to start on a consumed down would never start at all.
+        awaitFirstDown(requireUnconsumed = false)
+
+        var zooming = false
+        var startRatio = 0f
+        var accumulatedScale = 1f
+        var lastRatio = 0f
+
+        while (true) {
+            val event = awaitPointerEvent()
+            val pressed = event.changes.count { change -> change.pressed }
+            if (pressed == 0) break
+
+            // One finger is the tap detector's business. Nothing is consumed and nothing is
+            // applied; if a pinch is already running, the remaining finger simply ends it.
+            if (pressed < 2) continue
+
+            val range = rangeState.value
+            if (range == null || range.start >= range.endInclusive) continue
+
+            if (!zooming) {
+                zooming = true
+                flag.active = true
+                startRatio = ratioState.value
+                accumulatedScale = 1f
+                lastRatio = startRatio
+                onZoomStart(startRatio)
+            }
+
+            val delta = event.calculateZoom()
+            if (delta.isFinite() && delta > 0f && delta != 1f) {
+                accumulatedScale *= delta
+                lastRatio = pinchToRatio(
+                    startRatio = startRatio,
+                    scale = accumulatedScale,
+                    range = range,
+                )
+                onZoom(lastRatio)
+            }
+
+            // Consumed only now, with two fingers down: this is a zoom, not a tap, and the tap
+            // detector must see it as one.
+            event.changes.forEach { change ->
+                if (change.pressed) change.consume()
+            }
+        }
+
+        if (zooming) {
+            flag.active = false
+            onZoomEnd(lastRatio)
+        }
+    }
+}
+
+/**
+ * The zoom stop chips: `0.5x  1x  2x` above the shutter.
+ *
+ * Built from [SightlineChip] and the design tokens rather than from bespoke pills, so the row lines
+ * up with the aspect and mode chips and the selected stop is carried by the accent alone - the
+ * spec's one-accent rule. The chip's label is its accessible name, and `selected` is reported to
+ * TalkBack, so the row is usable without sight of the highlight.
+ *
+ * The active chip is derived from the ratio the LENS reports, not from the last tap: after a pinch
+ * that stops between stops, no chip is lit, which is the truth. See [ZoomUiState].
+ *
+ * @param zoom the derived zoom state; [ZoomUiState.showsStops] has already decided this row exists.
+ * @param enabled false while the camera is not ready; the chips dim rather than disappearing.
+ * @param onSelect invoked with the chosen ratio.
+ */
+@Composable
+private fun ZoomStops(
+    zoom: ZoomUiState,
+    enabled: Boolean,
+    onSelect: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = EdgePadding),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        zoom.stops.forEachIndexed { index, stop ->
+            if (index > 0) {
+                Spacer(modifier = Modifier.width(Space.xs))
+            }
+            SightlineChip(
+                label = zoomLabel(stop),
+                selected = zoom.isActive(stop),
+                onClick = { onSelect(stop) },
+                enabled = enabled,
+            )
+        }
+    }
 }
 
 /**
@@ -836,9 +1078,10 @@ private fun TopBar(
  * The hint row and the sparkle, in the band the spec leaves between the photo and the shutter.
  *
  * The row holds one of two things, never both: the zoom readout at rest, or the coach's single
- * caption. The spec calls this "lens chips <-> guidance caption"; the chips are gone because they
- * were text buttons, and a camera that says "2x" in 12 sp tabular figures says the same thing
- * without pretending to be tappable.
+ * caption. The spec calls this "lens chips <-> guidance caption"; the chips that used to live here
+ * were text buttons pretending to be tappable, and the readout says the same thing without that
+ * pretence. The real, tappable zoom stops now have their own row below this band - see
+ * [ZoomStops] - so this row is text only, and the readout is the ratio the lens reports.
  *
  * The crossfade is 150 ms and linear in feel because both states are static text: a longer fade
  * reads as the app thinking, and a slide would move the caption sideways for no reason.

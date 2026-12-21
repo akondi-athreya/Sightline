@@ -14,6 +14,7 @@ import app.sightline.coach.CoachMode
 import app.sightline.coach.SubjectDetector
 import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.detect.MediaPipeSubjectDetector
+import app.sightline.feature_camera.zoom.autoZoomAllowed
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
@@ -114,6 +115,26 @@ class CentreSubjectDetector(
  * A scene with genuinely nothing in it still ends after [MAX_SCAN_ATTEMPTS]
  * attempts, so a blank wall is a no-op rather than an infinite loop.
  *
+ * ## Where the yellow bracket comes from, and where it can vanish
+ *
+ * [CoachCommand.ShowTarget] is deliberately DISCARDED by [applyCommands]: the
+ * rect the overlay draws is re-derived on every publish from
+ * `snapshot().targetFrame`, because the coach's own screen mapping is computed
+ * from a [CoachConfig] fixed at construction, while the live preview aspect and
+ * the lens facing change without a new scan. That makes [publish] the only place
+ * the bracket can be lost - and therefore the only place that has to report
+ * losing it. See [drawableTarget], which is what turns a silently missing
+ * bracket into one log line naming every geometry input.
+ *
+ * ## A scan waits for the preview's geometry
+ *
+ * The scan scores a crop and maps it into screen space, and a crop mapped
+ * against an unknown preview aspect is a target nothing can draw. Before the
+ * first layout pass there is no aspect at all, so [applyScans] holds the tap and
+ * re-queues it until either geometry arrives or [MAX_GEOMETRY_WAIT_FRAMES] have
+ * gone by, at which point it says so. Dropping the tap - the old behaviour - is
+ * indistinguishable from the sparkle being broken.
+ *
  * ## Stale requests are dropped
  *
  * Each queued request is stamped with [SystemClock.elapsedRealtime]. On a device
@@ -170,6 +191,22 @@ class CoachViewModel(
      */
     private val geometryChanged = AtomicBoolean(false)
 
+    /**
+     * True once a projection failure has been logged.
+     *
+     * WHY a latch and not a plain log: [publish] runs on every analysis frame, so
+     * an unconditional log would print thirty lines a second for a failure whose
+     * cause has not changed. It is cleared by the next successful projection and
+     * by a new preview geometry, so each distinct failure is reported once.
+     * Volatile because the layout thread clears it while the analyser reads it.
+     */
+    @Volatile
+    private var geometryFailureLogged: Boolean = false
+
+    /** Same latch, for a scan that never received a usable preview geometry. */
+    @Volatile
+    private var geometryWaitLogged: Boolean = false
+
     private val _state = MutableStateFlow(CoachUiState.Idle)
 
     /**
@@ -178,6 +215,28 @@ class CoachViewModel(
      * cannot disagree about whether the framing is locked.
      */
     val state: StateFlow<CoachUiState> = _state.asStateFlow()
+
+    private val mutableUserOverrideZoom = MutableStateFlow(false)
+
+    /**
+     * True once the user has taken the zoom away from the coach for the current target.
+     *
+     * This is the product rule from the bug report, held as explicit state rather than as a flag
+     * checked inside a lambda: "if I want to zoom out, it is not coming back". A user who pinches
+     * or taps a zoom chip has made a decision about the focal length, and a coach that keeps
+     * issuing `SetZoom` on the next frame is arguing with their fingers - which is worse than a
+     * camera that never zoomed at all. So the first touch wins and [runEffects] stops applying the
+     * coach's zoom commands.
+     *
+     * The scope is the TARGET, not the session: [scan] clears it, because a new scan is a new
+     * subject and therefore a new decision. That is what keeps the override from turning into
+     * "auto-zoom is off until the app restarts".
+     *
+     * Exposed as a flow rather than kept private so the screen derives its zoom state from the same
+     * value the gate reads, instead of keeping a second copy of the fact that could disagree with
+     * it - and so a future "the coach has stood down" affordance has something to observe.
+     */
+    val userOverrideZoom: StateFlow<Boolean> = mutableUserOverrideZoom.asStateFlow()
 
     private val _haptics = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
@@ -255,7 +314,39 @@ class CoachViewModel(
     fun scan() {
         if (closed) return
         if (!session.analysisAvailable.value) return
+        // A new target is a new decision, so the coach gets its zoom back. Cleared here rather than
+        // on exit or on capture because the user's ratio stays theirs until they ask the app to
+        // look again - and cleared only once the scan is actually accepted, so a refused tap
+        // cannot quietly hand the zoom back to the solver.
+        mutableUserOverrideZoom.value = false
         requests.add(CoachRequest.Scan(queuedAtMs = SystemClock.elapsedRealtime(), attempts = 0))
+    }
+
+    /**
+     * The user moved the zoom themselves: a pinch step, or a tap on a zoom chip.
+     *
+     * Two things happen, and both are needed. The override is raised, so no `SetZoom` the coach has
+     * already decided on will be applied - the gate is in [runEffects], which is the single place a
+     * zoom command becomes a camera call, so there is no path around it. And the applied ratio is
+     * fed back to the controller through [CoachRequest.ZoomApplied], because the controller tracks
+     * the zoom it believes the lens is at; a controller left thinking the lens is at 1x would plan
+     * its next step from a fiction the moment the override clears on the next scan.
+     *
+     * Safe to call on every gesture step: the override is idempotent and the feedback is one small
+     * request per call, drained on the next frame.
+     *
+     * @param ratio the ratio the lens was asked for and is expected to have applied.
+     */
+    fun onUserZoom(ratio: Float) {
+        if (closed) return
+        mutableUserOverrideZoom.value = true
+        if (ratio.isNaN()) return
+        requests.add(
+            CoachRequest.ZoomApplied(
+                ratio = ratio,
+                queuedAtMs = SystemClock.elapsedRealtime(),
+            ),
+        )
     }
 
     /**
@@ -344,15 +435,33 @@ class CoachViewModel(
      * the guidance on the opposite side of the screen from the subject. The
      * session is the only party that knows which sensor is delivering frames.
      *
-     * @param viewAspect width / height of the preview box. Non-positive values
-     *   are ignored: there is no sensible geometry to apply.
+     * @param viewAspect width / height of the preview box. Non-positive and
+     *   non-finite values are ignored: there is no sensible geometry to apply.
      */
     fun setPreviewGeometry(viewAspect: Float) {
-        if (viewAspect <= 0f) return
+        // WHY the finiteness test and not only the sign check: a layout that has
+        // not been measured yet reports 0 x 0, and `0f / 0f` is NaN - for which
+        // `viewAspect <= 0f` is FALSE. The old guard therefore installed a NaN
+        // aspect, FrameMapper answered every projection with a rect of no area,
+        // and the bracket was dropped on every frame with nothing logged. An
+        // infinite aspect arrives the same way, from a zero height.
+        if (!viewAspect.isFinite() || viewAspect <= 0f) return
         if (this.viewAspect == viewAspect) return
         this.viewAspect = viewAspect
+        geometryFailureLogged = false
+        geometryWaitLogged = false
         geometryChanged.set(true)
     }
+
+    /**
+     * True when [viewAspect] is a value a projection can use.
+     *
+     * A NaN or infinite aspect is not "unset" in any way the arithmetic can
+     * tell: it propagates into the mapper, which answers with a rect that has no
+     * area, which the overlay then declines to draw. Every read of [viewAspect]
+     * goes through this predicate.
+     */
+    private fun hasUsableViewAspect(): Boolean = viewAspect.isFinite() && viewAspect > 0f
 
     /** Stops the scope and detaches. Safe to call twice. */
     fun close() {
@@ -452,7 +561,7 @@ class CoachViewModel(
      * the device will clamp away.
      *
      * The geometry given to the coach is identity rather than the live numbers:
-     * the drawable target is mapped by [AnalysisBridge.toScreenRect] from the
+     * the drawable target is mapped by [AnalysisBridge.projectToScreen] from the
      * frame-space target, because this class - not the controller - owns the live
      * view aspect and the lens facing, and those change without a new scan.
      * Feeding the controller a neutral geometry means its internal `ShowTarget`
@@ -464,7 +573,12 @@ class CoachViewModel(
             canZoom = session.capabilities.value?.canZoom == true,
             zoomRange = session.zoomRange,
             isFrontFacing = isFrontFacing,
-            viewAspect = viewAspect,
+            // The controller's mapping is only a fallback - this class owns the
+            // drawable rect - but a non-finite aspect here still broke the tap:
+            // [CoachController.scan] cannot map its crop, returns null, and the
+            // user's scan is retried three times and dropped. Never hand the
+            // coach a value the mapper has to reject.
+            viewAspect = if (hasUsableViewAspect()) viewAspect else CoachFrame.DEFAULT_ASPECT,
         ),
     )
 
@@ -527,6 +641,33 @@ class CoachViewModel(
     private fun applyScans(scans: List<CoachRequest.Scan>) {
         if (scans.isEmpty()) return
         for (scan in scans) {
+            // WHY a scan waits for geometry rather than being applied: it scores
+            // the scene AND maps the winning crop into screen space, and a crop
+            // mapped against an unknown preview aspect is a target the overlay
+            // cannot draw. Applying it anyway produced exactly the reported bug
+            // - captions and zoom running over a target with no bracket - on
+            // every frame before the first layout pass. Holding the tap costs
+            // one frame interval once the layout lands.
+            if (!hasUsableViewAspect()) {
+                if (scan.geometryWaits < MAX_GEOMETRY_WAIT_FRAMES) {
+                    requests.add(
+                        CoachRequest.Scan(
+                            queuedAtMs = SystemClock.elapsedRealtime(),
+                            attempts = scan.attempts,
+                            geometryWaits = scan.geometryWaits + 1,
+                        ),
+                    )
+                } else if (!geometryWaitLogged) {
+                    geometryWaitLogged = true
+                    Log.e(
+                        TAG,
+                        "Dropped a scan after $MAX_GEOMETRY_WAIT_FRAMES frames with no usable " +
+                            "preview geometry (viewAspect=$viewAspect); setPreviewGeometry() " +
+                            "is not being called from layout",
+                    )
+                }
+                continue
+            }
             val shown = controller.scan()
             if (shown == null) {
                 if (scan.attempts < MAX_SCAN_ATTEMPTS) {
@@ -575,20 +716,26 @@ class CoachViewModel(
         for (effect in effects) {
             when (effect) {
                 is CoachCommand.SetZoom -> {
-                    // The applied ratio is the only true one: the session clamps
-                    // every request to the lens's range, so a 4x device turns an
-                    // 8x request into 4x. Feeding it back is what keeps the
-                    // readout and the next step describing the lens instead of
-                    // the request. Queued rather than written, because the
-                    // controller is analysis-thread confined.
-                    val applied = session.setZoomRatio(effect.ratio)
-                    if (applied != null) {
-                        requests.add(
-                            CoachRequest.ZoomApplied(
-                                ratio = applied,
-                                queuedAtMs = SystemClock.elapsedRealtime(),
-                            ),
-                        )
+                    // The user wins. Checked here, at the moment the command would become a camera
+                    // call, rather than where the command is produced: a command already sitting in
+                    // the effects list when the pinch starts is exactly the one that would yank the
+                    // lens out of the user's fingers. See [userOverrideZoom].
+                    if (autoZoomAllowed(userOverrode = mutableUserOverrideZoom.value)) {
+                        // The applied ratio is the only true one: the session clamps
+                        // every request to the lens's range, so a 4x device turns an
+                        // 8x request into 4x. Feeding it back is what keeps the
+                        // readout and the next step describing the lens instead of
+                        // the request. Queued rather than written, because the
+                        // controller is analysis-thread confined.
+                        val applied = session.setZoomRatio(effect.ratio)
+                        if (applied != null) {
+                            requests.add(
+                                CoachRequest.ZoomApplied(
+                                    ratio = applied,
+                                    queuedAtMs = SystemClock.elapsedRealtime(),
+                                ),
+                            )
+                        }
                     }
                 }
 
@@ -652,12 +799,7 @@ class CoachViewModel(
         val frame = lastFrame
         val frameTarget = snapshot.targetFrame
         val target = if (frame != null && frameTarget != null) {
-            AnalysisBridge.toScreenRect(
-                rect = frameTarget,
-                frame = frame,
-                viewAspect = viewAspect,
-                isFrontFacing = isFrontFacing,
-            ).takeIf { it.width > 0f && it.height > 0f }
+            drawableTarget(frameTarget = frameTarget, frame = frame)
         } else {
             null
         }
@@ -673,6 +815,61 @@ class CoachViewModel(
             canCapture = snapshot.canCapture,
             analysisAvailable = session.analysisAvailable.value,
         )
+    }
+
+    /**
+     * The target as the overlay will draw it, or null when there is genuinely
+     * nothing drawable - which, with a target in hand, is a BUG and is logged.
+     *
+     * WHY this is a function of its own: a bracket that does not appear is the
+     * single most damaging thing this screen can do, and the previous code made
+     * it indistinguishable from "no guidance is running" by folding every
+     * projection failure into the same `null` the overlay reads. Three things are
+     * different here, and each one is a failure this class actually had:
+     *
+     * 1. **A missing geometry is not fatal.** If [viewAspect] is not usable the
+     *    projection uses [AnalysisBridge.fallbackViewAspect], so a bracket is
+     *    still drawn - placed approximately, because the fallback assumes the
+     *    preview shows the whole buffer - instead of the feature disappearing.
+     *    A visible box in the wrong place is something a user can report and a
+     *    developer can fix; nothing at all is a dead feature.
+     * 2. **A failure is logged once**, with every input of the projection (see
+     *    [AnalysisBridge.geometryDescription]). The latch is cleared by the next
+     *    successful projection, so a persistent failure is one line, not thirty
+     *    a second, and a new failure after a recovery is still reported.
+     * 3. **Zero area is a failure, not a rect.** [AnalysisBridge.projectToScreen]
+     *    returns null for it, which is what makes this branch reachable at all.
+     *
+     * @param frameTarget the coach's target in normalised frame space.
+     * @param frame the frame it was measured on; carries the two angles.
+     * @return a drawable screen rect, or null when the projection failed.
+     */
+    private fun drawableTarget(frameTarget: DetectRect, frame: CoachFrame): DetectRect? {
+        val aspect = if (hasUsableViewAspect()) {
+            viewAspect
+        } else {
+            AnalysisBridge.fallbackViewAspect(frame)
+        }
+        val projected = AnalysisBridge.projectToScreen(
+            target = frameTarget,
+            frame = frame,
+            viewAspect = aspect,
+            scaleType = AnalysisBridge.scaleType,
+            isFrontFacing = isFrontFacing,
+        )
+        if (projected != null) {
+            geometryFailureLogged = false
+            return projected
+        }
+        if (!geometryFailureLogged) {
+            geometryFailureLogged = true
+            Log.e(
+                TAG,
+                "Coach has a target but no drawable screen rect; " +
+                    AnalysisBridge.geometryDescription(frameTarget, frame, aspect, isFrontFacing),
+            )
+        }
+        return null
     }
 
     /**
@@ -695,6 +892,7 @@ class CoachViewModel(
         data class Scan(
             override val queuedAtMs: Long,
             val attempts: Int,
+            val geometryWaits: Int = 0,
         ) : CoachRequest
 
         /** The user left guidance. */
@@ -731,6 +929,16 @@ class CoachViewModel(
          * pointed at a scene the user left minutes ago.
          */
         const val MAX_SCAN_AGE_MS = 1_500L
+
+        /**
+         * How many frames a scan may wait for the preview's geometry.
+         *
+         * 90 frames is about 3 s at 30 fps: far longer than the gap between the
+         * first analysis frame and the first layout pass (one or two frames), and
+         * short enough that a screen which never reports its geometry fails with
+         * one log line instead of holding a dead tap for the session.
+         */
+        const val MAX_GEOMETRY_WAIT_FRAMES = 90
 
         /**
          * How many frames a scan may fail to find a scene before the tap is

@@ -4,6 +4,8 @@ import app.sightline.camera.aspect.ShotAspect
 import app.sightline.camera.capabilities.CameraCapabilities
 import app.sightline.coach.CoachMode
 import app.sightline.coach.detect.DetectRect
+import app.sightline.feature_camera.zoom.isStopActive
+import app.sightline.feature_camera.zoom.visibleStops
 import java.util.Locale
 import kotlin.math.round
 
@@ -126,6 +128,89 @@ fun zoomLabel(maxZoomRatio: Float): String {
     } else {
         String.format(Locale.ROOT, "%.1fx", tenths)
     }
+}
+
+/**
+ * Everything the viewfinder draws about zoom, derived in one place.
+ *
+ * WHY a value type rather than three `remember`ed variables in the composable: the readout, the
+ * chips and the highlight have to describe the SAME ratio, and the honest ratio is the one the lens
+ * reports - not the one the coach asked for, and not the one the last tap requested. A pinch on a
+ * 4x lens, a coach asking for 8x and a chip tap at 2x all end up here, and every one of them is
+ * rendered from [ratio], so the number on screen and the chip that is lit cannot disagree.
+ *
+ * Pure Kotlin, like the rest of this file, so the mapping is testable without a device.
+ *
+ * @property ratio the zoom ratio the LENS is at, as reported by the camera.
+ * @property stops the zoom stops the chips offer, ascending; empty when none are reachable.
+ * @property userOverride true once the user has taken the zoom from the coach for this target.
+ */
+data class ZoomUiState(
+    val ratio: Float,
+    val stops: List<Float>,
+    val userOverride: Boolean,
+) {
+
+    /**
+     * The readout text, e.g. "1x" or "2.3x".
+     *
+     * Always derived from [ratio], never from a request: a camera that shows "8x" while the lens
+     * sits at 4x is lying about the picture the user is about to take.
+     */
+    val readout: String
+        get() = zoomLabel(ratio)
+
+    /**
+     * Whether the chip row is worth drawing.
+     *
+     * A row of one chip cannot change anything and, being already selected, reads as a broken
+     * control; the same rule the aspect chips follow. A fixed-focus lens therefore gets pinch-free
+     * honesty: no chips, and the readout says 1x.
+     */
+    val showsStops: Boolean
+        get() = stops.size > 1
+
+    /** True when [stop] is the chip to mark active. */
+    fun isActive(stop: Float): Boolean = isStopActive(ratio = ratio, stop = stop)
+
+    companion object {
+        /** Nothing bound yet: no chips, 1x, no override. */
+        val Unknown: ZoomUiState = ZoomUiState(
+            ratio = 1f,
+            stops = emptyList(),
+            userOverride = false,
+        )
+    }
+}
+
+/**
+ * Maps the session's zoom facts onto what the chips and the readout draw.
+ *
+ * @param range the bound lens's usable range, i.e. `CameraSession.zoomRange`, or null when nothing
+ *   is bound or the lens reported nothing usable. Null draws no chips rather than a guessed row.
+ * @param appliedRatio the ratio the lens reports it is at, i.e. `CameraSession.zoomRatio`, or null
+ *   before the camera has said anything. Null falls back to 1x when the lens can reach it, which is
+ *   where a freshly bound lens sits, and to the lens's minimum otherwise - never to a number the
+ *   lens could not be at.
+ * @param userOverride whether the user has taken the zoom from the coach for this target.
+ */
+fun zoomUiStateOf(
+    range: ClosedFloatingPointRange<Float>?,
+    appliedRatio: Float?,
+    userOverride: Boolean,
+): ZoomUiState {
+    val stops = range?.let(::visibleStops).orEmpty()
+    val fallbackRatio = when {
+        range == null -> 1f
+        range.start <= 1f && range.endInclusive >= 1f -> 1f
+        else -> range.start
+    }
+    val ratio = appliedRatio ?: fallbackRatio
+    return ZoomUiState(
+        ratio = ratio,
+        stops = stops,
+        userOverride = userOverride,
+    )
 }
 
 /**

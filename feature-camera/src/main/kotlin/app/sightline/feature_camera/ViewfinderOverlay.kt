@@ -110,7 +110,11 @@ private val EmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
  *   middle of the photo, which the spec allows only while the user is being
  *   coached.
  * @param targetRect the coach's target, in normalised screen coordinates, or
- *   null when no guidance is running.
+ *   null when no guidance is running. It has already been rotated, mirrored,
+ *   clamped into `0..1` and checked for a positive area by
+ *   `AnalysisBridge.projectToScreen`, which reports a target it cannot draw as
+ *   null rather than as an empty rect - so this composable has no silent
+ *   "nothing to draw" path of its own. A non-null rect is always drawn.
  * @param armed true when the framing is aligned: the bracket tightens by 4 dp.
  */
 @Composable
@@ -181,18 +185,36 @@ private fun TargetBracket(
  * that two arms on a very small box cannot overlap into what reads as a solid
  * outline.
  *
+ * WHY the inset is clamped to a quarter of the box instead of being subtracted
+ * outright: the armed state pulls the bracket in by 4 dp a side, and a target
+ * can be smaller than 8 dp on screen - a face at the far end of a room, or a
+ * crop of a distant subject. Subtracting a fixed inset turned such a box inside
+ * out, the guard below returned, and a target that genuinely existed drew
+ * nothing at all. A quarter of the box is the most the alignment animation may
+ * eat, so the box always survives its own tightening.
+ *
  * @param appear 0..1, used for both the fade and the 1.06 -> 1.00 settle.
- * @param insetPx how far the bracket is pulled in towards its centre.
+ * @param insetPx how far the bracket is pulled in towards its centre, before the
+ *   clamp that keeps the box from collapsing.
  */
 private fun DrawScope.drawTargetBrackets(
     rect: DetectRect,
     appear: Float,
     insetPx: Float,
 ) {
-    val left = (rect.left.coerceIn(0f, 1f) * size.width) + insetPx
-    val right = (rect.right.coerceIn(0f, 1f) * size.width) - insetPx
-    val top = (rect.top.coerceIn(0f, 1f) * size.height) + insetPx
-    val bottom = (rect.bottom.coerceIn(0f, 1f) * size.height) - insetPx
+    val outerLeft = rect.left.coerceIn(0f, 1f) * size.width
+    val outerRight = rect.right.coerceIn(0f, 1f) * size.width
+    val outerTop = rect.top.coerceIn(0f, 1f) * size.height
+    val outerBottom = rect.bottom.coerceIn(0f, 1f) * size.height
+    if (outerRight <= outerLeft || outerBottom <= outerTop) return
+
+    val maxInset = minOf((outerRight - outerLeft) / 4f, (outerBottom - outerTop) / 4f)
+    val inset = insetPx.coerceIn(0f, maxInset)
+
+    val left = outerLeft + inset
+    val right = outerRight - inset
+    val top = outerTop + inset
+    val bottom = outerBottom - inset
     if (right <= left || bottom <= top) return
 
     val centreX = (left + right) / 2f
