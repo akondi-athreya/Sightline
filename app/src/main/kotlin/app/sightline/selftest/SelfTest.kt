@@ -10,6 +10,10 @@ import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.os.Build
 import android.os.SystemClock
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.CountDownLatch
+import android.os.Looper
+import android.os.Handler
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.camera.core.CameraSelector
@@ -34,7 +38,9 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /**
  * The stable identifiers of the fourteen checks, in execution order.
@@ -541,7 +547,9 @@ class SelfTest(
     fun release() {
         try {
             session.setAnalyzer(null)
-            session.stop()
+            // stop() has the same main-thread requirement as start(); a teardown that throws here
+            // would leak the sensor for the rest of the process.
+            runOnMainBlocking { session.stop() }
         } catch (error: IllegalStateException) {
             // A session that has already been torn down has nothing left to give back. Logged
             // rather than swallowed, because a teardown that throws is worth knowing about.
@@ -579,7 +587,10 @@ class SelfTest(
             }
         }
         sessionStartedAtMs = SystemClock.elapsedRealtime()
-        session.start()
+        // CameraSession.start() asserts it is on the main thread - the runner drives every check
+        // from Dispatchers.Default, and the first device run failed here with
+        // "Not in application's main thread" before a single frame arrived.
+        withContext(Dispatchers.Main) { session.start() }
 
         if (!session.isRunning) {
             return CheckOutcome.fail(
@@ -1575,3 +1586,28 @@ class SelfTest(
 
 /** A quarter turn in degrees: the only rotations an analysis frame can legally report. */
 private const val QUARTER_TURN_DEGREES: Int = 90
+
+/**
+ * Runs [block] on the main thread and waits for it, from a background thread.
+ *
+ * WHY this exists rather than a coroutine: [SelfTest.release] is called from a `finally` in the
+ * runner, which may itself be running while the coroutine that owns the run is being cancelled —
+ * `withContext` would refuse to run at that point, and the sensor would never be released. A
+ * posted block plus a latch always runs, which is what a teardown needs.
+ */
+private fun runOnMainBlocking(block: () -> Unit) {
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+        block()
+        return
+    }
+    val latch = CountDownLatch(1)
+    Handler(Looper.getMainLooper()).post {
+        try {
+            block()
+        } finally {
+            latch.countDown()
+        }
+    }
+    // A bounded wait: an unbounded one turns a stuck main thread into a hung self-test.
+    latch.await(5, TimeUnit.SECONDS)
+}
