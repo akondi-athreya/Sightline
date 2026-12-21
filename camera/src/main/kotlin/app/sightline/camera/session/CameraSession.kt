@@ -31,6 +31,7 @@ import app.sightline.camera.analysis.AnalysisFrame
 import app.sightline.camera.capabilities.CameraCapabilities
 import app.sightline.camera.probe.CameraProbe
 import app.sightline.camera.probe.LensCapabilities
+import app.sightline.trace.Trace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,10 +39,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executor
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
 
 /**
  * Owns the CameraX binding for one viewfinder.
@@ -271,6 +274,30 @@ class CameraSession(
     private var zoomObserver: Observer<ZoomState>? = null
 
     /**
+     * The last ratio this session wrote to the trace, so the log follows the steps a person can see
+     * rather than every pointer event of a pinch.
+     *
+     * A pinch reports a ratio dozens of times a second and the coach re-issues `SetZoom` on the
+     * frames it is still converging on. Logging each one would fill the ring buffer with the same
+     * line and push the bind and the capture out of it - the exact failure mode the throttle rule
+     * exists to prevent. 0.05 is below the smallest step the zoom chips offer, so no step the user
+     * can select is ever suppressed, while the sub-percent jitter of a gesture is.
+     */
+    @Volatile
+    private var lastLoggedZoomRatio: Float = -1f
+
+    /**
+     * True once a refused zoom has been written to the trace.
+     *
+     * Latched for the same reason [lastLoggedZoomRatio] is: a zoom that cannot be applied is
+     * reported on every frame the coach asks for it, and a thousand identical refusals is a trace
+     * nobody can read. Cleared by the next successful application, so a refusal after a recovery is
+     * still reported.
+     */
+    @Volatile
+    private var zoomRefusalLogged: Boolean = false
+
+    /**
      * The bound capture use case, or null while stopped.
      *
      * Handed to [CaptureController] through a provider lambda so a capture always uses the use case
@@ -345,7 +372,21 @@ class CameraSession(
      * destroyed mid-suspension - it releases whatever it obtained instead of binding.
      */
     suspend fun start() {
-        val attempt = tryBeginTransition(forStart = true) ?: return
+        // The first line of every session, and the one that names the thing a developer would
+        // otherwise have to ask about: which lens the screen asked for.
+        Trace.info(Trace.AREA_CAMERA, "bind.requested", "facing=" + facingName(lensFacing))
+        val attempt = tryBeginTransition(forStart = true)
+        if (attempt == null) {
+            // A start while one is in flight, or while the session is already running, is a no-op
+            // by design. It is still worth one line: "the screen asked to bind twice" is a fact
+            // about the screen, and it is invisible everywhere else.
+            Trace.info(
+                Trace.AREA_CAMERA,
+                "bind.skipped",
+                "already running or a transition is in flight",
+            )
+            return
+        }
         try {
             bindLocked(attempt)
         } finally {
@@ -399,17 +440,41 @@ class CameraSession(
      * no-op that returns true.
      */
     suspend fun setLensFacing(facing: Int): Boolean {
+        Trace.info(
+            Trace.AREA_CAMERA,
+            "lens.switch.requested",
+            "from=" + facingName(lensFacing) + " to=" + facingName(facing),
+        )
         if (facing != CameraSelector.LENS_FACING_BACK && facing != CameraSelector.LENS_FACING_FRONT) {
             Log.w(TAG, "Rejected lens facing $facing: only LENS_FACING_BACK and LENS_FACING_FRONT are supported")
+            Trace.warn(Trace.AREA_CAMERA, "lens.switch.refused", "unsupported facing=" + facing)
             return false
         }
-        if (facing == lensFacing && running) return true
+        if (facing == lensFacing && running) {
+            Trace.info(
+                Trace.AREA_CAMERA,
+                "lens.switch.noop",
+                "facing=" + facingName(facing) + " is already bound",
+            )
+            return true
+        }
 
         val previous = lensFacing
-        val attempt = tryBeginTransition(forStart = false) ?: return false
+        val attempt = tryBeginTransition(forStart = false)
+        if (attempt == null) {
+            Trace.warn(
+                Trace.AREA_CAMERA,
+                "lens.switch.refused",
+                "no transition slot: the session is not running, or another switch is in flight",
+            )
+            return false
+        }
         try {
             lensFacing = facing
-            if (bindLocked(attempt)) return true
+            if (bindLocked(attempt)) {
+                Trace.info(Trace.AREA_CAMERA, "lens.switched", "facing=" + facingName(facing))
+                return true
+            }
 
             // The failed rebind has already unbound and cleared everything (bindLocked resets to a
             // stopped state). Restore the lens preference so a later start() retries the lens that
@@ -417,6 +482,14 @@ class CameraSession(
             synchronized(stateLock) {
                 if (!destroyed) lensFacing = previous
             }
+            // The session is fully stopped now, which is the state the viewfinder has to render as
+            // the retry panel. Saying so explicitly is what stops "the flip did nothing" from being
+            // indistinguishable from "the flip worked but the preview is black".
+            Trace.warn(
+                Trace.AREA_CAMERA,
+                "lens.switch.failed",
+                "facing=" + facingName(facing) + " would not bind; the session is stopped",
+            )
             return false
         } finally {
             endTransition()
@@ -431,10 +504,20 @@ class CameraSession(
      * lens and per device, and an out-of-range request makes CameraX throw.
      */
     suspend fun setZoomRatio(requestedRatio: Float): Float? {
-        val camera = boundCamera ?: return null
-        val clamped = clampedZoomRatio(requestedRatio) ?: return null
+        val camera = boundCamera
+        if (camera == null) {
+            logZoomRefusal(requestedRatio, "no camera is bound")
+            return null
+        }
+        val clamped = clampedZoomRatio(requestedRatio)
+        if (clamped == null) {
+            logZoomRefusal(requestedRatio, "the lens reports no usable zoom state")
+            return null
+        }
         return try {
             onMainThread { camera.cameraControl.setZoomRatio(clamped) }
+            zoomRefusalLogged = false
+            logZoomApplied(requestedRatio, clamped)
             clamped
         } catch (cancellation: CancellationException) {
             throw cancellation
@@ -443,6 +526,12 @@ class CameraSession(
             // is deliberately not awaited: zoom is a continuous gesture and blocking on each step
             // would make the pinch feel laggy.
             Log.w(TAG, "Could not apply zoom ratio $clamped", throwable)
+            Trace.error(
+                Trace.AREA_CAMERA,
+                "zoom.failed",
+                throwable,
+                "requested=" + formatRatio(requestedRatio) + " clamped=" + formatRatio(clamped),
+            )
             null
         }
     }
@@ -469,12 +558,19 @@ class CameraSession(
         runOnMain {
             try {
                 camera.cameraControl.setZoomRatio(clamped)
+                logZoomApplied(requestedRatio, clamped)
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (throwable: Throwable) {
                 // A gesture step that could not be applied is not worth interrupting the pinch for:
                 // the next pointer event asks again, and the published zoom state stays truthful.
                 Log.w(TAG, "Could not apply gesture zoom ratio $clamped", throwable)
+                Trace.error(
+                    Trace.AREA_CAMERA,
+                    "zoom.failed",
+                    throwable,
+                    "gesture requested=" + formatRatio(requestedRatio),
+                )
             }
         }
     }
@@ -522,6 +618,7 @@ class CameraSession(
             zoomObserver = null
             zoomLiveData = null
             Log.w(TAG, "Could not observe the camera's zoom state", throwable)
+            Trace.error(Trace.AREA_CAMERA, "zoom.observe-failed", throwable)
         }
     }
 
@@ -541,6 +638,7 @@ class CameraSession(
             liveData.removeObserver(observer)
         } catch (throwable: Throwable) {
             Log.w(TAG, "Could not stop observing the camera's zoom state", throwable)
+            Trace.error(Trace.AREA_CAMERA, "zoom.unobserve-failed", throwable)
         }
     }
 
@@ -609,6 +707,7 @@ class CameraSession(
             throw cancellation
         } catch (throwable: Throwable) {
             Log.w(TAG, "Could not obtain the CameraX provider", throwable)
+            Trace.error(Trace.AREA_CAMERA, "bind.failed", throwable, "stage=provider")
             return false
         }
 
@@ -628,11 +727,17 @@ class CameraSession(
             BindResult.OWNER_GONE -> {
                 // The host died before we could bind to it. Record that permanently so no later
                 // call tries again, and give the provider back.
+                Trace.warn(Trace.AREA_CAMERA, "bind.aborted", "stage=lifecycle; the host was destroyed")
                 destroyed = true
                 teardown(providerToRelease = provider)
                 return false
             }
             BindResult.FAILED -> {
+                Trace.warn(
+                    Trace.AREA_CAMERA,
+                    "bind.aborted",
+                    "stage=use-cases; the session is left stopped",
+                )
                 teardown(providerToRelease = provider)
                 return false
             }
@@ -714,6 +819,12 @@ class CameraSession(
             CameraSelector.Builder().requireLensFacing(facing).build()
         } catch (illegalArgument: IllegalArgumentException) {
             Log.w(TAG, "Invalid camera selector for lens facing $facing", illegalArgument)
+            Trace.error(
+                Trace.AREA_CAMERA,
+                "bind.failed",
+                illegalArgument,
+                "stage=selector facing=" + facingName(facing),
+            )
             return BindResult.FAILED
         }
 
@@ -737,9 +848,21 @@ class CameraSession(
             throw cancellation
         } catch (illegalArgument: IllegalArgumentException) {
             Log.w(TAG, "Could not bind the camera to the lifecycle", illegalArgument)
+            Trace.error(
+                Trace.AREA_CAMERA,
+                "bind.failed",
+                illegalArgument,
+                "stage=bind facing=" + facingName(facing),
+            )
             return BindResult.FAILED
         } catch (illegalState: IllegalStateException) {
             Log.w(TAG, "CameraX rejected the binding because it is already in use", illegalState)
+            Trace.error(
+                Trace.AREA_CAMERA,
+                "bind.failed",
+                illegalState,
+                "stage=bind facing=" + facingName(facing) + "; the camera is already in use",
+            )
             return BindResult.FAILED
         }
 
@@ -810,6 +933,26 @@ class CameraSession(
             releaseProviderBinding(provider)
             return BindResult.ABORTED
         }
+        // Everything the developer would otherwise have to ask about, in one line: which lens,
+        // which hardware level (the gate every manual control passes), the zoom range the UI is
+        // allowed to offer, and whether the third use case survived the bind at all.
+        Trace.info(
+            Trace.AREA_CAMERA,
+            "bind.bound",
+            "facing=" + facingName(facing) +
+                " level=" + (resolved?.hardwareLevel ?: "unknown") +
+                " zoom=" + zoomRangeDescription(camera) +
+                " analysis=" + (mainBind.imageAnalysis != null) +
+                " sensor=" + mainBind.sensorOrientation + "deg",
+        )
+        if (mainBind.imageAnalysis != null) {
+            Trace.info(
+                Trace.AREA_CAMERA,
+                "analysis.started",
+                "target=" + ANALYSIS_RESOLUTION.width + "x" + ANALYSIS_RESOLUTION.height +
+                    " sensor=" + mainBind.sensorOrientation + "deg",
+            )
+        }
         return BindResult.BOUND
     }
 
@@ -837,6 +980,7 @@ class CameraSession(
         // Refuse before touching the binding: bindToLifecycle on a DESTROYED owner throws, and a
         // bind that throws after unbindAll has already run would leave the previous lens dead.
         if (lifecycleOwner.lifecycle.currentState == Lifecycle.State.DESTROYED) {
+            Trace.warn(Trace.AREA_CAMERA, "bind.aborted", "the lifecycle owner is DESTROYED")
             return MainBind(
                 camera = null,
                 exposureSteps = null,
@@ -846,6 +990,13 @@ class CameraSession(
             )
         }
         if (!hasCamera(provider, selector)) {
+            // The single most useful line on a single-camera device: the flip was asked for and the
+            // phone has no lens on that side. Nothing else in the app can say this.
+            Trace.warn(
+                Trace.AREA_CAMERA,
+                "bind.no-camera",
+                "facing=" + facingName(lensFacing) + "; this device has no lens on that side",
+            )
             return MainBind(
                 camera = null,
                 exposureSteps = null,
@@ -957,6 +1108,15 @@ class CameraSession(
                     "capture, analysis unavailable",
                 illegalArgument,
             )
+            // Not an ERROR: this is a documented device class (camera2 LIMITED), and the app is
+            // expected to keep taking photos on it. It is a WARN with the class name, so a coach
+            // that shows nothing can be explained by the trace in one line.
+            Trace.warn(
+                Trace.AREA_CAMERA,
+                "bind.degraded",
+                illegalArgument.javaClass.name + ": " + (illegalArgument.message ?: "no message") +
+                    "; analysis unavailable, preview and capture still bound",
+            )
         }
         provider.unbindAll()
         val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
@@ -984,6 +1144,12 @@ class CameraSession(
             "Sensor orientation unavailable for the bound camera; analysis frames report 0",
             illegalArgument,
         )
+        Trace.warn(
+            Trace.AREA_CAMERA,
+            "sensor.orientation-unavailable",
+            illegalArgument.javaClass.name + ": " + (illegalArgument.message ?: "no message") +
+                "; frames will report 0deg",
+        )
         0
     }
 
@@ -991,9 +1157,19 @@ class CameraSession(
         provider.hasCamera(selector)
     } catch (cameraInfoUnavailable: CameraInfoUnavailableException) {
         Log.w(TAG, "Camera info unavailable for lens facing $lensFacing", cameraInfoUnavailable)
+        Trace.warn(
+            Trace.AREA_CAMERA,
+            "bind.no-camera",
+            cameraInfoUnavailable.javaClass.name + " for facing=" + facingName(lensFacing),
+        )
         false
     } catch (illegalArgument: IllegalArgumentException) {
         Log.w(TAG, "Camera selector rejected for lens facing $lensFacing", illegalArgument)
+        Trace.warn(
+            Trace.AREA_CAMERA,
+            "bind.no-camera",
+            illegalArgument.javaClass.name + " for facing=" + facingName(lensFacing),
+        )
         false
     }
 
@@ -1034,12 +1210,23 @@ class CameraSession(
             Camera2CameraInfo.from(cameraInfo).cameraId
         } catch (illegalArgument: IllegalArgumentException) {
             Log.w(TAG, "Camera2 interop unavailable for the bound camera", illegalArgument)
+            Trace.warn(
+                Trace.AREA_CAMERA,
+                "capabilities.unavailable",
+                illegalArgument.javaClass.name + ": camera2 interop is unavailable",
+            )
             null
         }
 
         val lens = selectLens(lenses, cameraId)
         if (lens == null) {
             Log.w(TAG, "No probe record matched the bound lens; pro controls stay hidden")
+            Trace.warn(
+                Trace.AREA_CAMERA,
+                "capabilities.unmatched",
+                "cameraId=" + (cameraId ?: "unknown") + " facing=" + facingName(lensFacing) +
+                    "; pro controls stay hidden",
+            )
             return null
         }
         return CameraCapabilities.from(lens).withExposureCompensation(exposureSteps)
@@ -1062,6 +1249,12 @@ class CameraSession(
             throw cancellation
         } catch (throwable: Throwable) {
             Log.w(TAG, "Camera probe failed; capability gating falls back to no pro controls", throwable)
+            Trace.error(
+                Trace.AREA_CAMERA,
+                "probe.failed",
+                throwable,
+                "capability gating falls back to no pro controls",
+            )
             null
         }
     }
@@ -1131,6 +1324,11 @@ class CameraSession(
         val manager = displayManager
         if (manager == null) {
             Log.w(TAG, "No display service available; target rotation is only applied at bind time")
+            Trace.warn(
+                Trace.AREA_CAMERA,
+                "display.unavailable",
+                "no display service; target rotation is only applied at bind time",
+            )
             return
         }
         manager.registerDisplayListener(displayListener, displayHandler)
@@ -1180,6 +1378,11 @@ class CameraSession(
         // would leave a live daemon thread per stop/start cycle.
         controllerToShutdown?.shutdown()
         releaseProviderBinding(provider)
+        Trace.info(
+            Trace.AREA_CAMERA,
+            "session.stopped",
+            "analysisReleased=" + (controllerToShutdown != null),
+        )
     }
 
     /** Unbinds on the main thread and disarms the observer and the display listener. */
@@ -1190,6 +1393,7 @@ class CameraSession(
                     provider.unbindAll()
                 } catch (throwable: Throwable) {
                     Log.w(TAG, "Could not unbind the CameraX use cases", throwable)
+                    Trace.error(Trace.AREA_CAMERA, "unbind.failed", throwable)
                 }
             }
             unregisterDisplayListener()
@@ -1264,6 +1468,12 @@ class CameraSession(
                         continuation.resumeWithException(throwable)
                     } else {
                         Log.w(TAG, "A CameraX call failed after its caller was cancelled", throwable)
+                        Trace.error(
+                            Trace.AREA_CAMERA,
+                            "main-thread.call-dropped",
+                            throwable,
+                            "the caller was already cancelled",
+                        )
                     }
                 }
             }
@@ -1292,6 +1502,66 @@ class CameraSession(
     )
 
     /** Whether the session could be armed after binding. */
+    /**
+     * `front` or `back`, from a `CameraSelector` constant.
+     *
+     * WHY a word rather than the integer: the trace is read by a person, and `facing=1` is a fact
+     * only the source knows. The same two words are what the probe writes into a lens record, so a
+     * trace line and a capability report describe the lens the same way.
+     */
+    private fun facingName(facing: Int): String =
+        if (facing == CameraSelector.LENS_FACING_FRONT) {
+            LENS_FACING_FRONT_NAME
+        } else {
+            LENS_FACING_BACK_NAME
+        }
+
+    /** The bound camera's zoom range as `1.0..8.0`, or `unknown` when it cannot be read. */
+    private fun zoomRangeDescription(camera: Camera): String {
+        val zoomState = camera.cameraInfo.zoomState.value ?: return "unknown"
+        if (zoomState.minZoomRatio > zoomState.maxZoomRatio) return "unknown"
+        return formatRatio(zoomState.minZoomRatio) + ".." + formatRatio(zoomState.maxZoomRatio)
+    }
+
+    /** One zoom ratio as two decimal places, so two lines can be compared by eye. */
+    private fun formatRatio(ratio: Float): String = String.format(Locale.ROOT, "%.2f", ratio)
+
+    /**
+     * Writes a zoom application to the trace, at most one line per visible step.
+     *
+     * The gate is [lastLoggedZoomRatio]: a pinch reports a ratio dozens of times a second and the
+     * coach re-issues `SetZoom` while it converges, so an unthrottled line would fill the ring with
+     * one event and push the bind and the capture out of it. A step smaller than [ZOOM_LOG_STEP] is
+     * not a step a person can see, so nothing actionable is lost.
+     *
+     * @param requested what was asked for; reported even when it was clamped, because "the coach
+     *   asked for 8x on a 4x lens" is the interesting half of the line.
+     * @param applied what the lens was actually told.
+     */
+    private fun logZoomApplied(requested: Float, applied: Float) {
+        val previous = lastLoggedZoomRatio
+        if (previous >= 0f && abs(applied - previous) < ZOOM_LOG_STEP) return
+        lastLoggedZoomRatio = applied
+        val clamped = abs(requested - applied) > ZOOM_EPSILON
+        Trace.info(
+            Trace.AREA_CAMERA,
+            "zoom.applied",
+            "requested=" + formatRatio(requested) + " applied=" + formatRatio(applied) +
+                if (clamped) " (clamped to the lens)" else "",
+        )
+    }
+
+    /** One line per refusal streak, not one per frame. See [zoomRefusalLogged]. */
+    private fun logZoomRefusal(requested: Float, reason: String) {
+        if (zoomRefusalLogged) return
+        zoomRefusalLogged = true
+        Trace.warn(
+            Trace.AREA_CAMERA,
+            "zoom.refused",
+            "requested=" + formatRatio(requested) + "; " + reason,
+        )
+    }
+
     private enum class ArmResult { ARMED, OWNER_DESTROYED }
 
     /**
@@ -1324,5 +1594,16 @@ class CameraSession(
 
         /** The word a probed lens uses to describe the selfie sensor. See [LENS_FACING_BACK_NAME]. */
         const val LENS_FACING_FRONT_NAME = "front"
+
+        /**
+         * The smallest zoom change worth a trace line, in ratio units.
+         *
+         * Below the smallest step the zoom chips offer, so no step the user can select is
+         * suppressed, while the sub-percent jitter of a pinch is. See [logZoomApplied].
+         */
+        const val ZOOM_LOG_STEP = 0.05f
+
+        /** How far a requested ratio may differ from the applied one before it is called clamped. */
+        const val ZOOM_EPSILON = 0.005f
     }
 }

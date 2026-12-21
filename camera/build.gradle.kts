@@ -18,6 +18,7 @@ android {
 
 dependencies {
     implementation(project(":core-ui"))
+    implementation(project(":trace"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.exifinterface)
     implementation(libs.kotlinx.coroutines.android)

@@ -32,6 +32,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import app.sightline.trace.Trace
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -231,6 +232,13 @@ fun SightlineApp(
     // must not add a guard of its own: a second guard would be a second source of truth about
     // whether a shot is running, and the two can disagree after cancellation. One path, one flag.
     val onCapture: suspend (aspect: ShotAspect?) -> Unit = { aspect ->
+        // The shell's side of the shutter: what the capture path returned, which is the fact the
+        // camera module cannot report (it does not know what the UI does with the result).
+        Trace.info(
+            Trace.AREA_UI,
+            "capture.host.requested",
+            "aspect=" + (aspect?.let(::shotAspectLabel) ?: "none"),
+        )
         when (val result = captureController.capture()) {
             is CaptureResult.Success -> {
                 // The decision lives in `shellAfterCapture` so a JVM test can prove it without a
@@ -247,11 +255,27 @@ fun SightlineApp(
                 destination = after.destination
                 lastShotUri = after.lastShotUri
                 developUri = after.developUri
+                // The file NAME only, never the path: a trace must not carry a user's file path.
+                Trace.info(
+                    Trace.AREA_UI,
+                    "capture.host.saved",
+                    "file=" + (result.galleryUri ?: result.uri).lastPathSegment +
+                        " size=" + result.width + "x" + result.height +
+                        " gallery=" + result.isInGallery,
+                )
                 showMessage(savedMessage(result, aspect))
             }
             // The failure's `reason` is written for the log and names internal types, so it is not
             // shown; CaptureController has already logged it with its cause.
-            is CaptureResult.Failure -> showMessage(captureFailureMessage(result.cause))
+            is CaptureResult.Failure -> {
+                Trace.warn(
+                    Trace.AREA_UI,
+                    "capture.host.failed",
+                    result.cause?.javaClass?.name?.plus(": ")?.plus(result.cause?.message)
+                        ?: "the capture produced no image and no cause",
+                )
+                showMessage(captureFailureMessage(result.cause))
+            }
         }
     }
 
@@ -261,6 +285,7 @@ fun SightlineApp(
     val onOpenLastShot: () -> Unit = {
         val uri = lastShotUri
         if (uri != null) {
+            Trace.info(Trace.AREA_UI, "nav.develop", "from=thumbnail")
             snackbarHostState.currentSnackbarData?.dismiss()
             developUri = uri
             destination = SightlineDestination.Develop
@@ -271,6 +296,7 @@ fun SightlineApp(
     // was opened from the viewfinder. On the viewfinder itself back is left alone so it exits the
     // activity normally.
     BackHandler(enabled = destination != SightlineDestination.Viewfinder) {
+        Trace.info(Trace.AREA_UI, "nav.back", "from=" + destination.name)
         destination = SightlineDestination.Viewfinder
     }
 
@@ -315,7 +341,10 @@ fun SightlineApp(
                         DevelopScreen(
                             modifier = Modifier.fillMaxSize(),
                             photoUri = uri,
-                            onDone = { destination = SightlineDestination.Viewfinder },
+                            onDone = {
+                                Trace.info(Trace.AREA_UI, "nav.viewfinder", "from=develop")
+                                destination = SightlineDestination.Viewfinder
+                            },
                         )
                     }
                 }
@@ -339,7 +368,10 @@ fun SightlineApp(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .padding(end = Space.sm),
-                onClick = { destination = SightlineDestination.Probe },
+                onClick = {
+                    Trace.info(Trace.AREA_UI, "nav.probe")
+                    destination = SightlineDestination.Probe
+                },
             )
         }
 

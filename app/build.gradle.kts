@@ -171,6 +171,7 @@ if (!hasReleaseSigning) {
 
 dependencies {
     implementation(project(":core-ui"))
+    implementation(project(":trace"))
     implementation(project(":camera"))
     implementation(project(":coach"))
     implementation(project(":pose"))

@@ -71,5 +71,30 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <!--
+            The one file this app ever hands to another app: the session report.
+
+            WHY a FileProvider and not a file:// URI: since Android 7 a file:// URI in an
+            Intent.EXTRA_STREAM throws FileUriExposedException, so the report could not be shared at
+            all without one. The provider is not exported (exported=false) and grants nothing by
+            default; the share intent grants read access to the single report URI it names, for the
+            lifetime of that one Intent, to whichever app the user picks in the sheet.
+
+            WHY the authority is built from the application id at runtime as well as here: the
+            manifest cannot interpolate ${applicationId} in this attribute on every AGP version, and
+            a hardcoded authority that disagrees with the runtime one fails at the first share with
+            "Failed to find configured root" - the one error this feature cannot afford, because it
+            appears exactly when the user is trying to send the evidence.
+        -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

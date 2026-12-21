@@ -25,6 +25,7 @@ android {
 
 dependencies {
     implementation(project(":camera"))
+    implementation(project(":trace"))
     implementation(project(":coach"))
     implementation(project(":pose"))
     implementation(project(":core-ui"))

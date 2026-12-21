@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import androidx.camera.view.PreviewView
+import app.sightline.trace.Trace
 import androidx.lifecycle.LifecycleOwner
 import java.io.File
 import java.io.IOException
@@ -73,6 +74,7 @@ class SelfTestRunner(
      */
     suspend fun run(): SelfTestRun = withContext(Dispatchers.Default) {
         val startedAtMs = System.currentTimeMillis()
+        Trace.info(Trace.AREA_SELFTEST, "run.started")
         val startedAtElapsed = SystemClock.elapsedRealtime()
         val selfTest = SelfTest(appContext, previewView, lifecycleOwner)
         val results = ArrayList<SelfTestCheckResult>(selfTest.checks.size)
@@ -91,17 +93,38 @@ class SelfTestRunner(
                 // One line per check under one tag: `adb logcat -s SightlineSelfTest` shows the
                 // whole run in order, and a check that never appears is itself the finding.
                 Log.i(SELF_TEST_TAG, describe(result))
+                // The same fact into the session trace, so a report that contains a self-test
+                // section also contains the self-test in the timeline - which is what says whether
+                // the run happened before or after the thing the user complained about.
+                Trace.info(
+                    Trace.AREA_SELFTEST,
+                    "check.done",
+                    "id=" + result.id + " state=" + result.state.name +
+                        " ms=" + result.durationMs +
+                        (if (result.informational) " [info]" else ""),
+                )
                 onCheckFinished(result)
             }
         } finally {
             // The sensor is given back whatever happened above, including cancellation.
             selfTest.release()
         }
-        SelfTestRun(
+        val run = SelfTestRun(
             checks = results,
             startedAtMs = startedAtMs,
             durationMs = SystemClock.elapsedRealtime() - startedAtElapsed,
         )
+        val counts = SelfTestReport.counts(results)
+        Trace.info(
+            Trace.AREA_SELFTEST,
+            "run.finished",
+            "total=" + counts.total + " pass=" + counts.passed +
+                " fail=" + counts.failed + " skip=" + counts.skipped +
+                " ms=" + run.durationMs,
+        )
+        // Published for the session report: the export embeds this run when one happened.
+        SelfTestSession.record(deviceInfo(), run)
+        run
     }
 
     /**
@@ -133,6 +156,7 @@ class SelfTestRunner(
             // The logcat copy below is still complete, so a failed write costs the user the file
             // but not the finding. Logged with its class so the reason is visible.
             Log.w(SELF_TEST_TAG, "could not write the report file: " + error.javaClass.name, error)
+            Trace.error(Trace.AREA_SELFTEST, "report.write-failed", error, "file=" + fileName)
         }
         // The whole document on one line, so a headless run is readable with no file at all.
         Log.i(SELF_TEST_TAG, document)
@@ -157,6 +181,7 @@ class SelfTestRunner(
             throw cancellation
         } catch (throwable: Throwable) {
             Log.w(SELF_TEST_TAG, "check ${check.id} threw", throwable)
+            Trace.error(Trace.AREA_SELFTEST, "check.threw", throwable, "id=" + check.id)
             CheckOutcome.fail(
                 "${throwable.javaClass.simpleName}: ${throwable.message ?: "no message"}",
             )
@@ -169,6 +194,11 @@ class SelfTestRunner(
             appContext.packageManager.getPackageInfo(appContext.packageName, 0)
         } catch (notFound: PackageManager.NameNotFoundException) {
             Log.w(SELF_TEST_TAG, "could not read this package's version", notFound)
+            Trace.warn(
+                Trace.AREA_SELFTEST,
+                "version.unavailable",
+                notFound.javaClass.name + ": could not read this package's version",
+            )
             null
         }
         return SelfTestDevice(

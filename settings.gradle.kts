@@ -23,6 +23,7 @@ rootProject.name = "Sightline"
 
 include(":app")
 include(":core-ui")
+include(":trace")
 include(":camera")
 include(":coach")
 include(":pose")

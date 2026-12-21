@@ -22,6 +22,7 @@ import android.util.Log
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.core.content.ContextCompat
+import app.sightline.trace.Trace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -186,16 +187,28 @@ class CaptureController(
     }
 
     private suspend fun captureInternal(): CaptureOutcome {
+        // The shutter, from the camera's own side. The UI logs the tap; this logs whether the tap
+        // ever reached a bound use case, which is the difference between "the button is dead" and
+        // "the capture failed".
+        Trace.info(Trace.AREA_CAMERA, "capture.requested")
         val providedUseCase = try {
             imageCaptureProvider()
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (throwable: Throwable) {
             Log.w(TAG, "The camera use case could not be provided: ${describe(throwable)}", throwable)
+            Trace.error(Trace.AREA_CAMERA, "capture.failed", throwable, "stage=use-case")
             return failed("Camera is not available: ${describe(throwable)}", throwable)
         }
         val imageCapture = providedUseCase
-            ?: return failed("Camera is not ready yet; no image capture use case is bound.", null)
+            ?: run {
+                Trace.warn(
+                    Trace.AREA_CAMERA,
+                    "capture.failed",
+                    "stage=use-case; no ImageCapture is bound (the session is not running)",
+                )
+                failed("Camera is not ready yet; no image capture use case is bound.", null)
+            }
 
         val outputFile = try {
             withContext(Dispatchers.IO) { createOutputFile() }
@@ -203,9 +216,13 @@ class CaptureController(
             throw cancellation
         } catch (throwable: Throwable) {
             Log.w(TAG, "Could not create the output file: ${describe(throwable)}", throwable)
+            Trace.error(Trace.AREA_CAMERA, "capture.failed", throwable, "stage=output-file")
             return failed("Could not create the output file: ${describe(throwable)}", throwable)
         }
+        // The file NAME only: the path contains the app's sandbox root and says nothing a reader
+        // can act on, and a trace must never carry a user's file path.
         Log.i(TAG, "Capture start: master=${outputFile.absolutePath}")
+        Trace.info(Trace.AREA_CAMERA, "capture.writing", "file=" + outputFile.name)
 
         val capturedAt = System.currentTimeMillis()
         // A cancellation used to delete the file it had begun writing here, and again in
@@ -230,6 +247,7 @@ class CaptureController(
             // cleanup that does not happen.
             deleteQuietly(outputFile)
             Log.w(TAG, "Camera reported an error while saving: ${describe(failure)}", failure)
+            Trace.error(Trace.AREA_CAMERA, "capture.failed", failure, "stage=save")
             return failed("Camera reported an error while saving: ${describe(failure)}", failure)
         }
 
@@ -246,6 +264,11 @@ class CaptureController(
             // file is discarded and the capture fails instead.
             deleteQuietly(outputFile)
             Log.w(TAG, "The captured JPEG could not be read back; the file was discarded")
+            Trace.warn(
+                Trace.AREA_CAMERA,
+                "capture.failed",
+                "stage=verify; the JPEG could not be decoded and the file was discarded",
+            )
             return failed("The captured JPEG could not be read back; the file was discarded.", null)
         }
         Log.i(TAG, "Master written: ${outputFile.absolutePath} (${dimensions.first}x${dimensions.second})")
@@ -256,15 +279,28 @@ class CaptureController(
         val gallery = publishToGallery(outputFile, capturedAt)
 
         val uri = outcome.uri ?: uriForFile(outputFile)
+        val success = CaptureResult.Success(
+            uri = uri,
+            width = dimensions.first,
+            height = dimensions.second,
+            capturedAt = capturedAt,
+            galleryUri = gallery?.uri,
+            galleryPublishFailure = gallery?.failure,
+        )
+        // The three facts that decide whether the user can find the photo: how big the file is,
+        // its pixel size, and whether a gallery row exists. A null gallery URI is the single most
+        // reported symptom ("it said saved but there is no photo"), so it is named here.
+        Trace.info(
+            Trace.AREA_CAMERA,
+            "capture.succeeded",
+            "file=" + outputFile.name +
+                " bytes=" + outputFile.length() +
+                " size=" + success.width + "x" + success.height +
+                " galleryUri=" + (success.galleryUri?.toString() ?: "null") +
+                (if (success.galleryUri == null) " galleryFailure=" + galleryLabel(success) else ""),
+        )
         return CaptureOutcome(
-            result = CaptureResult.Success(
-                uri = uri,
-                width = dimensions.first,
-                height = dimensions.second,
-                capturedAt = capturedAt,
-                galleryUri = gallery?.uri,
-                galleryPublishFailure = gallery?.failure,
-            ),
+            result = success,
             galleryPublish = gallery,
         )
     }
@@ -294,6 +330,11 @@ class CaptureController(
             val apiLevel = Build.VERSION.SDK_INT
             val refusal = MediaStoreWriteException(LegacyWritePermission.refusalDetail(apiLevel))
             Log.w(TAG, "Gallery publish skipped: ${LegacyWritePermission.refusalDetail(apiLevel)}")
+            Trace.warn(
+                Trace.AREA_CAMERA,
+                "gallery.publish-skipped",
+                "api=" + apiLevel + "; " + LegacyWritePermission.refusalDetail(apiLevel),
+            )
             return GalleryPublishResult.storagePermissionRefused(refusal)
         }
 
@@ -323,6 +364,12 @@ class CaptureController(
                     "The capture was saved privately but could not be published to the gallery",
                     result.failure,
                 )
+                Trace.warn(
+                    Trace.AREA_CAMERA,
+                    "gallery.publish-failed",
+                    result.failure?.javaClass?.name + ": " + (result.failure?.message ?: "no message") +
+                        "; the photo exists in app storage only",
+                )
             }
             result
         } catch (cancellation: CancellationException) {
@@ -332,6 +379,12 @@ class CaptureController(
                 TAG,
                 "The publisher threw instead of reporting a failure; the photo is still on disk",
                 throwable,
+            )
+            Trace.error(
+                Trace.AREA_CAMERA,
+                "gallery.publish-failed",
+                throwable,
+                "the photo is still in app storage",
             )
             GalleryPublishResult.invalidSource(throwable)
         }
@@ -369,6 +422,11 @@ class CaptureController(
                     Log.w(
                         TAG,
                         "The capture was cancelled while CameraX was writing; keeping ${outputFile.name}",
+                    )
+                    Trace.warn(
+                        Trace.AREA_CAMERA,
+                        "capture.abandoned",
+                        "cancelled while CameraX was writing; keeping " + outputFile.name,
                     )
                 }
             }
@@ -524,6 +582,11 @@ class CaptureController(
             "The capture finished after its caller was cancelled; the photo was kept: " +
                 "${outcome.result}",
         )
+        Trace.warn(
+            Trace.AREA_CAMERA,
+            "capture.abandoned",
+            "the caller was cancelled; the photo was kept",
+        )
         onCaptureAbandoned?.invoke(outcome)
     }
 
@@ -537,11 +600,23 @@ class CaptureController(
         try {
             if (file.exists() && !file.delete()) {
                 Log.w(TAG, "Could not delete the temporary capture file ${file.name}")
+                Trace.warn(Trace.AREA_CAMERA, "capture.cleanup-failed", "could not delete " + file.name)
             }
         } catch (security: SecurityException) {
             Log.w(TAG, "Could not delete the temporary capture file ${file.name}", security)
+            Trace.error(Trace.AREA_CAMERA, "capture.cleanup-failed", security, file.name)
         }
     }
+
+    /**
+     * Why there is no gallery copy, as one short label.
+     *
+     * The full throwable is already in [CaptureResult.Success.galleryPublishFailure] and in the
+     * `gallery.publish-failed` line; this is the one-word answer the capture line carries so a
+     * reader does not have to join two lines to learn why the photo is missing from the gallery.
+     */
+    private fun galleryLabel(success: CaptureResult.Success): String =
+        success.galleryPublishFailure?.javaClass?.name ?: "not-published"
 
     private fun failed(reason: String, cause: Throwable?): CaptureOutcome =
         CaptureOutcome(result = CaptureResult.Failure(reason, cause), galleryPublish = null)

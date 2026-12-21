@@ -1,8 +1,10 @@
 package app.sightline.camera.analysis
 
+import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import app.sightline.trace.Trace
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -118,6 +120,12 @@ class AnalysisController(
                 "Analysis executor is shut down; releasing the pending frame on the delivering thread",
                 rejected,
             )
+            Trace.error(
+                Trace.AREA_CAMERA,
+                "analysis.frame-after-stop",
+                rejected,
+                "released on the delivering thread",
+            )
             // Runs the same command, which is handleFrame: stopped is true, so it closes the proxy
             // and returns without touching the buffer. One frame, once, at teardown.
             command.run()
@@ -135,6 +143,28 @@ class AnalysisController(
     /** True once [stop] or [shutdown] has run. A stopped controller never delivers another frame. */
     val isStopped: Boolean
         get() = stopped
+
+    /**
+     * How many frames this controller has been handed, and how many it delivered.
+     *
+     * The difference is the whole answer to "the coach shows nothing": frames arriving but never
+     * delivered means the copy failed, and no frames at all means the use case is not producing.
+     * Both are reported when the controller stops.
+     */
+    private var framesReceived: Long = 0L
+
+    private var framesDelivered: Long = 0L
+
+    /**
+     * The last time a frame line was written to the trace, in `SystemClock` terms.
+     *
+     * The throttle. Analysis runs at ~30 fps and a line per frame would be 30 lines a second: it
+     * would fill the 2000-event ring in a minute and push out the bind, the lens switch and the
+     * capture - the events a developer actually needs. The first frame is always logged (it is the
+     * proof that the pipeline works at all) and after that at most one line per
+     * [FRAME_LOG_INTERVAL_MS], which still shows a stall or a resolution change within a second.
+     */
+    private var lastFrameLogElapsedMs: Long = -1L
 
     init {
         // Configured once, for the lifetime of this controller, so there is no window in which the
@@ -165,6 +195,12 @@ class AnalysisController(
     fun stop() {
         stopped = true
         consumer = null
+        Trace.info(
+            Trace.AREA_CAMERA,
+            "analysis.stopped",
+            "frames=" + framesReceived + " delivered=" + framesDelivered +
+                " sensor=" + sensorOrientation + "deg",
+        )
     }
 
     /**
@@ -187,20 +223,48 @@ class AnalysisController(
     private fun handleFrame(proxy: ImageProxy) {
         try {
             if (stopped) return
+            framesReceived++
             val currentConsumer = consumer ?: return
             val frame = copyFrame(proxy) ?: return
+            logFrame(frame)
             try {
                 currentConsumer(frame)
+                framesDelivered++
             } catch (throwable: Throwable) {
                 // A consumer that throws is a bug in the coach, not a reason to stop the camera.
                 // Logged with the class so the offending throwable is identifiable, then the next
                 // frame is processed normally.
                 Log.w(TAG, "Analysis consumer failed on one frame; continuing", throwable)
+                Trace.error(Trace.AREA_CAMERA, "analysis.error", throwable, "one frame skipped")
             }
         } finally {
             // The rule. Nothing below this line may throw, and nothing above it may skip it.
             proxy.close()
         }
+    }
+
+    /**
+     * Writes the first frame, then at most one frame line per [FRAME_LOG_INTERVAL_MS].
+     *
+     * The throttle is the reason this is not a line per frame: see [lastFrameLogElapsedMs]. The
+     * first line carries the size and rotation, which is what says whether the detector is being
+     * handed the buffer the mapper thinks it is - the single most common cause of a guidance box in
+     * the wrong place.
+     */
+    private fun logFrame(frame: AnalysisFrame) {
+        val now = SystemClock.elapsedRealtime()
+        val first = lastFrameLogElapsedMs < 0L
+        if (!first && now - lastFrameLogElapsedMs < FRAME_LOG_INTERVAL_MS) return
+        lastFrameLogElapsedMs = now
+        Trace.info(
+            Trace.AREA_CAMERA,
+            if (first) "analysis.first-frame" else "analysis.frames",
+            "size=" + frame.width + "x" + frame.height +
+                " rotation=" + frame.rotationDegrees + "deg" +
+                " sensor=" + frame.sensorOrientation + "deg" +
+                " received=" + framesReceived +
+                " (one line per second after the first; see AnalysisController)",
+        )
     }
 
     /**
@@ -221,10 +285,18 @@ class AnalysisController(
     private fun copyFrame(proxy: ImageProxy): AnalysisFrame? {
         val width = proxy.width
         val height = proxy.height
-        if (width <= 0 || height <= 0) return null
+        if (width <= 0 || height <= 0) {
+            Trace.warn(
+                Trace.AREA_CAMERA,
+                "analysis.frame-unusable",
+                "degenerate frame size " + width + "x" + height + "; skipped",
+            )
+            return null
+        }
         val planes = proxy.planes
         if (planes.isEmpty()) {
             Log.w(TAG, "Frame arrived with no image planes; skipping it")
+            Trace.warn(Trace.AREA_CAMERA, "analysis.frame-unusable", "no image planes; frame skipped")
             return null
         }
 
@@ -233,6 +305,11 @@ class AnalysisController(
         val pixelStride = yPlane.pixelStride
         if (rowStride <= 0 || pixelStride <= 0) {
             Log.w(TAG, "Frame has an unusable Y plane stride (row=$rowStride, pixel=$pixelStride)")
+            Trace.warn(
+                Trace.AREA_CAMERA,
+                "analysis.frame-unusable",
+                "Y plane stride row=" + rowStride + " pixel=" + pixelStride + "; frame skipped",
+            )
             return null
         }
 
@@ -246,6 +323,11 @@ class AnalysisController(
             val readable = minOf(limit, luma.size)
             if (readable < luma.size) {
                 Log.w(TAG, "Y plane is shorter than the frame it describes; skipping the frame")
+                Trace.warn(
+                    Trace.AREA_CAMERA,
+                    "analysis.frame-unusable",
+                    "Y plane shorter than the frame (" + readable + " of " + luma.size + "); skipped",
+                )
                 return null
             }
             // Relative bulk get, so the position is rewound on the duplicate first. Rewinding the
@@ -260,6 +342,11 @@ class AnalysisController(
                     val index = rowStart + column * pixelStride
                     if (index >= limit) {
                         Log.w(TAG, "Y plane ended mid-frame at row $row; skipping the frame")
+                        Trace.warn(
+                            Trace.AREA_CAMERA,
+                            "analysis.frame-unusable",
+                            "Y plane ended mid-frame at row " + row + "; skipped",
+                        )
                         return null
                     }
                     luma[rowOutput + column] = source.get(index)
@@ -286,5 +373,14 @@ class AnalysisController(
         const val TAG = "AnalysisController"
         const val THREAD_NAME = "sightline-analysis"
         const val NANOS_PER_MILLI = 1_000_000L
+
+        /**
+         * How often a delivered frame may write a trace line, in milliseconds.
+         *
+         * One per second: fast enough to show a stall or a size change while the user is still
+         * looking at the screen, slow enough that a five-minute session costs 300 lines out of the
+         * 2000-event ring instead of 9000.
+         */
+        const val FRAME_LOG_INTERVAL_MS = 1000L
     }
 }

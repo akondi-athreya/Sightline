@@ -15,6 +15,9 @@ import app.sightline.coach.SubjectDetector
 import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.detect.MediaPipeSubjectDetector
 import app.sightline.feature_camera.zoom.autoZoomAllowed
+import app.sightline.trace.Trace
+import java.util.Locale
+import kotlin.math.abs
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
@@ -300,6 +303,30 @@ class CoachViewModel(
     private var boundLensFacing: Int = session.activeLensFacing
 
     /**
+     * The last mode this bridge published, so a transition is one line and not thirty a second.
+     *
+     * [publish] runs on every analysis frame, so the mode has to be compared rather than logged:
+     * a session that sits in WATCHING for a minute is one event, not 1800.
+     */
+    private var lastPublishedMode: CoachMode? = null
+
+    /**
+     * True once this target has produced a capture, so a give-up can be told from a success.
+     *
+     * Volatile because it is set from two threads - a scan on the UI thread, a capture on main and
+     * a publish on the analysis thread - and read by the analysis thread that decides whether to
+     * report a give-up.
+     */
+    @Volatile
+    private var captureEmittedForTarget: Boolean = false
+
+    /** The last target rect written to the trace; a box that moves less than this is not news. */
+    private var lastLoggedTarget: DetectRect? = null
+
+    /** The last zoom command written to the trace, so a converging solver is one line per step. */
+    private var lastLoggedZoomCommand: Float = -1f
+
+    /**
      * The user tapped the sparkle, or the Scan mode label.
      *
      * Queued rather than executed here because the controller belongs to the
@@ -313,12 +340,25 @@ class CoachViewModel(
      */
     fun scan() {
         if (closed) return
-        if (!session.analysisAvailable.value) return
+        if (!session.analysisAvailable.value) {
+            // The tap is accepted by the button only when the sparkle is enabled, so reaching here
+            // means the two disagreed - or the frames stopped between the draw and the tap. Both
+            // are bug signals, and both look identical to the user: "I tapped it and nothing
+            // happened".
+            Trace.warn(
+                Trace.AREA_COACH,
+                "scan.refused",
+                "no analysis frames; the queue would never drain",
+            )
+            return
+        }
+        Trace.info(Trace.AREA_COACH, "scan.requested")
         // A new target is a new decision, so the coach gets its zoom back. Cleared here rather than
         // on exit or on capture because the user's ratio stays theirs until they ask the app to
         // look again - and cleared only once the scan is actually accepted, so a refused tap
         // cannot quietly hand the zoom back to the solver.
         mutableUserOverrideZoom.value = false
+        captureEmittedForTarget = false
         requests.add(CoachRequest.Scan(queuedAtMs = SystemClock.elapsedRealtime(), attempts = 0))
     }
 
@@ -339,7 +379,17 @@ class CoachViewModel(
      */
     fun onUserZoom(ratio: Float) {
         if (closed) return
+        val alreadyOverridden = mutableUserOverrideZoom.value
         mutableUserOverrideZoom.value = true
+        // One line per takeover, not one per pointer event: this is called for every step of a
+        // pinch, and the interesting fact is the moment the coach lost the zoom to the user.
+        if (!alreadyOverridden) {
+            Trace.info(
+                Trace.AREA_COACH,
+                "zoom.user-takeover",
+                "ratio=" + formatRatio(ratio) + "; the coach's auto-zoom stands down",
+            )
+        }
         if (ratio.isNaN()) return
         requests.add(
             CoachRequest.ZoomApplied(
@@ -357,6 +407,7 @@ class CoachViewModel(
      * again" behave the way the user expects.
      */
     fun exitGuidance() {
+        Trace.info(Trace.AREA_COACH, "guidance.exit")
         requests.add(CoachRequest.Exit(queuedAtMs = SystemClock.elapsedRealtime()))
     }
 
@@ -369,6 +420,7 @@ class CoachViewModel(
      * what makes this press's own completion reportable - and only this press's.
      */
     fun beginCapture() {
+        Trace.info(Trace.AREA_COACH, "capture.begin")
         captureBegun = true
         requests.add(CoachRequest.CaptureStarted(queuedAtMs = SystemClock.elapsedRealtime()))
     }
@@ -387,7 +439,15 @@ class CoachViewModel(
      * `CAPTURING` underneath the real one.
      */
     fun onCaptureFinished() {
-        if (!captureBegun) return
+        if (!captureBegun) {
+            Trace.warn(
+                Trace.AREA_COACH,
+                "capture.finish-ignored",
+                "no capture was begun; the completion describes an exposure that never started",
+            )
+            return
+        }
+        Trace.info(Trace.AREA_COACH, "capture.finish")
         captureBegun = false
         captureInFlight = false
         requests.add(CoachRequest.CaptureFinished(queuedAtMs = SystemClock.elapsedRealtime()))
@@ -402,6 +462,12 @@ class CoachViewModel(
      */
     fun attach() {
         closed = false
+        Trace.info(
+            Trace.AREA_COACH,
+            "coach.attached",
+            "analysisAvailable=" + session.analysisAvailable.value +
+                " zoomRange=" + zoomRangeDescription(),
+        )
         session.setAnalyzer { frame -> onAnalysisFrame(frame) }
     }
 
@@ -417,6 +483,7 @@ class CoachViewModel(
      */
     fun detach() {
         closed = true
+        Trace.info(Trace.AREA_COACH, "coach.detached")
         session.setAnalyzer(null)
     }
 
@@ -445,8 +512,18 @@ class CoachViewModel(
         // aspect, FrameMapper answered every projection with a rect of no area,
         // and the bracket was dropped on every frame with nothing logged. An
         // infinite aspect arrives the same way, from a zero height.
-        if (!viewAspect.isFinite() || viewAspect <= 0f) return
+        if (!viewAspect.isFinite() || viewAspect <= 0f) {
+            Trace.warn(
+                Trace.AREA_COACH,
+                "geometry.refused",
+                "viewAspect=" + viewAspect + " is not usable; the previous geometry stays",
+            )
+            return
+        }
         if (this.viewAspect == viewAspect) return
+        // A scan is refused until this arrives, so a session with no geometry is a scan that never
+        // completes. One line, on change, is what makes that visible.
+        Trace.info(Trace.AREA_COACH, "geometry.set", "viewAspect=" + formatRatio(viewAspect))
         this.viewAspect = viewAspect
         geometryFailureLogged = false
         geometryWaitLogged = false
@@ -526,6 +603,14 @@ class CoachViewModel(
         controller = newController()
         instructionText = null
         lastFrame = null
+        lastLoggedTarget = null
+        captureEmittedForTarget = false
+        Trace.info(
+            Trace.AREA_COACH,
+            "controller.rebuilt",
+            "reason=lens facing=" + (if (isFrontFacing) "front" else "back") +
+                " zoomRange=" + zoomRangeDescription(),
+        )
     }
 
     /**
@@ -665,6 +750,13 @@ class CoachViewModel(
                             "preview geometry (viewAspect=$viewAspect); setPreviewGeometry() " +
                             "is not being called from layout",
                     )
+                    Trace.error(
+                        Trace.AREA_COACH,
+                        "scan.dropped",
+                        IllegalStateException("no usable preview geometry"),
+                        "after " + MAX_GEOMETRY_WAIT_FRAMES + " frames, viewAspect=" + viewAspect +
+                            "; setPreviewGeometry() is not being called from layout",
+                    )
                 }
                 continue
             }
@@ -677,10 +769,26 @@ class CoachViewModel(
                             attempts = scan.attempts + 1,
                         ),
                     )
+                } else {
+                    // The tap was accepted and the scene never became scoreable: a wall, a lens
+                    // cap, or a detector that found nothing. This is the line that answers "why
+                    // does the sparkle do nothing on my phone".
+                    Trace.warn(
+                        Trace.AREA_COACH,
+                        "scan.failed",
+                        "no scoreable scene after " + MAX_SCAN_ATTEMPTS + " attempts",
+                    )
                 }
                 continue
             }
             instructionText = null
+            captureEmittedForTarget = false
+            lastLoggedTarget = null
+            Trace.info(
+                Trace.AREA_COACH,
+                "scan.produced",
+                "rect=" + describeRect(shown) + " mode=" + controller.mode.name,
+            )
         }
     }
 
@@ -697,13 +805,48 @@ class CoachViewModel(
         val effects = ArrayList<CoachCommand>(commands.size)
         for (command in commands) {
             when (command) {
-                is CoachCommand.Instruction -> instructionText = command.text
-                CoachCommand.ClearGuidance -> instructionText = null
+                is CoachCommand.Instruction -> {
+                    // Only on a change: the controller re-issues the same caption on every frame it
+                    // still applies to, and the trace is for the moments the screen changed.
+                    if (command.text != instructionText) {
+                        Trace.info(
+                            Trace.AREA_COACH,
+                            "instruction.changed",
+                            "text=" + command.text + " verb=" + command.verb.name,
+                        )
+                    }
+                    instructionText = command.text
+                }
+
+                CoachCommand.ClearGuidance -> {
+                    if (instructionText != null) {
+                        Trace.info(Trace.AREA_COACH, "command.clear-guidance")
+                    }
+                    instructionText = null
+                }
+
                 // The target's coordinates are re-derived from the snapshot by
                 // publish(), so the command itself carries nothing to keep.
-                is CoachCommand.ShowTarget -> Unit
-                is CoachCommand.SetZoom, CoachCommand.Capture, CoachCommand.HapticTick ->
+                is CoachCommand.ShowTarget -> logShowTarget(command.rect)
+
+                is CoachCommand.SetZoom -> {
+                    logZoomCommand(command.ratio)
                     effects.add(command)
+                }
+
+                CoachCommand.Capture -> {
+                    Trace.info(
+                        Trace.AREA_COACH,
+                        "command.capture",
+                        "mode=" + controller.mode.name + " autoCapture=true",
+                    )
+                    effects.add(command)
+                }
+
+                CoachCommand.HapticTick -> {
+                    Trace.info(Trace.AREA_COACH, "command.haptic", "the framing locked")
+                    effects.add(command)
+                }
             }
         }
         if (effects.isEmpty()) return
@@ -720,7 +863,19 @@ class CoachViewModel(
                     // call, rather than where the command is produced: a command already sitting in
                     // the effects list when the pinch starts is exactly the one that would yank the
                     // lens out of the user's fingers. See [userOverrideZoom].
-                    if (autoZoomAllowed(userOverrode = mutableUserOverrideZoom.value)) {
+                    val allowed = autoZoomAllowed(userOverrode = mutableUserOverrideZoom.value)
+                    if (!allowed) {
+                        // The user owns the zoom for this target. Worth one line per step: a coach
+                        // that stops zooming is otherwise indistinguishable from a solver that
+                        // decided nothing, and this is the exact behaviour a user reported as
+                        // "it never zooms back".
+                        Trace.info(
+                            Trace.AREA_COACH,
+                            "zoom.suppressed",
+                            "requested=" + formatRatio(effect.ratio) + "; the user owns the zoom",
+                        )
+                    }
+                    if (allowed) {
                         // The applied ratio is the only true one: the session clamps
                         // every request to the lens's range, so a 4x device turns an
                         // 8x request into 4x. Feeding it back is what keeps the
@@ -728,6 +883,12 @@ class CoachViewModel(
                         // the request. Queued rather than written, because the
                         // controller is analysis-thread confined.
                         val applied = session.setZoomRatio(effect.ratio)
+                        Trace.info(
+                            Trace.AREA_COACH,
+                            "zoom.command",
+                            "requested=" + formatRatio(effect.ratio) +
+                                " applied=" + (applied?.let(::formatRatio) ?: "refused"),
+                        )
                         if (applied != null) {
                             requests.add(
                                 CoachRequest.ZoomApplied(
@@ -759,9 +920,21 @@ class CoachViewModel(
      * second apart is the most visible bug the app can have.
      */
     private fun requestCapture() {
-        if (captureInFlight) return
+        if (captureInFlight) {
+            // The controller latches its own capture, so this is the second guard firing: either a
+            // burst of frames drained two commands, or a shutter press raced the automatic one.
+            // Both are bugs the user sees as a duplicate photo.
+            Trace.warn(
+                Trace.AREA_COACH,
+                "capture.suppressed",
+                "a capture is already in flight; the second command was dropped",
+            )
+            return
+        }
         captureInFlight = true
         captureBegun = true
+        captureEmittedForTarget = true
+        Trace.info(Trace.AREA_COACH, "capture.command", "auto-capture reached the shutter")
         onCapture()
     }
 
@@ -782,6 +955,7 @@ class CoachViewModel(
             // A detector that cannot release its graph is not worth failing the
             // screen teardown over; the leak is bounded by one per visit.
             Log.w(TAG, "Could not close the subject detector", throwable)
+            Trace.error(Trace.AREA_COACH, "detector.close-failed", throwable)
         }
     }
 
@@ -803,6 +977,8 @@ class CoachViewModel(
         } else {
             null
         }
+
+        logModeTransition(snapshot.mode)
 
         _state.value = CoachUiState(
             mode = snapshot.mode,
@@ -868,8 +1044,86 @@ class CoachViewModel(
                 "Coach has a target but no drawable screen rect; " +
                     AnalysisBridge.geometryDescription(frameTarget, frame, aspect, isFrontFacing),
             )
+            Trace.error(
+                Trace.AREA_COACH,
+                "target.unprojectable",
+                IllegalStateException("a target exists but no screen rect could be derived"),
+                AnalysisBridge.geometryDescription(frameTarget, frame, aspect, isFrontFacing),
+            )
         }
         return null
+    }
+
+    /**
+     * Writes a mode change, and reads a give-up out of the one transition that means it.
+     *
+     * WHY the ARMED -> GUIDING edge is the give-up signal: the controller latches a bounded attempt
+     * and, when it runs out of budget, replaces the caption with the hand-over instruction and stops
+     * lighting the ring for the rest of that target - which is exactly this edge, with no capture
+     * emitted. A drift out of alignment produces the same edge, which is why the line says what it
+     * observed rather than asserting a verdict, and why the caption line next to it confirms which
+     * of the two it was.
+     */
+    private fun logModeTransition(mode: CoachMode) {
+        val previous = lastPublishedMode
+        lastPublishedMode = mode
+        if (previous == mode) return
+        Trace.info(
+            Trace.AREA_COACH,
+            "mode.changed",
+            (previous?.name ?: "none") + "->" + mode.name +
+                " target=" + (if (controller.snapshot().targetFrame != null) "yes" else "no"),
+        )
+        if (previous == CoachMode.ARMED && mode != CoachMode.ARMED && !captureEmittedForTarget) {
+            Trace.warn(
+                Trace.AREA_COACH,
+                "autocapture.gaveup",
+                "left ARMED without capturing; the hand-over caption is on screen" +
+                    " (a drift out of alignment looks the same - see the instruction line)",
+            )
+        }
+    }
+
+    /** One line per target that moved enough to be worth drawing, so motion is not a log flood. */
+    private fun logShowTarget(rect: DetectRect) {
+        val previous = lastLoggedTarget
+        lastLoggedTarget = rect
+        if (previous != null &&
+            abs(previous.left - rect.left) < TARGET_LOG_STEP &&
+            abs(previous.top - rect.top) < TARGET_LOG_STEP &&
+            abs(previous.right - rect.right) < TARGET_LOG_STEP &&
+            abs(previous.bottom - rect.bottom) < TARGET_LOG_STEP
+        ) {
+            return
+        }
+        Trace.info(Trace.AREA_COACH, "command.show-target", "rect=" + describeRect(rect))
+    }
+
+    /** One line per visible zoom step the solver asks for; see [lastLoggedZoomCommand]. */
+    private fun logZoomCommand(ratio: Float) {
+        val previous = lastLoggedZoomCommand
+        if (previous >= 0f && abs(ratio - previous) < ZOOM_LOG_STEP) return
+        lastLoggedZoomCommand = ratio
+        Trace.info(Trace.AREA_COACH, "command.set-zoom", "ratio=" + formatRatio(ratio))
+    }
+
+    /** A rect as `0.10,0.20,0.40,0.50`, the four edges in normalised coordinates. */
+    private fun describeRect(rect: DetectRect): String = String.format(
+        Locale.ROOT,
+        "%.2f,%.2f,%.2f,%.2f",
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+    )
+
+    /** A ratio as two decimals, so two lines can be compared by eye. */
+    private fun formatRatio(ratio: Float): String = String.format(Locale.ROOT, "%.2f", ratio)
+
+    /** The bound lens's zoom range, or `unknown` when it cannot be read. */
+    private fun zoomRangeDescription(): String {
+        val range = session.zoomRange ?: return "unknown"
+        return formatRatio(range.start) + ".." + formatRatio(range.endInclusive)
     }
 
     /**
@@ -919,6 +1173,19 @@ class CoachViewModel(
 
         /** Log tag for the one failure this class cannot report to the UI. */
         const val TAG = "CoachViewModel"
+
+        /**
+         * How far a target must move before it is worth a trace line, in normalised units.
+         *
+         * The controller re-issues `ShowTarget` whenever the mapped rect changes, which on a moving
+         * subject is every frame. 2% of the frame is below what the overlay can visibly move, so
+         * nothing a reader would notice is suppressed - but a minute of tracking costs a handful of
+         * lines instead of 1800.
+         */
+        const val TARGET_LOG_STEP = 0.02f
+
+        /** The smallest zoom command worth a line; matches the camera session's own gate. */
+        const val ZOOM_LOG_STEP = 0.05f
 
         /**
          * How long a queued scan stays valid.

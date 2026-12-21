@@ -59,6 +59,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -94,6 +96,7 @@ import app.sightline.core_ui.theme.SightlineColors
 import app.sightline.core_ui.theme.SightlineTokens
 import app.sightline.core_ui.theme.Space
 import app.sightline.feature_camera.zoom.pinchToRatio
+import app.sightline.trace.Trace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -428,6 +431,11 @@ fun ViewfinderScreen(
             return@LaunchedEffect
         }
         phase = BindingPhase.Starting
+        Trace.info(
+            Trace.AREA_UI,
+            "viewfinder.bind",
+            "permission=granted retry=" + retryToken,
+        )
         session.start()
         if (session.isRunning) {
             phase = BindingPhase.Bound
@@ -435,6 +443,14 @@ fun ViewfinderScreen(
             // attempts back rather than inheriting a spent budget.
             retryAttempts = 0
         } else {
+            // The session did not reach running, so every control on the screen is disabled and
+            // the retry panel is drawn. This is the line that separates "the camera never bound"
+            // from "the camera bound and the UI did not notice".
+            Trace.warn(
+                Trace.AREA_UI,
+                "viewfinder.bind-failed",
+                "the session is not running; showing " + ViewfinderFailure.CameraUnavailable.name,
+            )
             failure = ViewfinderFailure.CameraUnavailable
             phase = BindingPhase.Failed
         }
@@ -459,6 +475,7 @@ fun ViewfinderScreen(
             // The use case can be unbound between the read and the write (host stopped, lens
             // switched). A flash that did not apply is not worth interrupting the user for.
             Log.w(TAG, "Could not apply flash mode $mode", throwable)
+            Trace.error(Trace.AREA_CAMERA, "flash.apply-failed", throwable, "mode=" + mode)
         }
     }
 
@@ -512,7 +529,23 @@ fun ViewfinderScreen(
      * holding still. Only the capture that actually started may report its own completion.
      */
     fun runCapture() {
-        if (capturing || !controlsEnabled) return
+        if (capturing || !controlsEnabled) {
+            // The shutter is drawn disabled in these states, so a press means the user found a way
+            // to hit it anyway (a fast double tap, a stale composition). Recording it is the
+            // difference between "the shutter is dead" and "the shutter was told to stand down".
+            Trace.warn(
+                Trace.AREA_UI,
+                "tap.disabled",
+                "shutter: capturing=" + capturing + " controlsEnabled=" + controlsEnabled +
+                    " state=" + state.javaClass.simpleName,
+            )
+            return
+        }
+        Trace.info(
+            Trace.AREA_UI,
+            "tap.shutter",
+            "aspect=" + (selectedAspect?.let(::shotAspectLabel) ?: "none"),
+        )
         capturing = true
         coach.beginCapture()
         // Read once, here, so the shape handed to the capture is the one the chip is showing at
@@ -524,6 +557,7 @@ fun ViewfinderScreen(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (throwable: Throwable) {
+                Trace.error(Trace.AREA_UI, "capture.error", throwable)
                 onCaptureError(throwable)
             } finally {
                 // Released when the capture has been written, which is what `onCapture`'s
@@ -684,12 +718,14 @@ fun ViewfinderScreen(
                 selectedAspect = selectedAspect,
                 enabled = controlsEnabled,
                 onToggleFlash = {
+                    Trace.info(Trace.AREA_UI, "tap.flash", "on=" + !flashEnabled)
                     flashEnabled = !flashEnabled
                     haptics.performHapticFeedback(
                         if (flashEnabled) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
                     )
                 },
                 onToggleGrid = {
+                    Trace.info(Trace.AREA_UI, "tap.grid", "on=" + !gridVisible)
                     gridVisible = !gridVisible
                     haptics.performHapticFeedback(
                         if (gridVisible) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
@@ -699,7 +735,14 @@ fun ViewfinderScreen(
                     val options = capabilities.shotAspects
                     if (options.size > 1) {
                         val index = options.indexOf(selectedAspect)
-                        selectedAspect = options[(index + 1) % options.size]
+                        val next = options[(index + 1) % options.size]
+                        Trace.info(
+                            Trace.AREA_UI,
+                            "tap.aspect",
+                            "from=" + (selectedAspect?.let(::shotAspectLabel) ?: "none") +
+                                " to=" + shotAspectLabel(next),
+                        )
+                        selectedAspect = next
                         haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                     }
                 },
@@ -758,7 +801,14 @@ fun ViewfinderScreen(
                                     offset.x <= target.right * size.width &&
                                     offset.y >= target.top * size.height &&
                                     offset.y <= target.bottom * size.height
-                                if (!inside) coach.exitGuidance()
+                                if (!inside) {
+                                    Trace.info(
+                                        Trace.AREA_UI,
+                                        "tap.preview",
+                                        "outside the target; leaving guidance",
+                                    )
+                                    coach.exitGuidance()
+                                }
                             }
                         }
                         // Pinch to zoom. Installed as its own detector so the tap above keeps
@@ -776,7 +826,14 @@ fun ViewfinderScreen(
                             // Commit: the final ratio is applied once more so the lens is left
                             // exactly where the gesture ended, even if an intermediate step was
                             // dropped while the main thread was busy.
-                            onZoomEnd = { ratio -> applyUserZoom(ratio) },
+                            onZoomEnd = { ratio ->
+                                Trace.info(
+                                    Trace.AREA_UI,
+                                    "pinch.end",
+                                    "ratio=" + String.format(java.util.Locale.ROOT, "%.2f", ratio),
+                                )
+                                applyUserZoom(ratio)
+                            },
                         ),
                 ) {
                     PreviewLayer(previewView = previewView, modifier = Modifier.fillMaxSize())
@@ -813,6 +870,7 @@ fun ViewfinderScreen(
                     // A tap on the sparkle always means "scan". Leaving guidance is the tap on the
                     // picture and the Photo label; making the sparkle cancel meant that after any
                     // scan or capture it dropped the box and a third tap was needed to scan again.
+                    Trace.info(Trace.AREA_UI, "tap.scan", "control=sparkle")
                     coach.scan()
                     haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                 },
@@ -828,6 +886,11 @@ fun ViewfinderScreen(
                     zoom = zoom,
                     enabled = controlsEnabled,
                     onSelect = { stop ->
+                        Trace.info(
+                            Trace.AREA_UI,
+                            "tap.zoom-chip",
+                            "ratio=" + String.format(java.util.Locale.ROOT, "%.2f", stop),
+                        )
                         applyUserZoom(stop)
                         haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                     },
@@ -847,6 +910,17 @@ fun ViewfinderScreen(
                 onShutter = { runCapture() },
                 onFlipLens = {
                     if (!flipInFlight) {
+                        Trace.info(
+                            Trace.AREA_UI,
+                            "tap.flip",
+                            "from=" + if (
+                                session.activeLensFacing == CameraSelector.LENS_FACING_FRONT
+                            ) {
+                                "front"
+                            } else {
+                                "back"
+                            },
+                        )
                         flipInFlight = true
                         scope.launch {
                             // The result decides everything. switchLens() leaves the session fully
@@ -860,8 +934,14 @@ fun ViewfinderScreen(
                             when (lensFlipOutcome(switched, activeIsFront)) {
                                 // Nothing to record on success: the bridge derives the facing
                                 // from the session, which is the only party that knows.
-                                is LensFlip.Switched ->
+                                is LensFlip.Switched -> {
+                                    Trace.info(
+                                        Trace.AREA_UI,
+                                        "flip.done",
+                                        "switched=" + switched + " activeIsFront=" + activeIsFront,
+                                    )
                                     haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                }
 
                                 // The session restored the lens that was bound and left itself
                                 // stopped, so the screen shows the retry panel instead of a live
@@ -870,6 +950,12 @@ fun ViewfinderScreen(
                                 // may be using it" is the wrong sentence for a lens that would
                                 // not bind while the user was looking through the other one.
                                 LensFlip.Failed -> {
+                                    Trace.warn(
+                                        Trace.AREA_UI,
+                                        "flip.failed",
+                                        "switched=" + switched + " activeIsFront=" + activeIsFront +
+                                            "; the screen shows the retry panel",
+                                    )
                                     failure = ViewfinderFailure.LensSwitchFailed
                                     phase = BindingPhase.Failed
                                 }
@@ -888,6 +974,14 @@ fun ViewfinderScreen(
                 enabled = controlsEnabled,
                 scanEnabled = scanReady,
                 onPhoto = {
+                    Trace.info(
+                        Trace.AREA_UI,
+                        "tap.mode",
+                        "photo action=" +
+                            stripActionLabel(
+                                stripActionOf(StripSelection.Photo, drawn.mode, scanReady),
+                            ),
+                    )
                     // Photo always means "no guidance", in every mode. See [stripActionOf]: the
                     // old handler was `if (guidanceActive) exitGuidance()`, and `guidanceActive`
                     // excludes WATCHING - the state after every scan and every capture - so the
@@ -899,6 +993,14 @@ fun ViewfinderScreen(
                     haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                 },
                 onScan = {
+                    Trace.info(
+                        Trace.AREA_UI,
+                        "tap.mode",
+                        "scan action=" +
+                            stripActionLabel(
+                                stripActionOf(StripSelection.Scan, drawn.mode, scanReady),
+                            ),
+                    )
                     when (stripActionOf(StripSelection.Scan, drawn.mode, scanReady)) {
                         StripAction.Scan -> {
                             coach.scan()
@@ -927,6 +1029,11 @@ fun ViewfinderScreen(
                     .align(Alignment.Center)
                     .padding(horizontal = Space.xl),
                 onRetry = {
+                    Trace.info(
+                        Trace.AREA_UI,
+                        "tap.retry",
+                        "attempt=" + (retryAttempts + 1) + " failure=" + failure.name,
+                    )
                     // Counted BEFORE the effect re-runs, so the panel's own copy and the retry
                     // budget cannot disagree: at [MaxCameraRetries] the button is not drawn at all.
                     retryAttempts += 1
@@ -1017,6 +1124,56 @@ private class ZoomGestureFlag {
  * @param onZoom invoked with each new ratio the gesture asks for.
  * @param onZoomEnd invoked once with the final ratio when the last finger lifts.
  */
+/**
+ * Records a tap on a control that cannot act, and changes nothing else.
+ *
+ * WHY this exists: a disabled control is invisible in every other log. The user reports "I tapped
+ * it and nothing happened", and there is no way to tell a control that was refused from one that
+ * was never touched - which is the single most expensive ambiguity in a debugging loop that costs a
+ * day per round trip. A tap on a disabled control is therefore a bug signal, not noise, and it is
+ * logged at WARN so it stands out in the report.
+ *
+ * The observer runs on the Initial pass, which is delivered parent-first: the control's own pointer
+ * detector runs afterwards on the Main pass and consumes the gesture, but by then the press has
+ * already been recorded. Nothing is consumed here, so a disabled control behaves exactly as before.
+ *
+ * @param label the control's name as a person would say it, e.g. `shutter`.
+ * @param enabled the same value the control was drawn with.
+ */
+/**
+ * A [StripAction] as one word for the trace.
+ *
+ * WHY not `javaClass.simpleName`: [StripAction] is a sealed interface of objects, and a report that
+ * depends on the JVM's generated class name breaks the day one of them becomes a data class. The
+ * `when` is exhaustive, so adding a fourth action is a compile error here rather than a silent
+ * `StripAction$1` in the report.
+ */
+private fun stripActionLabel(action: StripAction): String = when (action) {
+    StripAction.ExitGuidance -> "exit-guidance"
+    StripAction.Scan -> "scan"
+    StripAction.Noop -> "noop"
+}
+
+private fun Modifier.recordDisabledTap(label: String, enabled: Boolean): Modifier =
+    if (enabled) {
+        this
+    } else {
+        this.pointerInput(label) {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    if (event.type == PointerEventType.Press) {
+                        Trace.warn(
+                            Trace.AREA_UI,
+                            "tap.disabled",
+                            label + ": the control cannot act in this state",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
 private fun Modifier.zoomPinch(
     rangeState: State<ClosedFloatingPointRange<Float>?>,
     ratioState: State<Float>,
@@ -1121,6 +1278,7 @@ private fun ZoomStops(
                 label = zoomLabel(stop),
                 selected = zoom.isActive(stop),
                 onClick = { onSelect(stop) },
+                modifier = Modifier.recordDisabledTap("zoom-chip", enabled),
                 enabled = enabled,
             )
         }
@@ -1183,6 +1341,7 @@ private fun TopBar(
                 ChromeIconButton(
                     description = aspect.description,
                     onClick = onCycleAspect,
+                    modifier = Modifier.recordDisabledTap("aspect", enabled),
                     enabled = enabled,
                     // The accent means "you changed this": the default shape is drawn plain, a
                     // deliberate choice is tinted. That is the one piece of state the old chip could
@@ -1198,6 +1357,7 @@ private fun TopBar(
                 ChromeIconButton(
                     description = if (flashEnabled) "Turn flash off" else "Turn flash on",
                     onClick = onToggleFlash,
+                    modifier = Modifier.recordDisabledTap("flash", enabled),
                     enabled = enabled,
                     active = flashEnabled,
                 ) { tint ->
@@ -1212,6 +1372,7 @@ private fun TopBar(
             ChromeIconButton(
                 description = GridDescription,
                 onClick = onToggleGrid,
+                modifier = Modifier.recordDisabledTap("grid", enabled),
                 enabled = enabled,
                 active = gridVisible,
             ) { tint ->
@@ -1227,6 +1388,7 @@ private fun TopBar(
                 ChromeIconButton(
                     description = ProControlsDescription,
                     onClick = onOpenProControls,
+                    modifier = Modifier.recordDisabledTap("pro-controls", enabled),
                     enabled = enabled,
                 ) { tint ->
                     SightlineIcons.Develop(tint = tint)
@@ -1314,6 +1476,7 @@ private fun HintBand(
         ChromeIconButton(
             description = if (scanEnabled) ScanDescription else ScanUnavailableDescription,
             onClick = onScan,
+            modifier = Modifier.recordDisabledTap("scan", scanEnabled),
             enabled = scanEnabled,
             active = guidanceActive,
         ) { tint ->
@@ -1363,7 +1526,9 @@ private fun ShutterRow(
             // Tagged on the Shutter itself rather than on a wrapper: the click and the disabled
             // state are semantics of this node, so a test can both assert readiness and press it
             // through one tag. A wrapping Box would carry the tag but none of the actions.
-            modifier = Modifier.testTag(SightlineTestTags.SHUTTER),
+            modifier = Modifier
+                .testTag(SightlineTestTags.SHUTTER)
+                .recordDisabledTap("shutter", shutterEnabled),
             enabled = shutterEnabled,
             aligned = armed,
         )
@@ -1373,6 +1538,7 @@ private fun ShutterRow(
                 ChromeIconButton(
                     description = FlipLensDescription,
                     onClick = onFlipLens,
+                    modifier = Modifier.recordDisabledTap("flip", flipEnabled),
                     enabled = flipEnabled,
                 ) { tint ->
                     SightlineIcons.Flip(tint = tint)
@@ -1462,6 +1628,12 @@ private fun rememberThumbnail(uri: Uri): ImageBitmap? {
                 throw cancellation
             } catch (throwable: Throwable) {
                 Log.w(TAG, "Could not decode the library thumbnail for $uri", throwable)
+                // The file NAME only: a trace must never carry a user's file path.
+                Trace.warn(
+                    Trace.AREA_UI,
+                    "thumbnail.failed",
+                    throwable.javaClass.name + ": could not decode " + uri.lastPathSegment,
+                )
                 null
             }
         }
@@ -1545,6 +1717,7 @@ private fun ModeStrip(
         ModeLabel(
             label = PhotoModeDescription,
             selected = selection == StripSelection.Photo,
+            modifier = Modifier.recordDisabledTap("mode-photo", enabled),
             enabled = enabled,
             onClick = onPhoto,
         )
@@ -1552,6 +1725,7 @@ private fun ModeStrip(
         ModeLabel(
             label = ScanModeDescription,
             selected = selection == StripSelection.Scan,
+            modifier = Modifier.recordDisabledTap("mode-scan", enabled && scanEnabled),
             enabled = enabled && scanEnabled,
             onClick = onScan,
         )

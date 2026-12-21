@@ -46,6 +46,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import app.sightline.trace.Trace
 import app.sightline.core_ui.theme.MinTouchTarget
 import app.sightline.core_ui.theme.Radius
 import app.sightline.core_ui.theme.SightlineColors
@@ -159,9 +160,15 @@ class CameraPermissionState internal constructor(
         val launch = launchRequest
         if (launch == null) {
             // Nothing was shown, so nothing is recorded; the caller asks again once it can.
+            Trace.warn(
+                Trace.AREA_UI,
+                "permission.request-dropped",
+                "the launcher is not registered yet, so no dialog was shown",
+            )
             refresh()
             return
         }
+        Trace.info(Trace.AREA_UI, "permission.requested")
         requestedOnce.value = true
         launch()
     }
@@ -182,6 +189,15 @@ class CameraPermissionState internal constructor(
         }
         val opened = runCatching { context.startActivity(intent) }.isSuccess
         settingsLaunchFailed = !opened
+        if (!opened) {
+            // A device whose Settings app is stripped: the escape hatch is gone, and only the trace
+            // can say so. The user sees a panel that offers a button that does nothing.
+            Trace.warn(
+                Trace.AREA_UI,
+                "permission.settings-unavailable",
+                "no activity handled ACTION_APPLICATION_DETAILS_SETTINGS",
+            )
+        }
     }
 
     /** Re-reads the permission and the system's willingness to ask again. */
@@ -228,6 +244,13 @@ class CameraPermissionState internal constructor(
 
     /** Called by the launcher callback with the user's answer. */
     internal fun onPermissionResult(granted: Boolean) {
+        // The answer to the dialog is the first thing a developer asks about a camera that will not
+        // start, and it is not visible anywhere else in the app.
+        Trace.info(
+            Trace.AREA_UI,
+            "permission.result",
+            "granted=" + granted,
+        )
         requestedOnce.value = true
         if (granted) {
             isGranted = true
@@ -237,6 +260,11 @@ class CameraPermissionState internal constructor(
             return
         }
         refresh()
+        Trace.warn(
+            Trace.AREA_UI,
+            "permission.denied",
+            "refusable=" + isDeniedOnce + " permanent=" + isPermanentlyDenied,
+        )
     }
 }
 

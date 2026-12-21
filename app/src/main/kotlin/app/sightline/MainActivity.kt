@@ -14,9 +14,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import app.sightline.camera.probe.CameraProbe
@@ -26,6 +28,10 @@ import app.sightline.selftest.SELF_TEST_INTENT_ACTION
 import app.sightline.selftest.SELF_TEST_INTENT_EXTRA
 import app.sightline.selftest.SELF_TEST_TAG
 import app.sightline.selftest.SelfTestEntryPoint
+import app.sightline.selftest.SelfTestSession
+import app.sightline.selftest.SessionReportEntryPoint
+import app.sightline.trace.Trace
+import app.sightline.trace.TraceExport
 import app.sightline.selftest.SelfTestRunner
 import app.sightline.selftest.SelfTestScreen
 import java.io.File
@@ -72,6 +78,25 @@ class MainActivity : ComponentActivity() {
             SightlineTheme {
                 SightlineRoot()
             }
+        }
+    }
+
+    /**
+     * Appends whatever the trace holds to a file in app storage when the app leaves the foreground.
+     *
+     * WHY here and not on a timer: the interesting failure is often "it went wrong and then the app
+     * was closed", and a flush on the way out is the one moment that is guaranteed to happen. It is
+     * an append of the events since the last flush, so it costs the new lines and not the buffer.
+     *
+     * Never on the main thread: the write is small but it is still disk I/O, and a stalled write
+     * during a stop is a visible jank on a device that is already struggling. A failure is absorbed
+     * by the recorder and reported through its own counter.
+     */
+    override fun onStop() {
+        super.onStop()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val directory = File(filesDir, TraceExport.REPORT_DIRECTORY)
+            Trace.flushTo(File(directory, "live-trace.txt"))
         }
     }
 
@@ -207,6 +232,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun SightlineRoot() {
     var selfTestOpen by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     Box(modifier = Modifier.fillMaxSize()) {
         if (BuildConfig.DEBUG && selfTestOpen) {
             SelfTestScreen(onClose = { selfTestOpen = false })
@@ -218,6 +245,21 @@ private fun SightlineRoot() {
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(start = 12.dp, top = 48.dp),
+                )
+                // The cheap debug-only export: one tap from the live camera, which is where the
+                // thing being reported just happened. See SessionReportEntryPoint.
+                SessionReportEntryPoint(
+                    onShare = {
+                        scope.launch {
+                            TraceExport.share(
+                                context = context,
+                                selfTestText = SelfTestSession.text(),
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 12.dp, top = 48.dp),
                 )
             }
         }

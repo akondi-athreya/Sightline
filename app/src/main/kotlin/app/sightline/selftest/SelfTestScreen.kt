@@ -40,6 +40,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.LifecycleOwner
+import app.sightline.trace.Trace
+import app.sightline.trace.TraceExport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -57,6 +59,19 @@ private val PreviewSurfaceSize = 1.dp
 
 /** The chip's label. Deliberately plain: this is a diagnostic, not a feature. */
 private const val ENTRY_LABEL = "Self-test"
+
+/** The session-report chip's label, drawn beside the self-test chip in debug builds. */
+private const val SESSION_ENTRY_LABEL = "Send report"
+
+/**
+ * What the user is told after tapping "Save session report".
+ *
+ * Phrased as an instruction, not a status: the point of the button is that the file leaves the
+ * phone, and a user who is told "report written" will not necessarily send it.
+ */
+private const val SHARE_HINT =
+    "A file with this phone's details, the last self-test and everything the app did this " +
+        "session is ready. Pick WhatsApp or your mail app in the next screen to send it."
 
 /** The content description for the chip, so a screen reader says what it opens. */
 private const val ENTRY_DESCRIPTION = "Open the on-device self-test"
@@ -97,6 +112,7 @@ fun SelfTestScreen(
 
     var results by remember { mutableStateOf<List<SelfTestCheckResult>>(emptyList()) }
     var running by remember { mutableStateOf(false) }
+    var sharing by remember { mutableStateOf(false) }
     var summary by remember { mutableStateOf("") }
     var message by remember { mutableStateOf<String?>(null) }
 
@@ -127,6 +143,7 @@ fun SelfTestScreen(
                 } catch (cancellation: CancellationException) {
                     throw cancellation
                 } catch (error: Throwable) {
+                    Trace.error(Trace.AREA_SELFTEST, "run.failed", error)
                     message = "The run could not finish: " + error.javaClass.simpleName
                 } finally {
                     running = false
@@ -149,6 +166,30 @@ fun SelfTestScreen(
                 Text(if (running) "Running..." else "Run self-test")
             }
             Spacer(Modifier.width(12.dp))
+            // The one-tap export. Deliberately next to the run button and not behind a menu: the
+            // person using this is being talked through it over the phone, and "tap the second
+            // button, then pick WhatsApp" is a sentence that survives being read aloud.
+            Button(
+                onClick = {
+                    sharing = true
+                    scope.launch {
+                        val shared = TraceExport.share(
+                            context = context,
+                            selfTestText = SelfTestSession.text(),
+                        )
+                        message = if (shared) {
+                            SHARE_HINT
+                        } else {
+                            "The report could not be shared. Try again, or use Copy summary."
+                        }
+                        sharing = false
+                    }
+                },
+                enabled = !sharing,
+            ) {
+                Text(if (sharing) "Preparing..." else "Save session report")
+            }
+            Spacer(Modifier.width(12.dp))
             TextButton(onClick = onClose) {
                 Text("Back")
             }
@@ -158,6 +199,12 @@ fun SelfTestScreen(
         Text(
             text = "Runs every feature on this phone and writes a report you can send back. " +
                 "It takes the camera while it runs, and it saves one test photo to the gallery.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "Save session report sends what the app did since it was opened, with the " +
+                "phone's details and the last self-test if one has run. Nothing else is included.",
             style = MaterialTheme.typography.bodySmall,
         )
 
@@ -234,12 +281,47 @@ fun SelfTestEntryPoint(
         modifier = modifier
             .clip(RoundedCornerShape(percent = 50))
             .background(Color.Black.copy(alpha = 0.45f))
-            .clickable(onClick = onOpen)
+            .clickable {
+                Trace.info(Trace.AREA_UI, "tap.selftest-entry")
+                onOpen()
+            }
             .padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = ENTRY_LABEL,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White.copy(alpha = 0.9f),
+        )
+    }
+}
+
+/**
+ * The debug-build chip that exports the session report from the camera screen.
+ *
+ * WHY it exists beside the self-test chip: the case this serves is "the camera did something wrong
+ * just now", and making the user leave the camera for the self-test screen to send the report is
+ * one more step in a flow that already asks a non-technical person to do something unusual. It is
+ * the same call the screen's own button makes, so the two cannot disagree.
+ *
+ * @param onShare invoked on tap. The caller owns the coroutine and the feedback.
+ * @param modifier applied to the chip.
+ */
+@Composable
+fun SessionReportEntryPoint(
+    onShare: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(percent = 50))
+            .background(Color.Black.copy(alpha = 0.45f))
+            .clickable(onClick = onShare)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = SESSION_ENTRY_LABEL,
             style = MaterialTheme.typography.labelSmall,
             color = Color.White.copy(alpha = 0.9f),
         )
