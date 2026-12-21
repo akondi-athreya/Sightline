@@ -787,7 +787,7 @@ class CoachViewModel(
             Trace.info(
                 Trace.AREA_COACH,
                 "scan.produced",
-                "rect=" + describeRect(shown) + " mode=" + controller.mode.name,
+                "rect=" + describeRect(shown.rect) + " mode=" + controller.mode.name,
             )
         }
     }
