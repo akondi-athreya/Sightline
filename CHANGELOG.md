@@ -4,6 +4,33 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.4 — 2026-12-21
+
+The build that tells me what happened.
+
+**Added**
+- **Session recorder.** Every camera event, every coach decision, every tap — including taps
+  on disabled controls, which are a bug signal — plus every error, with timestamps.
+  136 call sites across the camera, coach and UI.
+- **"Save session report"** on the self-test screen: one file with the device header, the
+  self-test results and the trace, opened straight into the share sheet. No more describing.
+- 2000-line ring buffer, oldest dropped first: a session's last minutes explain a bug, not
+  its first minutes.
+- The camera, its bind, lens switches, zoom applied vs requested, captures with file size and
+  gallery outcome, and every failure with its exception class.
+
+**Fixed**
+- The self-test bound the camera off the main thread and failed with
+  `IllegalStateException: Not in application's main thread`, taking nine checks with it.
+- `CaptureController` returned a value where it had to return early, widening the use case's
+  inferred type and breaking the capture call.
+- `CameraPermissionState` set both refusal flags at once, contradicting its own contract.
+
+**Known gaps**
+- The editor's preview still shows the bitmap with a notice; the GL surface is not wired to
+  the new pass factory yet.
+- The saved photo is still the original.
+
 ## 0.9.2 — 2026-12-21
 
 The build you can test yourself, and the first one where the editor can actually render.
