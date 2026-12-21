@@ -387,7 +387,7 @@ class StandardPassFactory(
                 StandardPipeline.UniformNames.INPUT -> Unit // Bound by the graph, per frame.
                 StandardPipeline.UniformNames.CURVE -> resources.add(identityCurveRamp(unit))
                 StandardPipeline.UniformNames.OVERLAY -> resources.add(transparentOverlay(unit))
-                StandardPasses.UniformNames.LUT -> resources.add(identityLutAtlas(unit))
+                StandardPipeline.UniformNames.LUT -> resources.add(identityLutAtlas(unit))
                 else -> throw IllegalStateException(
                     "Pass '${spec.passName}' binds '$name', which no resource here can satisfy. " +
                         "validate() should have rejected this plan."
@@ -446,7 +446,7 @@ class StandardPassFactory(
          */
         val ALLOWED_SAMPLERS: Set<String> = setOf(
             StandardPipeline.UniformNames.INPUT,
-            StandardPasses.UniformNames.LUT,
+            StandardPipeline.UniformNames.LUT,
             StandardPipeline.UniformNames.CURVE,
             StandardPipeline.UniformNames.OVERLAY
         )
@@ -460,7 +460,7 @@ class StandardPassFactory(
         val RESOURCE_OWNER: Map<String, String> = mapOf(
             StandardPipeline.UniformNames.CURVE to StandardPipeline.NAME_CURVES,
             StandardPipeline.UniformNames.OVERLAY to StandardPipeline.NAME_OVERLAY,
-            StandardPasses.UniformNames.LUT to StandardPipeline.NAME_LUT
+            StandardPipeline.UniformNames.LUT to StandardPipeline.NAME_LUT
         )
 
         /** Texture unit for the curve ramp. Unit 0 is the pass input, so resources start at 1. */
