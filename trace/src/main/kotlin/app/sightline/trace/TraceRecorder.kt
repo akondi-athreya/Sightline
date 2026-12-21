@@ -194,13 +194,14 @@ class TraceRecorder(
      * mount, a parent that is a regular file - returns 0 and increments [failureCount]; it does not
      * throw, because this is called from a UI action that must not crash.
      *
-     * @return the number of lines appended; 0 when there was nothing new or the write failed.
+     * @return true when the file was written; false when there was nothing new or the write
+     *   failed. The caller (the report exporter) only needs to know whether it may proceed.
      */
     @Synchronized
     fun flushTo(file: File): Boolean = absorb(false) {
         val pending = buffer.size - flushedEvents
         if (pending <= 0) {
-            return@absorb 0
+            return@absorb false
         }
         val parent = file.parentFile
         if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.exists()) {
@@ -212,7 +213,7 @@ class TraceRecorder(
         }
         file.appendText(builder.toString(), StandardCharsets.UTF_8)
         flushedEvents = buffer.size
-        pending
+        true
     }
 
     /**
