@@ -95,3 +95,67 @@ internal fun subjectOfSize(at: DetectRect, height: Float): DetectRect = DetectRe
     right = at.cx + height * 0.75f / 2f,
     bottom = at.cy + height / 2f,
 )
+
+/**
+ * The subject box that puts the recommended frame at the viewfinder's centre:
+ * the pose the coach is asking the user to walk the phone to.
+ *
+ * ## WHY this exists
+ *
+ * The frame is a CROP OF THE LIVE VIEW and it rides the scene:
+ *
+ * ```
+ * frameCentre = targetCentre + (subjectCentre - anchorCentre)
+ * ```
+ *
+ * where `anchorCentre` is the subject's centre on the first frame after
+ * `scan()` - i.e. [anchor], the scene the crop was chosen from. Alignment is
+ * `|frameCentre - 0.5| <= 0.07` on both axes, and nothing else: not the
+ * subject's size, and not whether the subject is inside the frame.
+ *
+ * So a test that wants to reach `ARMED` cannot feed the target back in as the
+ * subject any more. That trick belonged to the old contract, where a subject
+ * exactly equal to the box was by construction aligned; under this contract a
+ * subject equal to its own anchor holds the frame exactly where the scan put
+ * it, which is wherever the scorer's crop happened to sit - for the fixtures in
+ * this package, low and to the right of centre. The frame then never moves, so
+ * `ARMED` is unreachable and any assertion about it is dead.
+ *
+ * The move the product asks for is a pan or a tilt, so the fixture is a
+ * TRANSLATION of the anchor: same size (a pan does not change how much of the
+ * frame the subject covers), placed so that the frame lands on the centre.
+ *
+ * @param target the committed target, in frame space, from [scannedTarget].
+ * @param anchor the subject box on the first frame after the scan.
+ * @return [anchor] translated by `0.5 - target.centre` on each axis.
+ */
+internal fun walkedToCentre(target: DetectRect, anchor: DetectRect): DetectRect {
+    val dx = 0.5f - target.cx
+    val dy = 0.5f - target.cy
+    return DetectRect(
+        left = anchor.left + dx,
+        top = anchor.top + dy,
+        right = anchor.right + dx,
+        bottom = anchor.bottom + dy,
+    )
+}
+
+/**
+ * Feeds the scene the target was chosen on, so the solver learns the anchor that
+ * the recommended frame's position is measured from.
+ *
+ * WHY a test has to do this before walking anywhere: [CoachController.scan]
+ * resets the solver, and the solver learns its anchor from the FIRST frame after
+ * that reset - "the scene the target was chosen from", one frame later. The
+ * frame's position is `targetCentre + (subjectCentre - anchorCentre)`, so a test
+ * that feeds the walked pose first makes THAT pose the anchor: the frame then
+ * sits wherever the crop was chosen and never reaches the centre. The scene is
+ * unreachable by construction and every assertion about ARMED is dead.
+ *
+ * @param subject the subject box the scan was taken on, in frame space.
+ * @param timestampMs a timestamp later than the scan frame's, distinct from
+ *   every later frame's (the controller ignores a repeated timestamp).
+ */
+internal fun CoachController.anchorOnScanScene(subject: DetectRect, timestampMs: Long) {
+    onFrame(frameAt(timestampMs), subject)
+}

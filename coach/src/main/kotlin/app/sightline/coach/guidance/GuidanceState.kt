@@ -13,8 +13,12 @@ package app.sightline.coach.guidance
  *   May be degenerate (zero area), non-finite or out of range when the detector
  *   loses the subject; the solver rejects such a frame before it is used for
  *   any measurement. See [NormRect.isValid].
- * @property target the box the subject should occupy. Same coordinate space,
- *   and validated exactly like [subject]: a target the solver cannot measure
+ * @property target the recommended frame: the crop of the live view the scorer
+ *   judged aesthetic, in the coordinates of the frame the scan was taken on.
+ *   It is NOT a box the subject has to fill or fit inside - the frame is a
+ *   region of the scene, it rides the scene as the subject moves, and the user's
+ *   job is to walk it to the viewfinder's centre. Same coordinate space as
+ *   [subject], and validated exactly like it: a target the solver cannot measure
  *   against is rejected rather than divided by.
  * @property rollDegrees camera roll from the horizon in degrees; negative and
  *   positive both mean tilted. Must be finite.
@@ -60,22 +64,33 @@ data class GuidanceFrame(
  * are worse than one instruction that is 250 ms old.
  *
  * Because the numbers describe the SMOOTHED subject rather than the raw
- * detector output, a caller that reads [deltaCx] and [scaleRatio] sees the same
- * damped numbers the decision used.
+ * detector output, a caller that reads [deltaCx] sees the same damped numbers
+ * the decision used.
  *
  * @property verb the single instruction to show. Always the value that passed
  *   the stability gates, never the raw per-frame decision.
  * @property smoothedSubject the subject box the measurements here were
  *   computed from. For a [GuidanceVerb.SUBJECT_LOST] frame it is a placeholder
  *   rectangle, not a detection: the solver does not know where the subject is.
- * @property deltaCx `target.cx - smoothedSubject.cx`. Positive means the
- *   subject sits LEFT of where it should be. Guaranteed finite.
- * @property deltaCy `target.cy - smoothedSubject.cy`. Positive means the
- *   subject sits ABOVE where it should be. Guaranteed finite.
- * @property scaleRatio `target.height / smoothedSubject.height`. Greater than
- *   1 means the subject is smaller than the target box, i.e. it needs to be
- *   bigger in frame. Set to `1.0` (neutral) for a frame with no usable
- *   measurement, where no honest ratio exists. Guaranteed finite.
+ * @property deltaCx `0.5 - frameCx`, where
+ *   `frameCx = target.cx + (smoothedSubject.cx - anchor.cx)` and `anchor` is the
+ *   subject on the first frame after the last reset. In words: how far the
+ *   recommended frame still has to travel, in the viewfinder, to reach the
+ *   centre. Positive means the frame sits LEFT of centre and the scene must
+ *   travel right. Guaranteed finite.
+ * @property deltaCy `0.5 - frameCy`, the same measurement on the vertical axis.
+ *   Positive means the frame sits ABOVE the centre and the scene must travel
+ *   down. Guaranteed finite.
+ * @property scaleRatio the zoom that REALISES the frame as the saved photograph:
+ *   `1 / max(target.width, target.height)`, i.e. the smallest magnification that
+ *   keeps the whole recommended frame inside the picture, with the margin on the
+ *   shorter axis cropped away afterwards. A lens ratio `r` shows `1 / r` of the
+ *   viewfinder, which is why the two are inverses. It is a property of the FRAME,
+ *   not of the subject: it does not say the subject is the wrong size, and no
+ *   verb is ever derived from it - the controller issues it once, on the edge
+ *   into `ARMED`, because only the controller knows the lens range to clamp it
+ *   into. Never below `1.0`; set to the neutral `1.0` when no lens is available
+ *   to realise the frame or no honest measurement exists. Guaranteed finite.
  * @property isAligned true exactly when [verb] is [GuidanceVerb.ALIGNED].
  * @property changedThisFrame true when [verb] differs from the verb emitted on
  *   the previous call (and true on the very first call after construction or

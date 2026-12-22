@@ -42,13 +42,25 @@ import org.junit.Test
  * ## What is proved here, in order
  *
  * 1. The recorded pair is impossible, so the diagnosis is not a guess.
- * 2. The scorer now never offers that pair: the target it chooses for the traced subject
- *    contains the subject, and so does every other candidate it offers.
- * 3. A clipped subject is told to STEP BACK rather than to zoom, in either direction.
- * 4. The traced scene, once the user does what the coach says, reaches `ARMED` and fires exactly
- *    one `Capture` - the end-to-end proof that the loop is reachable.
- * 5. No scene in the battery produces a target its subject cannot occupy, and a subject that is
+ * 2. The scorer now never offers that pair: every frame it offers is a crop of the preview with
+ *    the subject's CENTRE inside it, which is the invariant the redesigned product is built on.
+ *    A frame smaller than its subject is allowed - that is the subject framed as a sub-region of
+ *    itself - so containment of the whole subject is explicitly NOT the test.
+ * 3. A clipped subject is never zoomed, in either direction, and never told to change distance.
+ * 4. The traced scene, once the user pans the phone so the recommended frame reaches the
+ *    viewfinder centre, reaches `ARMED`, is realised by exactly one zoom and fires exactly one
+ *    `Capture` - the end-to-end proof that the loop is reachable.
+ * 5. No scene in the battery produces a frame its subject is not in, and a subject that is
  *    not in the frame at all produces no target rather than an impossible one.
+ *
+ * ## Why this file changed
+ *
+ * It was written against the OLD contract, in which a frame had to CONTAIN the subject and a
+ * clipped subject was answered with `STEP_BACK`. Both rules are gone: the frame is a crop of the
+ * live view, slid - never grown - so that the subject's centre is inside it, and `STEP_BACK` is
+ * not reachable at all because the user is routinely against a wall or on a cliff edge when it
+ * would be given. The tests below keep their subject ("this scene must be reachable") and state
+ * the rule that now makes it true.
  */
 class ReachableTargetTest {
 
@@ -93,18 +105,6 @@ class ReachableTargetTest {
         viewAspect = 3f / 4f,
     )
 
-    /** The subject box that fills [fraction] of [target]'s height, centred on it, 3:4 like a person. */
-    private fun subjectInside(target: DetectRect, fraction: Float): DetectRect {
-        val height = target.height * fraction
-        val width = height * SUBJECT_WIDTH_TO_HEIGHT
-        return DetectRect(
-            left = target.cx - width / 2f,
-            top = target.cy - height / 2f,
-            right = target.cx + width / 2f,
-            bottom = target.cy + height / 2f,
-        )
-    }
-
     // ---- 1. the diagnosis ----------------------------------------------------------------
 
     /**
@@ -135,14 +135,25 @@ class ReachableTargetTest {
     // ---- 2. the invariant ----------------------------------------------------------------
 
     /**
-     * The traced scene now yields a target the subject can occupy - or no target at all.
+     * The traced scene now yields a frame the subject is IN - or no frame at all.
      *
-     * Either answer is honest; the impossible one is not. The containment is asserted with the
-     * scorer's own tolerance ([FrameScorer.CONTAINMENT_TOLERANCE]), which is what lets a subject
-     * pinned to a frame edge be contained by a crop that stops at that edge.
+     * WHAT IT PROVES NOW: every candidate the scorer offers is (a) a crop of the preview, and
+     * (b) positioned so that the subject's CENTRE is inside it, judged with the scorer's own
+     * [FrameScorer.CONTAINMENT_TOLERANCE].
+     *
+     * WHY THE OLD PREMISE WAS WRONG: this used to require that the frame contain the WHOLE of the
+     * subject. That is not the product's rule, and it forbids exactly the crop the product wants:
+     * a subject larger than any good frame is the normal case for a person filling the
+     * viewfinder, and the right answer is their face or their upper body - a sub-region of the
+     * subject. What has to be true is that the frame is somewhere the subject is, because the
+     * guidance solver then walks that point to the middle of the viewfinder.
+     *
+     * BUG IT WOULD CATCH: a scorer that grows a crop to swallow the subject (the shipped build's
+     * behaviour, and the source of the impossible target), one that offers a crop the subject is
+     * not in at all, and one that offers a crop hanging outside the preview.
      */
     @Test
-    fun theTracedSceneNeverOffersATargetItsSubjectCannotOccupy() {
+    fun theTracedSceneNeverOffersAFrameItsSubjectIsNotIn() {
         val scene = tracedScene()
         val subject = requireNotNull(FrameScorer.framedScene(scene).subjectBounds) {
             "the traced scene must have a subject"
@@ -155,28 +166,38 @@ class ReachableTargetTest {
         )
         val chosen = requireNotNull(frame)
         assertTrue(
-            "the chosen target ${chosen.winnerCrop} must contain the subject $subject",
-            FrameScorer.containsSubject(chosen.winnerCrop, subject),
+            "the chosen frame ${chosen.winnerCrop} must have the subject's centre ${subject.cx}," +
+                "${subject.cy} inside it",
+            FrameScorer.containsPoint(chosen.winnerCrop, subject.cx, subject.cy),
         )
         for (candidate in chosen.candidates) {
             assertTrue(
                 "candidate ${candidate.candidate.aspect.label} ${candidate.candidate.strategy} " +
-                    "at ${candidate.crop} was offered but cannot hold the subject $subject",
-                FrameScorer.containsSubject(candidate.crop, subject),
+                    "at ${candidate.crop} was offered but the subject's centre is not in it",
+                FrameScorer.containsPoint(candidate.crop, subject.cx, subject.cy),
+            )
+            assertTrue(
+                "candidate ${candidate.crop} must be a crop of what is on screen",
+                candidate.crop.isValid(),
             )
         }
     }
 
     /**
-     * The same invariant through the product's own entry point: the target `scan()` commits is one
-     * the subject can occupy.
+     * The same invariant through the product's own entry point: the frame `scan()` commits is one
+     * the subject is in, and it is a crop of the preview.
+     *
+     * WHY RENAMED: the old name was `theTargetTheControllerCommitsContainsTheSubject`, which
+     * stated the retired rule. What the controller has to commit is a frame whose centre the
+     * subject's centre sits inside - the thing the solver then walks to the middle of the
+     * viewfinder.
      *
      * The scorer's rect and the controller's committed target live in different coordinate spaces
      * (frame space both, but different classes), so the check is done field for field against the
-     * snapshot the UI draws from - which is the target the user is actually being guided into.
+     * snapshot the UI draws from - which is the frame the user is actually being guided into.
      */
     @Test
-    fun theTargetTheControllerCommitsContainsTheSubject() {
+    fun theTargetTheControllerCommitsIsAFrameTheSubjectIsIn() {
         val controller = CoachController(boundLens(maxZoom = 10f))
         val subject = tracedSubject()
         controller.onFrame(frameAt(0L), subject)
@@ -185,8 +206,13 @@ class ReachableTargetTest {
             "a successful scan must commit a frame-space target"
         }
         assertTrue(
-            "the committed target $target must contain the subject $subject",
-            FrameScorer.containsSubject(toScoreRect(target), toScoreRect(subject)),
+            "the committed frame $target must have the subject's centre " +
+                "${subject.cx},${subject.cy} inside it",
+            FrameScorer.containsPoint(toScoreRect(target), subject.cx, subject.cy),
+        )
+        assertTrue(
+            "the committed frame $target must be a crop of the preview",
+            toScoreRect(target).isValid(),
         )
         assertNotEquals(
             "the recorded target is exactly the shape the invariant forbids",
@@ -198,22 +224,30 @@ class ReachableTargetTest {
     // ---- 3. the clipped-subject rule ------------------------------------------------------
 
     /**
-     * A subject clipped by the bottom frame edge is told to step back, and never to zoom.
+     * A subject clipped by the bottom frame edge is never zoomed, in either direction.
      *
-     * Checked against BOTH targets: the one this build now chooses (a full-height crop the subject
-     * fits inside) and the recorded one, because the rule must hold for whatever target the
-     * solver is handed - the advice depends on the subject, not on the target's arithmetic.
+     * WHAT IT PROVES NOW: the only thing a clipped subject changes is where the recommended
+     * frame is, so the coach asks for a pan and the published ratio is the one that realises
+     * the frame (`1 / max(w, h)` of the target) - a property of the frame, not of the subject.
+     * Checked against BOTH targets: the one this build chooses and the recorded one, because
+     * the rule must hold for whatever frame the solver is handed.
      *
-     * The published ratio is asserted to be neutral as well, because the controller's auto-zoom
-     * keys on the RATIO and not on the verb: a correct verb with a 1.35 ratio beside it would
-     * still drive the lens to its ceiling.
+     * WHY THE OLD PREMISE WAS WRONG: this used to require `STEP_BACK` on a clipped subject.
+     * `STEP_BACK` is not reachable any more and must not be: a user can be against a wall or on
+     * a cliff edge exactly when the app would say it, and the app cannot know how far they will
+     * move. The old assertion that the published ratio be "neutral" went with it - the ratio is
+     * now the frame-realising zoom, which is at or above 1.0 by construction and says nothing
+     * about the subject.
+     *
+     * BUG IT WOULD CATCH: a clipped subject being answered with a distance verb, and any
+     * published ratio that is a size comparison rather than the realising zoom.
      */
     @Test
     fun aSubjectClippedAtTheBottomEdgeIsNeverZoomedInto() {
         val subject = toGuidanceRect(tracedSubject())
         val targets = listOf(
-            "the target this build chooses" to guidanceTargetOf(tracedScene()),
-            "the recorded target" to GuidanceNormRect(
+            "the frame this build chooses" to guidanceTargetOf(tracedScene()),
+            "the recorded frame" to GuidanceNormRect(
                 TRACED_TARGET_LEFT,
                 TRACED_TARGET_TOP,
                 TRACED_TARGET_RIGHT,
@@ -235,26 +269,15 @@ class ReachableTargetTest {
                         timestampMs = timestamp,
                     )
                 )
-                assertNotEquals(
-                    "$description: a clipped subject cannot be shrunk by zooming in",
-                    GuidanceVerb.ZOOM_IN,
-                    state.verb,
-                )
-                assertNotEquals(
-                    "$description: and zooming out is not the answer either - the app cannot " +
-                        "know how far the user will move",
-                    GuidanceVerb.ZOOM_OUT,
-                    state.verb,
+                assertFalse(
+                    "$description: a clipped subject must never move the lens, was ${state.verb}",
+                    state.verb in DISTANCE_VERBS
                 )
                 assertEquals(
-                    "$description: the only action that shrinks a clipped subject is walking back",
-                    GuidanceVerb.STEP_BACK,
-                    state.verb,
-                )
-                assertTrue(
-                    "$description: no zoom ratio may be published for a clipped subject, was " +
-                        "${state.scaleRatio}",
-                    state.scaleRatio <= NEUTRAL_RATIO_UPPER && state.scaleRatio >= NEUTRAL_RATIO_LOWER,
+                    "$description: the published ratio is the zoom that realises the frame",
+                    GuidanceSolver.realisingZoomRatio(target).toDouble(),
+                    state.scaleRatio.toDouble(),
+                    1e-6
                 )
             }
         }
@@ -269,12 +292,21 @@ class ReachableTargetTest {
     }
 
     /**
-     * The clipped-subject rule one level up: the controller issues no zoom command at all, and
-     * never arms, while the subject is cut off by the frame.
+     * The clipped-subject rule one level up: the controller issues no zoom command and takes no
+     * photograph while the subject is cut off by the frame, and it keeps coaching.
      *
-     * WHY "never arms" is part of the same claim: a clipped subject has no measurable size, so an
-     * `ARMED` state on it would be the shutter promising a photo the coach cannot judge - and the
-     * session that produced this bug armed on nothing at all for 92 seconds.
+     * WHAT IT PROVES NOW: a clipped subject is a real, correctable framing state - the coach says
+     * where the frame has to go and never gives up on the scene. The zoom is not part of the
+     * advice at all: it is the single frame-realising command, fired only on the edge into
+     * `ARMED`, and this scene never arms because the frame is not centred.
+     *
+     * WHY THE OLD PREMISE WAS WRONG: this asserted at least one `STEP_BACK` instruction. That verb
+     * is unreachable now, and the assertion was the only thing holding the old "a clipped subject
+     * cannot be measured" story together. What is true - and what this now pins - is that the
+     * subject stays coachable and the shutter stays shut.
+     *
+     * BUG IT WOULD CATCH: a clipped subject producing a zoom command, arming, or being
+     * photographed; and a controller that stops coaching instead of telling the user where to pan.
      */
     @Test
     fun theControllerNeverZoomsOrArmsOnAClippedSubject() {
@@ -284,7 +316,8 @@ class ReachableTargetTest {
         requireNotNull(controller.scan()) { "the traced scene must produce a target" }
 
         var zooms = 0
-        var stepBacks = 0
+        var walkInstructions = 0
+        var distanceInstructions = 0
         var armedFrames = 0
         var captures = 0
         var timestamp = 0L
@@ -294,7 +327,8 @@ class ReachableTargetTest {
                 when (command) {
                     is CoachCommand.SetZoom -> zooms++
                     is CoachCommand.Instruction -> {
-                        if (command.verb == GuidanceVerb.STEP_BACK) stepBacks++
+                        if (command.verb in WALK_VERBS) walkInstructions++
+                        if (command.verb in DISTANCE_VERBS) distanceInstructions++
                     }
                     CoachCommand.Capture -> captures++
                     CoachCommand.ClearGuidance,
@@ -306,26 +340,37 @@ class ReachableTargetTest {
         }
 
         assertEquals("a clipped subject must never move the lens", 0, zooms)
-        assertTrue("the user must be told to step back, saw $stepBacks", stepBacks >= 1)
-        assertEquals("a clipped subject is never aligned", 0, armedFrames)
+        assertEquals("and must never be told to change distance", 0, distanceInstructions)
+        assertTrue("the user must be told where to pan, saw $walkInstructions", walkInstructions >= 1)
+        assertEquals("a frame off the viewfinder centre is never aligned", 0, armedFrames)
         assertEquals("and so is never photographed by the app", 0, captures)
     }
 
     // ---- 4. the loop is reachable --------------------------------------------------------
 
     /**
-     * The traced scene reaches `ARMED` and fires exactly one `Capture` once the subject is where
-     * the target wants it - the end-to-end proof that the loop the product is built around can now
-     * actually complete.
+     * The traced scene reaches `ARMED` and fires exactly one `Capture` once the user pans the
+     * recommended frame to the centre of the viewfinder - the end-to-end proof that the loop the
+     * product is built around can actually complete.
      *
-     * The walk is the user's, in the order the coach asks for it:
+     * The walk is the user's, and it is the only one the product asks for:
      *
-     * 1. scan on the traced frame, and the committed target must contain the subject (asserted, so
-     *    the rest of the test cannot pass on a target that was never reachable);
-     * 2. the subject is clipped, so the coach says STEP_BACK and does not zoom - proved in the
-     *    phase above, re-checked here so a regression fails at the point it happens;
-     * 3. the user steps back, and the subject becomes a box that sits inside the target;
-     * 4. the coach arms, and takes the picture - once.
+     * 1. scan on the traced frame, and the committed frame must have the subject's centre inside
+     *    it (asserted, so the rest of the test cannot pass on a frame that was never reachable);
+     * 2. while the subject is where the detector found it, the frame sits wherever the crop was
+     *    chosen, so the coach asks for a pan, moves no lens and takes no photo - re-checked here
+     *    so a regression fails at the point it happens;
+     * 3. the user pans the phone so the frame's centre reaches the viewfinder's centre. The
+     *    subject box moves with them, by exactly `0.5 - frameCentre`;
+     * 4. the coach arms, issues the ONE zoom that realises the frame, and takes the picture once.
+     *
+     * WHY THE OLD PREMISE WAS WRONG: the old fixture had the user STEP BACK, which is a move the
+     * product no longer offers and cannot rely on - and which was needed only because the frame
+     * had to contain the subject. A frame that is a crop of the live view is reached by a pan.
+     *
+     * BUG IT WOULD CATCH: a frame that cannot be centred (the loop is unreachable again), a zoom
+     * issued before the frame is centred or more than once, and a shutter that fires zero times
+     * or twice.
      */
     @Test
     fun theTracedSceneReachesArmedAndFiresExactlyOneCapture() {
@@ -337,22 +382,23 @@ class ReachableTargetTest {
             "a successful scan must commit a frame-space target"
         }
         assertTrue(
-            "the target $target must be able to hold the subject $clipped, or nothing that " +
-                "follows could ever be reached",
-            FrameScorer.containsSubject(toScoreRect(target), toScoreRect(clipped)),
+            "the frame $target must have the subject's centre ${clipped.cx},${clipped.cy} " +
+                "inside it, or nothing that follows could ever be reached",
+            FrameScorer.containsPoint(toScoreRect(target), clipped.cx, clipped.cy),
         )
 
-        // Phase 1: the clipped subject is coached, and is not photographed.
+        // Phase 1: the subject is where the scan found it, so the frame is wherever the crop was
+        // chosen - not the centre. The coach says where to pan, and does nothing else.
         var timestamp = 0L
-        var zoomsWhileClipped = 0
-        var stepBacks = 0
+        var zoomsWhileOffCentre = 0
+        var walkInstructions = 0
         repeat(CLIPPED_FRAMES) {
             timestamp += FRAME_MS
             for (command in controller.onFrame(frameAt(timestamp), clipped)) {
                 when (command) {
-                    is CoachCommand.SetZoom -> zoomsWhileClipped++
+                    is CoachCommand.SetZoom -> zoomsWhileOffCentre++
                     is CoachCommand.Instruction -> {
-                        if (command.verb == GuidanceVerb.STEP_BACK) stepBacks++
+                        if (command.verb in WALK_VERBS) walkInstructions++
                     }
                     CoachCommand.Capture,
                     CoachCommand.ClearGuidance,
@@ -361,30 +407,39 @@ class ReachableTargetTest {
                 }
             }
         }
-        assertEquals("the traced frame must not move the lens", 0, zoomsWhileClipped)
-        assertTrue("the traced frame must be answered with STEP_BACK, saw $stepBacks", stepBacks >= 1)
+        assertEquals("an off-centre frame must not move the lens", 0, zoomsWhileOffCentre)
+        assertTrue("the coach must say where to pan, saw $walkInstructions", walkInstructions >= 1)
         assertNotEquals(
-            "a clipped subject must not have been photographed",
+            "an off-centre frame must not have been photographed",
             CoachMode.CAPTURING,
             controller.mode,
         )
 
-        // Phase 2: the user steps back, and the subject now sits inside the target.
-        val steppedBack = subjectInside(target, STEPPED_BACK_FRACTION)
-        assertTrue(
-            "the fixture must place the subject inside the target, or the test proves nothing",
-            FrameScorer.containsSubject(toScoreRect(target), toScoreRect(steppedBack)),
-        )
+        // Phase 2: the user pans the phone until the frame's centre is the viewfinder's centre.
+        // The subject box moves with the phone by exactly the frame's error, so this is the pose
+        // the coach asked for and not a fixture that happens to align.
+        val walked = walkedToCentre(target, clipped)
 
         var captures = 0
+        var zooms = 0
         var armedFrames = 0
-        repeat(STEPPED_BACK_FRAMES) {
+        repeat(WALKED_FRAMES) {
             timestamp += FRAME_MS
-            captures += capturesOf(controller.onFrame(frameAt(timestamp), steppedBack))
+            for (command in controller.onFrame(frameAt(timestamp), walked)) {
+                when (command) {
+                    CoachCommand.Capture -> captures++
+                    is CoachCommand.SetZoom -> zooms++
+                    CoachCommand.ClearGuidance,
+                    CoachCommand.HapticTick,
+                    is CoachCommand.Instruction,
+                    is CoachCommand.ShowTarget -> Unit
+                }
+            }
             if (controller.mode == CoachMode.ARMED) armedFrames++
         }
 
-        assertTrue("the coach must reach ARMED once the subject fits the target", armedFrames >= 1)
+        assertTrue("the coach must reach ARMED once the frame is centred", armedFrames >= 1)
+        assertEquals("the frame must be realised by exactly one zoom", 1, zooms)
         assertEquals("the shot must be taken once and only once", 1, captures)
         assertEquals("and the machine must be in CAPTURING afterwards", CoachMode.CAPTURING, controller.mode)
     }
@@ -392,16 +447,27 @@ class ReachableTargetTest {
     // ---- 5. no impossible target, ever ----------------------------------------------------
 
     /**
-     * No scene in the battery yields a target its subject cannot occupy, and a subject that is not
-     * in the frame at all yields no target.
+     * No scene in the battery yields a frame its subject is not in, and a subject that is not
+     * in the frame at all yields no frame.
      *
-     * The battery is the field of shapes a phone camera actually produces: a subject that fills
-     * the frame, one clipped by two edges, one that overhangs the edges, one hugging a corner, and
-     * the same scene in portrait and landscape buffers - because the generator's aspect arithmetic
+     * WHAT IT PROVES NOW: the invariant is that every offered crop is a crop of the preview with
+     * the subject's CENTRE inside it - not that it swallows the subject whole. That distinction is
+     * the whole redesign: a subject that fills or overhangs the frame is framed as a sub-region of
+     * itself, which no containment rule could ever allow.
+     *
+     * WHY THE OLD PREMISE WAS WRONG: it required every candidate to contain the subject entirely,
+     * which is false for the largest subjects in the battery - the ones the product most wants to
+     * frame. Those scenes used to pass only because the generator grew crops until they swallowed
+     * the subject, which is what produced a frame the subject overflowed and a caption telling the
+     * user to step back.
+     *
+     * The battery is the field of shapes a phone camera actually produces: a subject that fills the
+     * frame, one clipped by two edges, one that overhangs the edges, one hugging a corner, and the
+     * same scene in portrait and landscape buffers - because the generator's aspect arithmetic
      * differs between them and the invariant must not.
      */
     @Test
-    fun aTargetIsNeverOfferedThatTheSubjectCannotOccupy() {
+    fun aFrameIsNeverOfferedThatTheSubjectIsNotIn() {
         val subjects = listOf(
             "the traced subject" to toScoreRect(tracedSubject()),
             "a subject filling the frame" to ScoreNormRect(0f, 0f, 1f, 1f),
@@ -428,13 +494,19 @@ class ReachableTargetTest {
                     continue
                 }
                 assertTrue(
-                    "$name on $aspect: the winner ${frame.winnerCrop} cannot hold $reachable",
-                    FrameScorer.containsSubject(frame.winnerCrop, reachable),
+                    "$name on $aspect: the winner ${frame.winnerCrop} does not hold " +
+                        "$reachable",
+                    FrameScorer.containsPoint(frame.winnerCrop, reachable.cx, reachable.cy),
+                )
+                assertTrue(
+                    "$name on $aspect: the winner must be a crop of the preview",
+                    frame.winnerCrop.isValid(),
                 )
                 for (candidate in frame.candidates) {
                     assertTrue(
-                        "$name on $aspect: candidate ${candidate.crop} cannot hold $reachable",
-                        FrameScorer.containsSubject(candidate.crop, reachable),
+                        "$name on $aspect: candidate ${candidate.crop} does not hold " +
+                            "$reachable",
+                        FrameScorer.containsPoint(candidate.crop, reachable.cx, reachable.cy),
                     )
                 }
             }
@@ -442,11 +514,11 @@ class ReachableTargetTest {
     }
 
     /**
-     * A subject that is not in the frame at all produces no target, rather than a target the
-     * subject could never reach.
+     * A subject that is not in the frame at all produces no frame, rather than one the subject
+     * could never reach.
      *
-     * This is the one case the invariant cannot repair by expanding: there is nothing visible to
-     * expand to. "No scoreable scene" is the honest answer, and it is the answer the presenter
+     * This is the one case the invariant cannot repair by sliding: there is nothing visible to
+     * slide to. "No scoreable scene" is the honest answer, and it is the answer the presenter
      * already knows how to report.
      */
     @Test
@@ -480,9 +552,34 @@ class ReachableTargetTest {
         /** A person is roughly three quarters as wide as tall. */
         const val SUBJECT_WIDTH_TO_HEIGHT = 0.75f
 
-        /** The solver's dead band, restated so the neutral-ratio assertion can be read here. */
-        const val NEUTRAL_RATIO_LOWER = 0.80f
-        const val NEUTRAL_RATIO_UPPER = 1.25f
+        /**
+         * The verbs that move the phone, which are the only advice the product gives.
+         *
+         * WHY a named set: the tests that check a scene stays coachable used to look for
+         * `STEP_BACK` or `STEP_CLOSER`. Those are unreachable now, so "the coach is still
+         * helping" has to be asserted on the verbs that remain.
+         */
+        val WALK_VERBS: Set<GuidanceVerb> = setOf(
+            GuidanceVerb.MOVE_LEFT,
+            GuidanceVerb.MOVE_RIGHT,
+            GuidanceVerb.MOVE_UP,
+            GuidanceVerb.MOVE_DOWN,
+            GuidanceVerb.HOLD_STILL,
+            GuidanceVerb.ALIGNED,
+        )
+
+        /**
+         * The distance and lens verbs, which nothing may emit any more.
+         *
+         * The enum cases stay so an exhaustive `when` still compiles; the user can be against a
+         * wall or on a cliff edge, so the app does not ask them to move.
+         */
+        val DISTANCE_VERBS: Set<GuidanceVerb> = setOf(
+            GuidanceVerb.ZOOM_IN,
+            GuidanceVerb.ZOOM_OUT,
+            GuidanceVerb.STEP_CLOSER,
+            GuidanceVerb.STEP_BACK,
+        )
 
         /** One preview frame at 30 fps, as the recorded session delivered them. */
         const val FRAME_MS = 33L
@@ -490,19 +587,10 @@ class ReachableTargetTest {
         /** Long enough to see a verb change, a latch and a dwell - about two seconds. */
         const val FRAMES_TO_OBSERVE = 60
 
-        /** Frames spent coaching a clipped subject before the user walks back. */
+        /** Frames spent coaching an off-centre frame before the user pans to it. */
         const val CLIPPED_FRAMES = 30
 
-        /** Frames the stepped-back scene is given to settle, arm and fire. */
-        const val STEPPED_BACK_FRAMES = 90
-
-        /**
-         * How much of the target the stepped-back subject fills, on its height.
-         *
-         * WHY 0.82: the solver's dead band accepts a subject between 0.80 and 1.25 of its target's
-         * height, and 0.82 is inside it with room for the tracker's smoothing lag - the box is
-         * averaged from the clipped one, so the first frames of the walk are not yet there.
-         */
-        const val STEPPED_BACK_FRACTION = 0.82f
+        /** Frames the centred frame is given to settle, arm, be realised and fire. */
+        const val WALKED_FRAMES = 90
     }
 }

@@ -30,6 +30,17 @@ import org.junit.Test
  * Both axes are pinned: the same constant is used for horizontal and vertical
  * framing, and a change to one branch alone would otherwise be invisible.
  *
+ * ## What "away" means now
+ *
+ * The distance that matters is the RECOMMENDED FRAME's distance from the
+ * viewfinder centre, not the subject's distance from a target box. The product
+ * was redesigned: the frame is a crop of the live view and alignment is the
+ * frame's centre reaching the viewfinder's centre. So the fixture offsets the
+ * TARGET and gives the subject the same box, which makes the subject its own
+ * anchor and puts the frame exactly at the target's centre - `deltaCx` is then
+ * exactly the offset, with no exponential-average lag between the rule and the
+ * assertion.
+ *
  * The solver is driven directly rather than through the controller because the
  * dead-band is the solver's rule. One fresh solver per case, one frame each: on
  * the first frame there is no previous instruction for the 250 ms persistence
@@ -42,42 +53,46 @@ class GuidanceDeadBandTest {
      * Pins `POSITION_TOLERANCE` to 0.07 on both axes.
      *
      * BUG IT WOULD CATCH: any change to the dead-band, in either direction. Too
-     * wide and the app stops telling a user to move while the subject sits
-     * visibly off-centre; too narrow and it nags about framing the user cannot
+     * wide and the app stops telling a user to move while the recommended frame
+     * sits visibly off-centre - the shutter then fires on a crop the app would
+     * not have chosen; too narrow and it nags about framing the user cannot
      * improve, which is the chattering the tolerance exists to prevent. Neither
      * is detectable by a test whose offsets are all 0.10 or larger.
      */
     @Test
     fun thePositionDeadBandIsSevenHundredthsOnBothAxes() {
-        // Outside the dead-band: a correction, whichever way the subject sits.
-        assertEquals("0.071 right of target is outside 0.07", GuidanceVerb.MOVE_RIGHT, verbFor(-OUTSIDE))
-        assertEquals("0.071 left of target is outside 0.07", GuidanceVerb.MOVE_LEFT, verbFor(OUTSIDE))
-        assertEquals("0.071 below target is outside 0.07", GuidanceVerb.MOVE_DOWN, verbFor(0f, -OUTSIDE))
-        assertEquals("0.071 above target is outside 0.07", GuidanceVerb.MOVE_UP, verbFor(0f, OUTSIDE))
+        // Outside the dead-band: a correction, whichever side the frame sits on.
+        assertEquals("0.071 right of centre is outside 0.07", GuidanceVerb.MOVE_RIGHT, verbFor(-OUTSIDE))
+        assertEquals("0.071 left of centre is outside 0.07", GuidanceVerb.MOVE_LEFT, verbFor(OUTSIDE))
+        assertEquals("0.071 below centre is outside 0.07", GuidanceVerb.MOVE_DOWN, verbFor(0f, -OUTSIDE))
+        assertEquals("0.071 above centre is outside 0.07", GuidanceVerb.MOVE_UP, verbFor(0f, OUTSIDE))
 
-        // Inside the dead-band: hold still, whichever way the subject sits.
-        assertEquals("0.069 right of target is inside 0.07", GuidanceVerb.HOLD_STILL, verbFor(-INSIDE))
-        assertEquals("0.069 left of target is inside 0.07", GuidanceVerb.HOLD_STILL, verbFor(INSIDE))
-        assertEquals("0.069 below target is inside 0.07", GuidanceVerb.HOLD_STILL, verbFor(0f, -INSIDE))
-        assertEquals("0.069 above target is inside 0.07", GuidanceVerb.HOLD_STILL, verbFor(0f, INSIDE))
+        // Inside the dead-band: hold still, whichever side the frame sits on.
+        assertEquals("0.069 right of centre is inside 0.07", GuidanceVerb.HOLD_STILL, verbFor(-INSIDE))
+        assertEquals("0.069 left of centre is inside 0.07", GuidanceVerb.HOLD_STILL, verbFor(INSIDE))
+        assertEquals("0.069 below centre is inside 0.07", GuidanceVerb.HOLD_STILL, verbFor(0f, -INSIDE))
+        assertEquals("0.069 above centre is inside 0.07", GuidanceVerb.HOLD_STILL, verbFor(0f, INSIDE))
     }
 
     /**
-     * The first raw decision for a subject [dx] right and [dy] down of the target.
+     * The first raw decision for a recommended frame [dx] right and [dy] down of
+     * the viewfinder centre.
      *
-     * The subject keeps the target's size, so `scaleRatio` is exactly 1.0 and no
-     * zoom rule can pre-empt the framing rule this test is about.
+     * The subject is given the same box as the target, so it is its own anchor and
+     * the frame sits exactly at the target's centre: `deltaCx = -dx`, with no
+     * smoothing between the fixture and the rule under test.
      */
     private fun verbFor(dx: Float, dy: Float = 0f): GuidanceVerb {
         val solver = GuidanceSolver(zoomAvailable = true, clock = { 0L })
+        val box = NormRect(
+            left = 0.5f + dx - TARGET_WIDTH / 2f,
+            top = 0.5f + dy - TARGET_HEIGHT / 2f,
+            right = 0.5f + dx + TARGET_WIDTH / 2f,
+            bottom = 0.5f + dy + TARGET_HEIGHT / 2f,
+        )
         val frame = GuidanceFrame(
-            subject = NormRect(
-                left = TARGET.left + dx,
-                top = TARGET.top + dy,
-                right = TARGET.right + dx,
-                bottom = TARGET.bottom + dy,
-            ),
-            target = TARGET,
+            subject = box,
+            target = box,
             rollDegrees = 0f,
             clippedHighlights = 0f,
             clippedShadows = 0f,
@@ -87,13 +102,20 @@ class GuidanceDeadBandTest {
     }
 
     private companion object {
-        /** A level, unclipped target: 0.40 x 0.60, centred at (0.40, 0.50). */
-        val TARGET: NormRect = NormRect(left = 0.20f, top = 0.20f, right = 0.60f, bottom = 0.80f)
+        /**
+         * The recommended frame's shape: 0.40 x 0.60, the old target's extent.
+         *
+         * Kept because its LONG axis is the height, so the frame-realising zoom
+         * is 1/0.6 and the published ratio is a real number that no size rule can
+         * confuse with a distance correction.
+         */
+        const val TARGET_WIDTH = 0.40f
+        const val TARGET_HEIGHT = 0.60f
 
-        /** 0.071 away from the target: outside a 0.07 dead-band. */
+        /** 0.071 away from the centre: outside a 0.07 dead-band. */
         const val OUTSIDE = 0.071f
 
-        /** 0.069 away from the target: inside a 0.07 dead-band. */
+        /** 0.069 away from the centre: inside a 0.07 dead-band. */
         const val INSIDE = 0.069f
     }
 }

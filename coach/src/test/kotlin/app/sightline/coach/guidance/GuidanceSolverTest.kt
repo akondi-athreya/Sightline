@@ -21,6 +21,34 @@ import org.junit.Test
  * detector loses a subject), and every invariant that a mutation could silently
  * break - the validation point, the history reset, the streak reset, the
  * verb/delta pairing - has a test that fails when the rule is removed.
+ *
+ * ## The redesign these fixtures speak
+ *
+ * The product changed under this file, so the fixtures had to change with it.
+ * What is measured is no longer "how much of the target box does the subject
+ * fill" but "where has the recommended frame got to":
+ *
+ * ```
+ * frameCentre = targetCentre + (smoothedSubjectCentre - anchorCentre)
+ * ALIGNED     <=>  |frameCentre - 0.5| <= 0.07 on both axes
+ * ```
+ *
+ * The anchor is the subject on the FIRST frame after a reset, so a subject that
+ * never moves holds the frame exactly where the scan put it: `deltaCx` is then
+ * `0.5 - target.cx` and the subject's own position is irrelevant. Two fixture
+ * idioms follow, and every test here uses one of them deliberately:
+ *
+ * - [frameCentredAt] builds a target whose centre IS the frame's position, with
+ *   a subject equal to it. No smoothing lag enters the measurement, which is
+ *   what makes a threshold bracketable to the float.
+ * - [movedBy] moves the subject away from the anchor, which is the only way the
+ *   frame moves at all - the motion a real user's pan produces.
+ *
+ * Neither idiom asks the subject to fill anything, because size is not part of
+ * the contract and must never produce a verb. The tests that used to check the
+ * size ladder ([smallSubjectZoomsInOrStepsCloser], [largeSubjectZoomsOutOrStepsBack],
+ * [scaleInLimitIsPinnedOnBothSides]) are replaced by tests of the rule that
+ * took its place, and each one says so in its own KDoc.
  */
 class GuidanceSolverTest {
 
@@ -45,7 +73,13 @@ class GuidanceSolverTest {
             bottom = centerY + height / 2f
         )
 
-    /** Target box: dead centre, 0.4 of the frame tall. Scale ratio is relative to this height. */
+    /**
+     * The recommended frame, dead centre in the viewfinder: 0.5 x 0.4.
+     *
+     * WHY centred: the frame's own position is what the deltas measure, so a
+     * centred target is the neutral fixture - the frame sits at the viewfinder
+     * centre until the subject moves away from its anchor.
+     */
     private val target: NormRect = rect(0.5f, 0.5f, 0.5f, 0.4f)
 
     /** Subject box that exactly matches [target]. */
@@ -78,6 +112,61 @@ class GuidanceSolverTest {
     private fun solverWithZoom(): GuidanceSolver = GuidanceSolver(zoomAvailable = true, clock = clock)
 
     private fun solverWithoutZoom(): GuidanceSolver = GuidanceSolver(zoomAvailable = false, clock = clock)
+
+    /**
+     * A frame whose recommended frame sits at ([frameCx], [frameCy]) in the
+     * viewfinder, with NO smoothing lag in the measurement.
+     *
+     * WHY the subject is set equal to the target: the frame's position is
+     * `targetCentre + (subjectCentre - anchorCentre)`, and a subject that is its
+     * own anchor contributes nothing. The frame therefore sits exactly at the
+     * target's centre, so `deltaCx` is exactly `0.5 - frameCx` and a threshold
+     * can be bracketed to the float instead of to whatever the exponential
+     * average happened to have converged to.
+     *
+     * This is the replacement for the old idiom of "put the subject this far from
+     * the target": the subject's distance from the target is not a quantity the
+     * product measures any more.
+     */
+    private fun frameCentredAt(
+        frameCx: Float = 0.5f,
+        frameCy: Float = 0.5f,
+        roll: Float = 0f,
+        highlights: Float = 0f,
+        shadows: Float = 0f
+    ): GuidanceFrame {
+        val box = rect(frameCx, frameCy, FRAME_WIDTH, FRAME_HEIGHT)
+        return frame(
+            subject = box,
+            roll = roll,
+            highlights = highlights,
+            shadows = shadows,
+            targetBox = box
+        )
+    }
+
+    /**
+     * [centred] translated by ([dx], [dy]): the subject has moved, and the frame
+     * has moved with it.
+     *
+     * This is the only way the frame moves at all. A subject that never moves is
+     * its own anchor, so the frame stays wherever the scan put it however the
+     * subject is placed - which is why the old "subject left of target" fixtures
+     * produce `deltaCx == 0` and no verb today.
+     */
+    private fun movedBy(dx: Float, dy: Float = 0f): NormRect =
+        rect(0.5f + dx, 0.5f + dy, FRAME_WIDTH, FRAME_HEIGHT)
+
+    /**
+     * Where the solver currently thinks the recommended frame is, in the
+     * viewfinder.
+     *
+     * Read from the solver rather than from the published state because the
+     * published state carries the measurements of the verb it is HOLDING, which
+     * can be 250 ms old.
+     */
+    private fun liveFrameCentre(solver: GuidanceSolver): Pair<Float, Float> =
+        checkNotNull(solver.frameCentre) { "the solver must have measured a frame by now" }
 
     /** The live smoothed box, which is not necessarily the one published in the state. */
     private fun liveSubject(solver: GuidanceSolver): NormRect =
@@ -119,7 +208,6 @@ class GuidanceSolverTest {
             else -> Unit
         }
     }
-
     /** Asserts a state carries no non-finite number anywhere a consumer divides by it. */
     private fun assertMeasurementsAreFinite(state: GuidanceState) {
         assertTrue("deltaCx must be finite", state.deltaCx.isFinite())
@@ -221,79 +309,156 @@ class GuidanceSolverTest {
     // ------------------------------------- test 2: horizontal sign convention
 
     @Test
-    fun subjectLeftOfTargetEmitsMoveRight() {
-        val solver = solverWithZoom()
-        // Subject centre at 0.2, target centre at 0.5 -> deltaCx = +0.3, far past tolerance.
-        val subjectLeftOfTarget = rect(0.2f, 0.5f, 0.2f, 0.4f)
+    fun frameLeftOfTheViewfinderCentreEmitsMoveRight() {
+        // The frame sits at 0.2, the viewfinder centre is at 0.5 -> deltaCx = +0.3.
+        val state = solverWithZoom().next(frameCentredAt(frameCx = 0.2f))
 
-        val state = solver.next(frame(subjectLeftOfTarget))
-
-        assertTrue("deltaCx must be positive when the subject is left of target", state.deltaCx > 0.07f)
+        assertTrue(
+            "deltaCx must be positive when the frame is left of the centre",
+            state.deltaCx > 0.07f
+        )
         assertEquals(GuidanceVerb.MOVE_RIGHT, state.verb)
     }
 
     @Test
-    fun subjectRightOfTargetEmitsMoveLeft() {
-        val solver = solverWithZoom()
-        val subjectRightOfTarget = rect(0.8f, 0.5f, 0.2f, 0.4f)
+    fun frameRightOfTheViewfinderCentreEmitsMoveLeft() {
+        val state = solverWithZoom().next(frameCentredAt(frameCx = 0.8f))
 
-        val state = solver.next(frame(subjectRightOfTarget))
-
-        assertTrue("deltaCx must be negative when the subject is right of target", state.deltaCx < -0.07f)
+        assertTrue(
+            "deltaCx must be negative when the frame is right of the centre",
+            state.deltaCx < -0.07f
+        )
         assertEquals(GuidanceVerb.MOVE_LEFT, state.verb)
     }
 
     @Test
-    fun subjectAboveTargetEmitsMoveDownAndBelowEmitsMoveUp() {
-        // Same sign convention on the vertical axis: a subject above its target
-        // (deltaCy > 0) has to travel down inside the frame.
-        val above = solverWithZoom().next(frame(rect(0.5f, 0.2f, 0.5f, 0.4f)))
+    fun frameAboveTheCentreEmitsMoveDownAndBelowEmitsMoveUp() {
+        // Same sign convention on the vertical axis: a frame above the viewfinder
+        // centre (deltaCy > 0) has to travel down inside the viewfinder.
+        val above = solverWithZoom().next(frameCentredAt(frameCy = 0.2f))
         assertTrue(above.deltaCy > 0.07f)
         assertEquals(GuidanceVerb.MOVE_DOWN, above.verb)
 
-        val below = solverWithZoom().next(frame(rect(0.5f, 0.8f, 0.5f, 0.4f)))
+        val below = solverWithZoom().next(frameCentredAt(frameCy = 0.8f))
         assertTrue(below.deltaCy < -0.07f)
         assertEquals(GuidanceVerb.MOVE_UP, below.verb)
     }
 
-    // --------------------------------------------- test 3: distance correction
+    // --------------------------------------------- test 3: size is not a verb
 
+    /**
+     * A subject far smaller than the frame is never asked to change size.
+     *
+     * WHAT IT PROVES NOW: the verb is about the FRAME's position and nothing
+     * else. A subject an eighth of the frame tall inside a 0.4-tall frame - which
+     * the old rule read as "4x too small, ZOOM_IN at 4.0" - produces HOLD_STILL
+     * and then ALIGNED, and the published ratio is 2.0, the zoom that realises
+     * the frame (`1 / max(0.5, 0.4)`), not `target.height / subject.height`
+     * (which would be 4.0).
+     *
+     * WHY THE OLD PREMISE WAS WRONG: the frame was chosen because the region is
+     * aesthetic AS IT STANDS. Asking the user to change how much of it the
+     * subject covers destroys the composition the app just proposed, and on a
+     * frame smaller than its subject it is geometrically impossible. The product
+     * answer is that the app finds the photograph inside the live view and pans
+     * to it - it never asks for distance, so [GuidanceVerb.ZOOM_IN] and
+     * [GuidanceVerb.STEP_CLOSER] are not reachable at all.
+     *
+     * BUG IT WOULD CATCH: reintroducing any size-driven verb, or publishing the
+     * old size ratio beside it. The two numbers are deliberately chosen so that a
+     * solver still dividing target height by subject height reports 4.0 here.
+     */
     @Test
-    fun smallSubjectZoomsInOrStepsCloser() {
-        // Height 0.2 against a 0.4 target -> scale ratio 2.0, subject far too small.
-        val tooSmall = rect(0.5f, 0.5f, 0.2f, 0.2f)
+    fun aSubjectSmallerThanTheFrameIsNeverAskedToChangeSize() {
+        val solver = solverWithZoom()
+        val tinySubject = rect(0.5f, 0.5f, 0.2f, 0.1f)
+        val seen = mutableListOf<GuidanceState>()
+        repeat(6) {
+            seen.add(solver.next(frame(tinySubject)))
+            advance(100L)
+        }
 
-        val withZoom = solverWithZoom().next(frame(tooSmall))
-        assertEquals(GuidanceVerb.ZOOM_IN, withZoom.verb)
-        assertNear(2f, withZoom.scaleRatio)
+        for (state in seen) {
+            assertFalse(
+                "size is not a correction, so no zoom or step verb may appear: ${state.verb}",
+                state.verb in DISTANCE_VERBS
+            )
+        }
+        assertEquals(GuidanceVerb.HOLD_STILL, seen.first().verb)
+        assertEquals(GuidanceVerb.ALIGNED, seen.last().verb)
+        assertNear(2f, seen.first().scaleRatio)
 
-        val withoutZoom = solverWithoutZoom().next(frame(tooSmall))
-        assertEquals(GuidanceVerb.STEP_CLOSER, withoutZoom.verb)
+        // The same scene on a lens that cannot zoom must behave identically: with
+        // no lens to realise the frame the honest published ratio is the neutral
+        // 1.0, and the advice is still about position only.
+        val withoutZoom = solverWithoutZoom().next(frame(tinySubject))
+        assertFalse(
+            "a fixed lens must not fall back to a walking instruction: ${withoutZoom.verb}",
+            withoutZoom.verb in DISTANCE_VERBS
+        )
+        assertEquals(GuidanceVerb.HOLD_STILL, withoutZoom.verb)
+        assertNear(1f, withoutZoom.scaleRatio)
     }
 
+    /**
+     * A subject larger than the frame is framed as a sub-region of itself.
+     *
+     * WHAT IT PROVES NOW: a subject that covers the whole frame - the case the old
+     * rule called "too large" and answered with ZOOM_OUT or STEP_BACK - is simply
+     * a crop of the subject's own detail: the face, the hands, the upper body.
+     * The stream never emits a distance verb, and the ratio stays the
+     * frame-realising 2.0.
+     *
+     * WHY THE OLD PREMISE WAS WRONG: STEP_BACK was advice the app could not rely
+     * on being followable - the user is routinely against a wall, on a cliff edge
+     * or in a crowd exactly when it would be given - and the frame being smaller
+     * than the subject is the normal case for a person filling the viewfinder,
+     * not an error.
+     *
+     * BUG IT WOULD CATCH: any reappearance of a "subject too large" rule, in the
+     * solver or in the ratio it publishes.
+     */
     @Test
-    fun largeSubjectZoomsOutOrStepsBack() {
-        // Height 0.7 against a 0.4 target -> scale ratio 0.571, subject too large.
-        val tooLarge = rect(0.5f, 0.5f, 0.7f, 0.7f)
+    fun aSubjectLargerThanTheFrameIsFramedAsASubRegionOfItself() {
+        val solver = solverWithZoom()
+        val hugeSubject = rect(0.5f, 0.5f, 0.95f, 0.95f)
+        val seen = mutableListOf<GuidanceState>()
+        repeat(12) {
+            seen.add(solver.next(frame(hugeSubject)))
+            advance(100L)
+        }
 
-        val withZoom = solverWithZoom().next(frame(tooLarge))
-        assertEquals(GuidanceVerb.ZOOM_OUT, withZoom.verb)
-
-        val withoutZoom = solverWithoutZoom().next(frame(tooLarge))
-        assertEquals(GuidanceVerb.STEP_BACK, withoutZoom.verb)
+        for (state in seen) {
+            assertFalse(
+                "a subject larger than the frame is a crop, not a correction: ${state.verb}",
+                state.verb in DISTANCE_VERBS
+            )
+            assertNear(2f, state.scaleRatio)
+        }
+        assertEquals(GuidanceVerb.ALIGNED, seen.last().verb)
     }
 
     // ------------------------------------------- test 4: horizon beats framing
 
     @Test
     fun rollWinsOverAPositionError() {
-        val offCentre = rect(0.2f, 0.5f, 0.2f, 0.4f)
-
-        assertEquals(GuidanceVerb.LEVEL_HORIZON, solverWithZoom().next(frame(offCentre, roll = 5f)).verb)
-        assertEquals(GuidanceVerb.LEVEL_HORIZON, solverWithZoom().next(frame(offCentre, roll = -5f)).verb)
+        // The frame is a third of a preview left of centre AND the phone is tilted:
+        // the horizon wins, because a tilted frame ruins a technically perfect
+        // composition and is a cheaper fix than the pan.
+        assertEquals(
+            GuidanceVerb.LEVEL_HORIZON,
+            solverWithZoom().next(frameCentredAt(frameCx = 0.2f, roll = 5f)).verb
+        )
+        assertEquals(
+            GuidanceVerb.LEVEL_HORIZON,
+            solverWithZoom().next(frameCentredAt(frameCx = 0.2f, roll = -5f)).verb
+        )
 
         // Just inside tolerance: the framing error must win instead.
-        assertEquals(GuidanceVerb.MOVE_RIGHT, solverWithZoom().next(frame(offCentre, roll = 1.4f)).verb)
+        assertEquals(
+            GuidanceVerb.MOVE_RIGHT,
+            solverWithZoom().next(frameCentredAt(frameCx = 0.2f, roll = 1.4f)).verb
+        )
     }
 
     // ---------------------------------------- test 5: exposure beats everything
@@ -328,28 +493,44 @@ class GuidanceSolverTest {
 
     // ------------------------------- test 5b: every threshold, both sides of it
 
+    /**
+     * Pins the 0.07 dead band on the FRAME's distance from the viewfinder centre.
+     *
+     * WHAT IT PROVES NOW: 0.06 off centre is inside the band and holds still;
+     * 0.08 is outside it and asks for the pan. [frameCentredAt] makes those
+     * offsets exact, so the assertion is on `deltaCx == 0.06` and not on whatever
+     * the exponential average had reached.
+     *
+     * WHY THE OLD PREMISE WAS WRONG: the offset used to be measured between the
+     * SUBJECT and the target box, which is not a quantity the solver computes any
+     * more - it produced `deltaCx == 0.0` on every frame of this fixture once the
+     * anchor rule landed, so the test failed on its own first assertion rather
+     * than on the tolerance.
+     */
     @Test
     fun positionToleranceIsPinnedOnBothSides() {
         // 0.06 off centre: inside the 0.07 tolerance, so no correction. This is
         // the case that catches a tolerance narrowed to 0.05.
-        val justInside = solverWithZoom().next(frame(rect(0.44f, 0.5f, 0.5f, 0.4f)))
+        val justInside = solverWithZoom().next(frameCentredAt(frameCx = 0.44f))
         assertNear(0.06f, justInside.deltaCx, 1e-4f)
         assertEquals(GuidanceVerb.HOLD_STILL, justInside.verb)
 
-        // 0.08 off centre: outside, so the correction fires. This is the case
-        // that catches a tolerance widened past 0.07.
-        val justOutside = solverWithZoom().next(frame(rect(0.42f, 0.5f, 0.5f, 0.4f)))
-        assertNear(0.08f, justOutside.deltaCx, 1e-4f)
+        // 0.075 off centre: outside, so the correction fires. This is the case that
+        // catches a tolerance widened past 0.07 - it is deliberately just above the
+        // band rather than far above it, so a tolerance of 0.08 fails here as well
+        // ([GuidanceDeadBandTest] pins the same constant to the third decimal).
+        val justOutside = solverWithZoom().next(frameCentredAt(frameCx = 0.425f))
+        assertNear(0.075f, justOutside.deltaCx, 1e-4f)
         assertEquals(GuidanceVerb.MOVE_RIGHT, justOutside.verb)
 
         // The same boundary on the vertical axis.
         assertEquals(
             GuidanceVerb.HOLD_STILL,
-            solverWithZoom().next(frame(rect(0.5f, 0.44f, 0.5f, 0.4f))).verb
+            solverWithZoom().next(frameCentredAt(frameCy = 0.44f)).verb
         )
         assertEquals(
             GuidanceVerb.MOVE_DOWN,
-            solverWithZoom().next(frame(rect(0.5f, 0.42f, 0.5f, 0.4f))).verb
+            solverWithZoom().next(frameCentredAt(frameCy = 0.425f)).verb
         )
     }
 
@@ -381,19 +562,45 @@ class GuidanceSolverTest {
         )
     }
 
+    /**
+     * Pins [GuidanceSolver.realisingZoomRatio] on both sides of its 1.0 floor.
+     *
+     * WHAT IT PROVES NOW: the published ratio is a property of the FRAME - the
+     * magnification at which the saved photograph IS that frame. A frame spanning
+     * the preview on its long axis needs none (exactly 1.0); half the preview on
+     * that axis needs 2.0; a degenerate frame publishes the neutral 1.0 instead
+     * of an infinity a lens would chase.
+     *
+     * WHY THE OLD PREMISE WAS WRONG: this test used to bracket the old
+     * `scaleInLimit` (1.25..1.30) on `target.height / subject.height`. That
+     * comparison is gone: the app no longer asks the user to change how much of
+     * the frame the subject covers, so there is no size limit to pin. The ratio
+     * that remains has a hard floor at 1.0 - below it a lens would be asked to
+     * widen past the viewfinder, which cannot realise a crop of it - and that
+     * floor is what is pinned here, from both sides.
+     *
+     * BUG IT WOULD CATCH: a ratio that inverts the frame (a 0.5-wide frame
+     * publishing 0.5), or a degenerate frame producing an infinite ratio, which
+     * is the shape of the runaway zoom the recorded session shows.
+     */
     @Test
-    fun scaleInLimitIsPinnedOnBothSides() {
-        // Ratio 0.4 / 0.31 = 1.29: past the 1.25 limit but short of 1.30, so it
-        // must zoom in. This is the case that catches the limit being raised.
-        val slightlySmall = solverWithZoom().next(frame(rect(0.5f, 0.5f, 0.5f, 0.31f)))
-        assertTrue("ratio must be above the limit", slightlySmall.scaleRatio > 1.25f)
-        assertTrue("ratio must be below the raised limit", slightlySmall.scaleRatio < 1.30f)
-        assertEquals(GuidanceVerb.ZOOM_IN, slightlySmall.verb)
+    fun theRealisingRatioIsPinnedOnBothSidesOfItsFloor() {
+        // Spans the preview on its long axis: nothing to magnify.
+        assertNear(1f, GuidanceSolver.realisingZoomRatio(rect(0.5f, 0.5f, 0.5f, 1f)), 1e-6f)
+        // Half the preview wide: exactly one stop of magnification.
+        assertNear(2f, GuidanceSolver.realisingZoomRatio(rect(0.5f, 0.5f, 0.5f, 0.25f)), 1e-6f)
+        // A quarter: two stops. Still on the realising side of the floor.
+        assertNear(4f, GuidanceSolver.realisingZoomRatio(rect(0.5f, 0.5f, 0.25f, 0.2f)), 1e-6f)
 
-        // Ratio 0.4 / 0.34 = 1.18: inside the limit, so no zoom. This is the
-        // case that catches the limit being lowered.
-        val nearlyRightSize = solverWithZoom().next(frame(rect(0.5f, 0.5f, 0.5f, 0.34f)))
-        assertEquals(GuidanceVerb.HOLD_STILL, nearlyRightSize.verb)
+        // Below the floor there is no honest ratio at all: a frame wider than the
+        // preview cannot exist, and a degenerate one has nothing to magnify, so
+        // both publish the neutral 1.0 rather than a number the lens would chase.
+        assertNear(1f, GuidanceSolver.realisingZoomRatio(NormRect(0f, 0f, 0f, 0f)), 0f)
+        assertNear(
+            1f,
+            GuidanceSolver.realisingZoomRatio(NormRect(0.4f, 0.4f, 1.4f, 1.2f)),
+            0f
+        )
     }
 
     // --------------------------------------- test 6: one jittery frame is ignored
@@ -401,18 +608,24 @@ class GuidanceSolverTest {
     @Test
     fun aSingleJitteryFrameDoesNotChangeTheEmittedVerb() {
         val solver = solverWithZoom()
-        val leftOfTarget = rect(0.2f, 0.5f, 0.2f, 0.4f)
+        // The frame sits a third of a preview left of centre, and the subject is
+        // its own anchor, so the instruction is MOVE_RIGHT from the first frame.
+        val offCentre = frameCentredAt(frameCx = 0.2f)
 
-        var state = solver.next(frame(leftOfTarget))
+        var state = solver.next(offCentre)
         repeat(2) {
             advance(100L)
-            state = solver.next(frame(leftOfTarget))
+            state = solver.next(offCentre)
         }
         assertEquals(GuidanceVerb.MOVE_RIGHT, state.verb)
 
-        // One wild detector frame: the box jumps across the frame and collapses.
+        // One wild detector frame: the box jumps more than a frame to the RIGHT and
+        // collapses to a sliver, so the scene - and the frame riding it - appears
+        // to have crossed to the other side of the viewfinder entirely.
         advance(100L)
-        val jittered = solver.next(frame(rect(1.4f, 0.5f, 0.2f, 0.05f)))
+        val jittered = solver.next(
+            frame(subject = rect(1.4f, 0.5f, 0.2f, 0.05f), targetBox = rect(0.2f, 0.5f, 0.5f, 0.4f))
+        )
 
         assertEquals(GuidanceVerb.MOVE_RIGHT, jittered.verb)
         assertFalse(jittered.changedThisFrame)
@@ -421,20 +634,28 @@ class GuidanceSolverTest {
     @Test
     fun aPersistentChangeDoesEventuallyReplaceTheVerb() {
         val solver = solverWithZoom()
-        val leftOfTarget = rect(0.2f, 0.5f, 0.2f, 0.4f)
-        solver.next(frame(leftOfTarget))
+        solver.next(frameCentredAt(frameCx = 0.2f))
 
         // A real, sustained problem: highlights stay clipped from t = 100 ms.
         advance(100L)
-        assertEquals(GuidanceVerb.MOVE_RIGHT, solver.next(frame(leftOfTarget, highlights = 0.4f)).verb)
+        assertEquals(
+            GuidanceVerb.MOVE_RIGHT,
+            solver.next(frameCentredAt(frameCx = 0.2f, highlights = 0.4f)).verb
+        )
         advance(100L)
-        assertEquals(GuidanceVerb.MOVE_RIGHT, solver.next(frame(leftOfTarget, highlights = 0.4f)).verb)
+        assertEquals(
+            GuidanceVerb.MOVE_RIGHT,
+            solver.next(frameCentredAt(frameCx = 0.2f, highlights = 0.4f)).verb
+        )
         advance(149L)
-        assertEquals(GuidanceVerb.MOVE_RIGHT, solver.next(frame(leftOfTarget, highlights = 0.4f)).verb)
+        assertEquals(
+            GuidanceVerb.MOVE_RIGHT,
+            solver.next(frameCentredAt(frameCx = 0.2f, highlights = 0.4f)).verb
+        )
 
         // 250 ms after it was first seen, the new verb is allowed through.
         advance(1L)
-        val settled = solver.next(frame(leftOfTarget, highlights = 0.4f))
+        val settled = solver.next(frameCentredAt(frameCx = 0.2f, highlights = 0.4f))
         assertEquals(GuidanceVerb.REDUCE_EXPOSURE, settled.verb)
         assertTrue(settled.changedThisFrame)
     }
@@ -535,37 +756,69 @@ class GuidanceSolverTest {
 
     // --------------------------------------------------- test 9: reset()
 
+    /**
+     * [GuidanceSolver.reset] re-anchors, drops the average and restarts the latch.
+     *
+     * WHAT IT PROVES NOW: the frame is a region of the SCENE, so its position is
+     * measured from an anchor - the subject on the first frame after a reset. A
+     * reset therefore does not merely forget numbers: it makes the very next frame
+     * the new anchor, and the same subject box that meant MOVE_RIGHT a moment ago
+     * means HOLD_STILL afterwards, because it now describes the centre rather than
+     * a displacement from it. The smoothing average is gone (the first frame seeds
+     * it outright), and five more correct frames are needed to latch again.
+     *
+     * WHY THE OLD PREMISE WAS WRONG: the old test ended by asserting that the first
+     * frame after a reset still reported MOVE_RIGHT and kept the subject's own
+     * centre in `smoothedSubject`. That encoded "the reset only clears history and
+     * the same measurement survives", which was true when the error was measured
+     * against a box fixed in the viewfinder. Under this contract the anchor IS the
+     * reset's subject, so the first frame after it is by construction aligned - and
+     * asserting the old value would now pin a bug rather than a rule.
+     *
+     * BUG IT WOULD CATCH: a [GuidanceSolver.reset] that forgets to clear the anchor
+     * (the new frame would inherit the old scene's displacement), one that keeps the
+     * smoothed average (the first frame would be blended with a stale box), and one
+     * that leaves the aligned latch armed.
+     */
     @Test
     fun resetRestoresTheInitialState() {
         val solver = solverWithZoom()
 
-        // Build up history: four aligned frames, one short of latching.
-        repeat(4) {
-            solver.next(frame(centred))
-            advance(100L)
+        // The subject is where the scan found it, so the frame is at the centre.
+        assertEquals(GuidanceVerb.HOLD_STILL, solver.next(frame(centred)).verb)
+        advance(300L)
+
+        // The user pans away and holds it there: the frame leaves the centre and the
+        // average settles on the displaced subject.
+        repeat(20) {
+            solver.next(frame(movedBy(-0.2f)))
+            advance(300L)
         }
-        // The fifth frame latches ALIGNED, which is exactly what reset must undo.
-        assertEquals(GuidanceVerb.ALIGNED, solver.next(frame(centred)).verb)
+        assertEquals(GuidanceVerb.MOVE_RIGHT, solver.next(frame(movedBy(-0.2f))).verb)
+        assertNear(0.3f, liveSubject(solver).cx, 1e-3f)
+
         solver.reset()
 
         // History is gone: no smoothing average left over.
         assertNull(solver.smoothedSubject)
 
-        // The alignment streak restarted, so five more correct frames are needed.
-        repeat(4) {
-            val state = solver.next(frame(centred))
+        // The same frame that meant MOVE_RIGHT a moment ago is now the anchor of a
+        // fresh session, so it describes a frame sitting at the centre.
+        val firstFrameAfterReset = solver.next(frame(movedBy(-0.2f)))
+        assertEquals(GuidanceVerb.HOLD_STILL, firstFrameAfterReset.verb)
+        assertTrue(firstFrameAfterReset.changedThisFrame)
+        assertNear(0.3f, firstFrameAfterReset.smoothedSubject.cx, 1e-6f)
+
+        // The alignment streak restarted, so five correct frames are needed again:
+        // three more steady ones, and the fourth is the fifth of the new streak.
+        repeat(3) {
+            advance(300L)
+            val state = solver.next(frame(movedBy(-0.2f)))
             assertEquals(GuidanceVerb.HOLD_STILL, state.verb)
             assertFalse(state.isAligned)
-            advance(100L)
         }
-        assertEquals(GuidanceVerb.ALIGNED, solver.next(frame(centred)).verb)
-
-        // And the first frame after a reset is a fresh start, not a continuation.
-        solver.reset()
-        val firstFrameAfterReset = solver.next(frame(rect(0.2f, 0.5f, 0.2f, 0.4f)))
-        assertEquals(GuidanceVerb.MOVE_RIGHT, firstFrameAfterReset.verb)
-        assertTrue(firstFrameAfterReset.changedThisFrame)
-        assertNear(0.2f, firstFrameAfterReset.smoothedSubject.cx, 1e-6f)
+        advance(300L)
+        assertEquals(GuidanceVerb.ALIGNED, solver.next(frame(movedBy(-0.2f))).verb)
     }
 
     // ------------------------------------- test 10: a lost subject, mid-stream
@@ -601,8 +854,10 @@ class GuidanceSolverTest {
         // a zero-area box is a perfectly valid rectangle, so validating the
         // SMOOTHED box never sees the loss; the raw box is the only witness.
         val solver = solverWithZoom()
+        // The frame is a third of a preview left of centre on every frame, so the
+        // stream has a real instruction to lose.
         repeat(3) {
-            assertEquals(GuidanceVerb.MOVE_RIGHT, solver.next(frame(rect(0.2f, 0.5f, 0.2f, 0.4f))).verb)
+            assertEquals(GuidanceVerb.MOVE_RIGHT, solver.next(frameCentredAt(frameCx = 0.2f)).verb)
             advance(100L)
         }
 
@@ -670,18 +925,56 @@ class GuidanceSolverTest {
         assertNear(0.5f, liveSubject(solver).cx, 1e-6f)
     }
 
+    /**
+     * Recovery returns a real instruction, and the frame is still where the LOSS
+     * left it - not where the subject reappeared.
+     *
+     * WHAT IT PROVES NOW: the anchor survives a lost subject (see
+     * [GuidanceSolver.forgetSubject]). The subject is re-found somewhere else in
+     * the scene, so the recommended frame - which has not moved - is now off the
+     * viewfinder centre and the coach asks for the pan that brings it back. The
+     * stream then settles on ALIGNED once the user does it.
+     *
+     * WHY THE OLD PREMISE WAS WRONG: the old fixture recovered on the TARGET box
+     * and expected the stream to settle there. Under this contract recovering on
+     * the target box means the frame has been carried a fifth of a preview away
+     * from the centre, so "settling" there would be the app telling the user the
+     * shot is perfect while the frame sits visibly off-centre - and it is exactly
+     * the teleport that re-anchoring on recovery would produce.
+     *
+     * BUG IT WOULD CATCH: re-anchoring on the recovered box instead of keeping the
+     * scene's anchor (the frame would jump by however far the user moved while the
+     * subject was missing), and any ghost distance verb surviving the loss.
+     */
     @Test
     fun aSubjectLostMidStreamRecoversToASaneVerb() {
         val solver = solverWithZoom()
+        // The anchor: the subject at the viewfinder centre.
         repeat(3) {
-            solver.next(frame(rect(0.2f, 0.5f, 0.2f, 0.4f)))
+            solver.next(frame(centred))
             advance(100L)
         }
         assertEquals(GuidanceVerb.SUBJECT_LOST, solver.next(frame(NormRect(0.5f, 0.5f, 0.5f, 0.5f))).verb)
 
-        // The subject comes back, centred. The stream must return to a real
-        // instruction and then settle, never to a zoom request derived from the
-        // ghost box.
+        // The subject comes back a fifth of a preview to the right. The frame has
+        // not moved, so it is now right of the centre and has to be walked back.
+        //
+        // Four frames, not one: the lost message is already on screen, and the
+        // 250 ms window protects an instruction that is up there even when the
+        // next frame has something better to say.
+        val afterLoss = mutableListOf<GuidanceState>()
+        repeat(4) {
+            advance(100L)
+            afterLoss.add(solver.next(frame(movedBy(0.2f))))
+        }
+        assertEquals(GuidanceVerb.MOVE_LEFT, afterLoss.last().verb)
+        assertNear(0.7f, liveFrameCentre(solver).first, 1e-6f)
+        assertFalse(
+            "no distance verb may survive recovery: ${afterLoss.last().verb}",
+            afterLoss.last().verb in DISTANCE_VERBS
+        )
+
+        // The user pans back and the stream settles.
         val seen = mutableListOf<GuidanceVerb>()
         repeat(12) {
             advance(100L)
@@ -833,12 +1126,11 @@ class GuidanceSolverTest {
         // time was always zero, so the correction never came out.
         nowMs = 5_000L
         val solver = solverWithZoom()
-        val leftOfTarget = rect(0.2f, 0.5f, 0.2f, 0.4f)
-        assertEquals(GuidanceVerb.MOVE_RIGHT, solver.next(frame(leftOfTarget)).verb)
+        assertEquals(GuidanceVerb.MOVE_RIGHT, solver.next(frameCentredAt(frameCx = 0.2f)).verb)
 
         var promoted = false
         repeat(300) {
-            val state = solver.next(frame(leftOfTarget, highlights = 0.4f))
+            val state = solver.next(frameCentredAt(frameCx = 0.2f, highlights = 0.4f))
             if (state.verb == GuidanceVerb.REDUCE_EXPOSURE) {
                 promoted = true
             }
@@ -854,8 +1146,16 @@ class GuidanceSolverTest {
         // the pending verb was frozen until the wall clock caught up again.
         nowMs = 5_000L
         val solver = solverWithZoom()
-        val leftOfTarget = rect(0.2f, 0.5f, 0.2f, 0.4f)
-        assertEquals(GuidanceVerb.MOVE_RIGHT, solver.next(frame(leftOfTarget)).verb)
+        assertEquals(GuidanceVerb.MOVE_RIGHT, solver.next(frameCentredAt(frameCx = 0.2f)).verb)
+
+        // The new instruction arrives while the clock is still sane, so its window
+        // starts at 5_100 - and the jump below puts the wall clock five seconds
+        // BEHIND that start, which is the case that used to freeze it.
+        nowMs = 5_100L
+        assertEquals(
+            GuidanceVerb.MOVE_RIGHT,
+            solver.next(frameCentredAt(frameCx = 0.2f, highlights = 0.4f)).verb
+        )
 
         // The clock jumps back to 100 and crawls forward one millisecond per
         // frame; it never climbs back past the pre-jump reading during the test.
@@ -864,7 +1164,7 @@ class GuidanceSolverTest {
         repeat(300) {
             nowMs = wallClock
             wallClock += 1L
-            val state = solver.next(frame(leftOfTarget, highlights = 0.4f))
+            val state = solver.next(frameCentredAt(frameCx = 0.2f, highlights = 0.4f))
             if (state.verb == GuidanceVerb.REDUCE_EXPOSURE) {
                 promoted = true
             }
@@ -878,51 +1178,50 @@ class GuidanceSolverTest {
 
     @Test
     fun aHeldVerbPublishesTheDeltasThatBelongToIt() {
-        // Establish MOVE_RIGHT, then jump the subject to the far right. For the
-        // whole persistence window the state must keep saying MOVE_RIGHT *and*
-        // keep the positive deltaCx that produced it; publishing the new frame's
-        // negative delta beside the old verb is two opposite instructions in one
-        // object and makes a closed loop overshoot.
+        // Establish MOVE_RIGHT with the frame a third of a preview left of centre,
+        // then jump the subject far to the right, which drags the frame across the
+        // viewfinder. For the whole persistence window the state must keep saying
+        // MOVE_RIGHT *and* keep the positive deltaCx that produced it; publishing
+        // the new frame's negative delta beside the old verb is two opposite
+        // instructions in one object and makes a closed loop overshoot.
         val solver = solverWithZoom()
-        val leftOfTarget = rect(0.2f, 0.5f, 0.2f, 0.4f)
-        val rightOfTarget = rect(0.9f, 0.5f, 0.2f, 0.4f)
+        val offCentre = rect(0.2f, 0.5f, 0.5f, 0.4f)
+        val jumped = rect(1.7f, 0.5f, 0.5f, 0.4f)
 
-        val established = solver.next(frame(leftOfTarget))
+        val established = solver.next(frame(subject = offCentre, targetBox = offCentre))
         assertEquals(GuidanceVerb.MOVE_RIGHT, established.verb)
         val establishedDelta = established.deltaCx
         assertNear(0.3f, establishedDelta, 1e-4f)
 
         advance(100L)
-        val firstHeld = solver.next(frame(rightOfTarget))
+        val firstHeld = solver.next(frame(subject = jumped, targetBox = offCentre))
         assertEquals(GuidanceVerb.MOVE_RIGHT, firstHeld.verb)
         assertVerbAgreesWithDeltas(firstHeld)
         assertNear(establishedDelta, firstHeld.deltaCx, 1e-6f)
 
-        // By now the live geometry has already crossed to the other side, so the
-        // published delta can only still be positive because it belongs to the
-        // verb being shown.
+        // By now the live geometry has already carried the frame across the
+        // viewfinder centre, so the published delta can only still be positive
+        // because it belongs to the verb being shown.
         advance(100L)
-        val secondHeld = solver.next(frame(rightOfTarget))
-        assertTrue("the live box must have crossed the target", liveSubject(solver).cx > 0.5f)
+        val secondHeld = solver.next(frame(subject = jumped, targetBox = offCentre))
+        assertTrue(
+            "the live frame must have crossed the centre",
+            liveFrameCentre(solver).first > 0.5f
+        )
         assertEquals(GuidanceVerb.MOVE_RIGHT, secondHeld.verb)
         assertVerbAgreesWithDeltas(secondHeld)
         assertNear(establishedDelta, secondHeld.deltaCx, 1e-6f)
         assertFalse("a held verb is not a change", secondHeld.changedThisFrame)
 
         advance(100L)
-        val thirdHeld = solver.next(frame(rightOfTarget))
+        val thirdHeld = solver.next(frame(subject = jumped, targetBox = offCentre))
         assertEquals(GuidanceVerb.MOVE_RIGHT, thirdHeld.verb)
         assertVerbAgreesWithDeltas(thirdHeld)
 
-        advance(100L)
-        val fourthHeld = solver.next(frame(rightOfTarget))
-        assertEquals(GuidanceVerb.MOVE_RIGHT, fourthHeld.verb)
-        assertVerbAgreesWithDeltas(fourthHeld)
-
         // Once the window expires the state switches verb and measurements
         // together, so there is never a frame that mixes the two.
-        advance(100L)
-        val flipped = solver.next(frame(rightOfTarget))
+        advance(50L)
+        val flipped = solver.next(frame(subject = jumped, targetBox = offCentre))
         assertEquals(GuidanceVerb.MOVE_LEFT, flipped.verb)
         assertVerbAgreesWithDeltas(flipped)
         assertTrue("the new delta must be negative", flipped.deltaCx < 0f)
@@ -960,18 +1259,29 @@ class GuidanceSolverTest {
 
     @Test
     fun holdStillIsShownBeforeAlignedOnTheNormalPath() {
-        // An established MOVE_RIGHT followed by eight correct frames used to go
-        // straight from MOVE_RIGHT to ALIGNED: the user never saw "steady", the
-        // stale arrow was shown until the badge claimed the shot was perfect.
+        // An established MOVE_RIGHT followed by correct frames used to go straight
+        // to ALIGNED: the user never saw "steady", the stale arrow was shown until
+        // the badge claimed the shot was perfect.
         //
         // The frames are 33 ms apart on purpose. At a realistic preview rate the
         // five-frame aligned streak (165 ms) arrives before the 250 ms
         // persistence window, so the gate alone cannot be relied on to show
         // HOLD_STILL first; the latch has to insist on it.
         val solver = solverWithZoom()
-        val leftOfTarget = rect(0.2f, 0.5f, 0.2f, 0.4f)
-        assertEquals(GuidanceVerb.MOVE_RIGHT, solver.next(frame(leftOfTarget)).verb)
 
+        // The subject where the scan found it: the frame is at the centre.
+        assertEquals(GuidanceVerb.HOLD_STILL, solver.next(frame(centred)).verb)
+
+        // The user pans away and the frame leaves the centre. Long gaps here so
+        // that each frame's raw decision is the one that comes out.
+        advance(300L)
+        assertEquals(GuidanceVerb.HOLD_STILL, solver.next(frame(movedBy(-0.2f))).verb)
+        advance(300L)
+        assertEquals(GuidanceVerb.HOLD_STILL, solver.next(frame(movedBy(-0.2f))).verb)
+        advance(300L)
+        assertEquals(GuidanceVerb.MOVE_RIGHT, solver.next(frame(movedBy(-0.2f))).verb)
+
+        // The user pans back onto the frame.
         val seen = mutableListOf<GuidanceVerb>()
         repeat(16) {
             advance(33L)
@@ -995,11 +1305,22 @@ class GuidanceSolverTest {
         val solver = solverWithZoom()
         var previous: GuidanceVerb? = null
 
-        // Start with a correction, then go correct for long enough to latch.
-        // 33 ms frames, for the same reason as the test above: at a realistic
-        // preview rate the aligned streak would otherwise outrun the gate.
-        solver.next(frame(rect(0.15f, 0.5f, 0.2f, 0.4f)))
-        for (index in 0 until 16) {
+        // Start with the frame off centre, then bring it back for long enough to
+        // latch. 33 ms frames, for the same reason as the test above: at a
+        // realistic preview rate the aligned streak would otherwise outrun the
+        // gate.
+        solver.next(frame(centred))
+        advance(300L)
+        solver.next(frame(movedBy(-0.35f)))
+        advance(300L)
+        assertEquals(
+            "the fixture must start with a correction, or the test proves nothing",
+            GuidanceVerb.MOVE_RIGHT,
+            solver.next(frame(movedBy(-0.35f))).verb
+        )
+        previous = GuidanceVerb.MOVE_RIGHT
+
+        for (index in 0 until 20) {
             advance(33L)
             val verb = solver.next(frame(centred)).verb
             if (verb == GuidanceVerb.ALIGNED && previous != GuidanceVerb.ALIGNED) {
@@ -1018,26 +1339,39 @@ class GuidanceSolverTest {
 
     // ----------------------------------------------------------- extra guards
 
+    /**
+     * Everything inside the dead band holds still, on both axes at once.
+     *
+     * WHAT IT PROVES NOW: a frame 0.04 right of the centre and 0.04 above it is
+     * inside the 0.07 band on both axes, so it is not a correction. The offsets
+     * are the FRAME's, made exact by [frameCentredAt].
+     *
+     * WHY THE OLD PREMISE WAS WRONG: the old fixture placed the SUBJECT 0.04 right
+     * of the target, which under the anchor rule measures 0.0 - the test passed
+     * while proving nothing at all about the dead band, and would have passed just
+     * as happily with the tolerance set to zero. It is rewritten rather than left
+     * alone because a green test that cannot fail is worse than a red one.
+     */
     @Test
     fun errorsInsideToleranceHoldStill() {
-        // dx = -0.04, dy = +0.04, scale = 0.4 / 0.42 = 0.952: all inside tolerance.
-        val nearlyCentred = rect(0.54f, 0.46f, 0.5f, 0.42f)
-
-        val state = solverWithZoom().next(frame(nearlyCentred))
+        // deltaCx = -0.04, deltaCy = +0.04: inside tolerance on both axes.
+        val state = solverWithZoom().next(frameCentredAt(frameCx = 0.54f, frameCy = 0.46f))
 
         assertEquals(GuidanceVerb.HOLD_STILL, state.verb)
+        assertNear(-0.04f, state.deltaCx, 1e-5f)
+        assertNear(0.04f, state.deltaCy, 1e-5f)
     }
 
     @Test
     fun changedThisFrameIsTrueOnlyOnARealTransition() {
         val solver = solverWithZoom()
-        val leftOfTarget = rect(0.2f, 0.5f, 0.2f, 0.4f)
+        val offCentre = frameCentredAt(frameCx = 0.2f)
 
-        val first = solver.next(frame(leftOfTarget))
+        val first = solver.next(offCentre)
         assertTrue(first.changedThisFrame)
 
         advance(100L)
-        val second = solver.next(frame(leftOfTarget))
+        val second = solver.next(offCentre)
         assertEquals(GuidanceVerb.MOVE_RIGHT, second.verb)
         assertFalse(second.changedThisFrame)
     }
@@ -1061,5 +1395,36 @@ class GuidanceSolverTest {
 
         advance(100L)
         assertFalse(solver.next(frame(NormRect(0.5f, 0.5f, 0.5f, 0.5f))).changedThisFrame)
+    }
+
+    private companion object {
+        /**
+         * Width of the recommended frame the fixtures hand the solver: half a preview.
+         *
+         * With a height of [FRAME_HEIGHT] the frame-realising zoom is
+         * `1 / max(0.5, 0.4) = 2.0`, a number that no size comparison can produce
+         * by accident, which is what lets the tests tell the new ratio from the
+         * old one.
+         */
+        const val FRAME_WIDTH = 0.5f
+
+        /** Height of the recommended frame the fixtures hand the solver. */
+        const val FRAME_HEIGHT = 0.4f
+
+        /**
+         * The verbs that ask the user to change distance or the lens to change reach.
+         *
+         * WHY a named set: the product has no such advice any more - a user can be
+         * against a wall, on a cliff edge or in a crowd exactly when it would be
+         * given - so several tests assert that none of these is ever emitted. The
+         * enum cases remain so an exhaustive `when` still compiles; nothing may
+         * produce them.
+         */
+        val DISTANCE_VERBS: Set<GuidanceVerb> = setOf(
+            GuidanceVerb.ZOOM_IN,
+            GuidanceVerb.ZOOM_OUT,
+            GuidanceVerb.STEP_CLOSER,
+            GuidanceVerb.STEP_BACK
+        )
     }
 }

@@ -178,157 +178,213 @@ class CoachControllerTest {
         assertEquals(CoachConfig().initialZoom, controller.snapshot().zoomRatio, 0f)
     }
 
+    /**
+     * The frame is realised by exactly ONE zoom, and that zoom is the one that makes the
+     * photograph BE the recommended frame.
+     *
+     * WHAT IT PROVES NOW: `SetZoom` is not a ladder and it is not a size correction. It is
+     * issued once, on the edge into ARMED, with `ratio = 1 / max(frame.width,
+     * frame.height)` - the smallest magnification that keeps the whole recommended frame
+     * inside the picture - and never again for the shot.
+     *
+     * WHY THE OLD PREMISE WAS WRONG: the old test fed a subject permanently 1.6x too small
+     * and asserted a converging ladder: at least two commands, each within one step of the
+     * last, spaced by the rate limit, climbing to the device ceiling. The product no longer
+     * judges the subject's size at all, so there is nothing to converge on and no rate
+     * limit or ceiling to respect - the assertions are replaced by the single-command
+     * contract that made them unnecessary.
+     *
+     * BUG IT WOULD CATCH: a zoom issued before ARMED, more than one zoom for a shot, or a
+     * ratio computed from the subject's size instead of the frame's.
+     */
     @Test
-    fun autoZoom_convergesOnATooSmallSubjectWithoutOvershooting() {
+    fun oneZoomOnTheEdgeIntoArmedRealisesTheFrame() {
         val config = CoachConfig()
         val controller = CoachController(config)
-        val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), subjectDetection())
-        controller.scan()
+        controller.onFrame(frame(ts), zoomSceneSubject())
+        requireNotNull(controller.scan()) { "scan must pick a target" }
+        val target = requireNotNull(controller.snapshot().targetFrame) {
+            "a successful scan must commit a frame-space target"
+        }
+        // The frame is a crop, so it needs realising: this one spans three quarters of
+        // the preview's height, which is a magnification of 4/3.
+        val wanted = 1f / maxOf(target.width, target.height)
+        assertTrue("the fixture must need a zoom, or it proves nothing", wanted > 1f)
 
-        // A subject permanently 1.6x too small: the ratio never improves, so the
-        // controller must climb toward the device ceiling in bounded, spaced steps.
-        val smallSubject = scaledAbout(target, 1f / 1.6f)
+        controller.anchorOnScanScene(zoomSceneSubject(), 1L)
+        val walked = walkedToCentre(target, zoomSceneSubject())
+
         val ratios = ArrayList<Float>()
-        val frameIndexes = ArrayList<Int>()
-        repeat(60) { index ->
+        var armedEdges = 0
+        var zoomsOffAnArmedEdge = 0
+        repeat(60) {
             ts += FRAME_MS
-            for (command in controller.onFrame(frame(ts), asDetectRect(smallSubject))) {
+            val wasArmed = controller.mode == CoachMode.ARMED
+            val batch = controller.onFrame(frame(ts), walked)
+            val isArmed = controller.mode == CoachMode.ARMED
+            if (isArmed && !wasArmed) armedEdges++
+            for (command in batch) {
                 if (command is CoachCommand.SetZoom) {
                     ratios.add(command.ratio)
-                    frameIndexes.add(index)
+                    if (!(isArmed && !wasArmed)) zoomsOffAnArmedEdge++
                 }
             }
         }
 
-        assertTrue("the zoom must actually move", ratios.size >= 2)
-        var previous = config.initialZoom
-        for (ratio in ratios) {
-            // Never more than one step in either direction.
-            assertTrue(
-                "zoom $ratio overshoots the step limit above $previous",
-                ratio <= previous * config.zoomStepLimit + EPSILON
-            )
-            assertTrue(
-                "zoom $ratio undershoots the step floor below $previous",
-                ratio >= previous * ZOOM_STEP_FLOOR - EPSILON
-            )
-            assertTrue("zoom $ratio leaves the device range", ratio in config.minZoom..config.maxZoom)
-            assertTrue("the zoom must converge upward, got $ratio after $previous", ratio > previous)
-            previous = ratio
-        }
-        // Rate limited: consecutive commands are at least the configured gap apart.
-        for (i in 1 until frameIndexes.size) {
-            assertTrue(
-                "zoom commands ${frameIndexes[i - 1]} and ${frameIndexes[i]} are too close",
-                frameIndexes[i] - frameIndexes[i - 1] >= config.zoomRateLimitFrames
-            )
-        }
-        // It stops at the ceiling instead of asking for the same ratio forever.
-        assertTrue(ratios.last() <= config.maxZoom + EPSILON)
-        assertEquals(config.maxZoom, controller.snapshot().zoomRatio, EPSILON)
-    }
-
-    @Test
-    fun autoZoom_aDeviceThatRespondsConvergesAndThenStops() {
-        val controller = CoachController()
-        val target = targetRect()
-        var ts = 0L
-        controller.onFrame(frame(ts), subjectDetection())
-        controller.scan()
-
-        // Simulated lens: the subject grows exactly as much as the zoom asks it
-        // to, which is what a real sensor does. The controller must notice the
-        // ratio has come good and stop asking.
-        val baseSubject = scaledAbout(target, 1f / 1.6f)
-        var deviceZoom = 1f
-        var zooms = 0
-        repeat(40) {
-            ts += FRAME_MS
-            val subject = scaledAbout(baseSubject, deviceZoom)
-            for (command in controller.onFrame(frame(ts), asDetectRect(subject))) {
-                if (command is CoachCommand.SetZoom) {
-                    zooms++
-                    deviceZoom = command.ratio
-                }
-            }
-        }
-
-        assertTrue("the zoom must respond at least once", zooms >= 1)
-        val finalScaleRatio = target.height / (baseSubject.height * deviceZoom)
-        assertTrue(
-            "the subject must end up the right size, ratio was $finalScaleRatio",
-            finalScaleRatio in 0.80f..1.25f
+        assertEquals("the frame must be realised by exactly one zoom", 1, ratios.size)
+        assertEquals("and that zoom belongs to the edge into ARMED", 0, zoomsOffAnArmedEdge)
+        assertEquals("the framing must lock exactly once", 1, armedEdges)
+        assertEquals(
+            "the ratio is the magnification that realises the frame",
+            wanted.coerceIn(config.minZoom, config.maxZoom).toDouble(),
+            ratios.first().toDouble(),
+            EPSILON.toDouble(),
         )
-        // Converged, so no command has been issued for the last many frames.
-        val zoomAtEnd = controller.snapshot().zoomRatio
-        repeat(30) {
-            ts += FRAME_MS
-            val subject = scaledAbout(baseSubject, deviceZoom)
-            for (command in controller.onFrame(frame(ts), asDetectRect(subject))) {
-                if (command is CoachCommand.SetZoom) {
-                    assertEquals("the zoom must not creep once converged", zoomAtEnd, command.ratio, 0f)
-                }
-            }
-        }
     }
 
+    /**
+     * A lens that grants the ratio is not asked again, and the shot still lands once.
+     *
+     * WHAT IT PROVES NOW: the controller asks the lens for one specific magnification,
+     * reads back what the lens granted, and stops. There is no convergence loop to run and
+     * therefore nothing that can creep once the lens has arrived; the shutter fires on the
+     * dwell, which does not depend on the lens at all.
+     *
+     * WHY THE OLD PREMISE WAS WRONG: this used to simulate a lens whose answer to every
+     * command was a 1.6x-larger subject and assert that the size ratio converged into
+     * 0.80..1.25 and that no command crept afterwards. "The subject ends up the right
+     * size" is not a property of the product: the frame is a crop of the live view, so the
+     * photograph is the right size by construction.
+     *
+     * BUG IT WOULD CATCH: a second zoom after the lens has answered (the ladder's
+     * creep), and a shutter that never fires because it is waiting on the lens.
+     */
     @Test
-    fun neverZoomsWhileArmed() {
-        // The zoom trigger is deliberately widened here (1.1 instead of 1.25) so
-        // that the guard, not the trigger, is what decides: the subject is 1.2x
-        // too small, which the solver accepts as aligned but which the zoom rule
-        // would otherwise want to correct. Auto-capture is off so that the ARMED
-        // window stays open for every frame of the run instead of ending at the
-        // shutter.
-        val config = CoachConfig(zoomInTriggerRatio = 1.1f, enableAutoCapture = false)
-        val controller = CoachController(config)
-        val target = targetRect()
+    fun aLensThatGrantsTheRatioIsNotAskedAgainAndTheShotStillLands() {
+        val controller = CoachController(CoachConfig())
         var ts = 0L
-        controller.onFrame(frame(ts), subjectDetection())
-        controller.scan()
+        controller.onFrame(frame(ts), zoomSceneSubject())
+        requireNotNull(controller.scan()) { "scan must pick a target" }
+        val target = requireNotNull(controller.snapshot().targetFrame) {
+            "a successful scan must commit a frame-space target"
+        }
+        controller.anchorOnScanScene(zoomSceneSubject(), 1L)
+        val walked = walkedToCentre(target, zoomSceneSubject())
 
-        val slightlySmall = scaledAbout(target, 1f / 1.2f)
-        val detection = asDetectRect(slightlySmall)
-        var zoomsWhileGuiding = 0
-        var zoomsWhileArmed = 0
-        repeat(40) {
+        var zooms = 0
+        var captures = 0
+        var appliedRatio = 0f
+        repeat(60) {
             ts += FRAME_MS
-            val modeBefore = controller.mode
-            val batch = controller.onFrame(frame(ts), detection)
-            val zoomed = batch.any { it is CoachCommand.SetZoom }
-            if (zoomed) {
-                if (modeBefore == CoachMode.ARMED || controller.mode == CoachMode.ARMED) {
-                    zoomsWhileArmed++
-                } else {
-                    zoomsWhileGuiding++
+            for (command in controller.onFrame(frame(ts), walked)) {
+                when (command) {
+                    is CoachCommand.SetZoom -> {
+                        zooms++
+                        // The lens grants exactly what it was asked for.
+                        appliedRatio = command.ratio
+                        controller.onZoomApplied(command.ratio)
+                    }
+                    CoachCommand.Capture -> captures++
+                    CoachCommand.ClearGuidance,
+                    CoachCommand.HapticTick,
+                    is CoachCommand.Instruction,
+                    is CoachCommand.ShowTarget -> Unit
                 }
             }
         }
 
-        // Non-vacuous: the widened trigger does fire while guiding.
-        assertTrue("the widened trigger must zoom while guiding", zoomsWhileGuiding >= 1)
-        // And it never fires once the framing is armed.
-        assertEquals("zooming while armed breaks the alignment it just earned", 0, zoomsWhileArmed)
+        assertEquals("the lens must be asked exactly once", 1, zooms)
+        assertEquals("and the shot must be taken exactly once", 1, captures)
+        assertEquals(
+            "the readout is the granted ratio",
+            appliedRatio.toDouble(),
+            controller.snapshot().zoomRatio.toDouble(),
+            EPSILON.toDouble(),
+        )
+    }
+
+    /**
+     * The zoom belongs to the EDGE into ARMED and never to a frame inside it.
+     *
+     * WHAT IT PROVES NOW: this is the inverse of the rule the test used to assert. The
+     * product wants exactly one lens move, at the instant the framing locks, so that the
+     * zoom has landed before the shutter does. A second move while the user is holding an
+     * armed frame would pull the picture out from under a shot they have already framed.
+     *
+     * WHY THE OLD PREMISE WAS WRONG: it asserted that the coach NEVER zooms while armed -
+     * a guard that existed because the old zoom was a size correction, and any size
+     * correction at that moment would break the alignment it had just earned. Under the
+     * new contract the armed edge is precisely WHERE the zoom belongs; what must never
+     * happen is a zoom on any frame after it. Auto-capture is off so the ARMED window stays
+     * open for every frame of the run instead of ending at the shutter.
+     *
+     * BUG IT WOULD CATCH: a zoom re-issued on every armed frame, and a zoom that never
+     * fires at all on a frame that needs realising.
+     */
+    @Test
+    fun zoomsOnceOnTheEdgeIntoArmedAndNeverAgain() {
+        val controller = CoachController(CoachConfig(enableAutoCapture = false))
+        var ts = 0L
+        controller.onFrame(frame(ts), zoomSceneSubject())
+        requireNotNull(controller.scan()) { "scan must pick a target" }
+        val target = requireNotNull(controller.snapshot().targetFrame) {
+            "a successful scan must commit a frame-space target"
+        }
+        controller.anchorOnScanScene(zoomSceneSubject(), 1L)
+        val walked = walkedToCentre(target, zoomSceneSubject())
+
+        var zoomsOnTheArmedEdge = 0
+        var zoomsInsideArmed = 0
+        var armedFrames = 0
+        repeat(60) {
+            ts += FRAME_MS
+            val wasArmed = controller.mode == CoachMode.ARMED
+            val batch = controller.onFrame(frame(ts), walked)
+            val isArmed = controller.mode == CoachMode.ARMED
+            if (isArmed) armedFrames++
+            for (command in batch) {
+                if (command is CoachCommand.SetZoom) {
+                    if (isArmed && !wasArmed) zoomsOnTheArmedEdge++ else zoomsInsideArmed++
+                }
+            }
+        }
+
+        assertTrue("the fixture must hold an armed frame, or it proves nothing", armedFrames > 1)
+        assertEquals("the frame is realised once, on the lock", 1, zoomsOnTheArmedEdge)
+        assertEquals("zooming inside an armed frame breaks the shot it just earned", 0, zoomsInsideArmed)
     }
 
     // ------------------------------------------------------------------
     // Subject loss
     // ------------------------------------------------------------------
 
+    /**
+     * A lost subject is reported once, and the coach returns to watching.
+     *
+     * WHY THE FIXTURE CHANGED: the old fixture fed a subject 0.10 to the right of the
+     * target box, which under the anchor rule holds the frame exactly where the crop was
+     * chosen. For this scene that happens to be the viewfinder centre, so the coach armed
+     * within a few frames of the subject vanishing - the tracker's five coasted frames were
+     * enough to fill the dwell - and the automatic shutter fired before the loss could ever
+     * be reported. The test then measured zero ClearGuidance for a reason that had nothing
+     * to do with the rule it is about. A scene whose frame is genuinely off-centre keeps
+     * the coach in GUIDING, which is the state the rule applies to.
+     *
+     * BUG IT WOULD CATCH: a lost subject that is never reported (the caption stays up over a
+     * subject the app cannot see), and one that is reported on every frame of the loss
+     * (the presenter tears down and rebuilds its overlay thirty times a second).
+     */
     @Test
     fun subjectLost_clearsGuidanceOnceAndReturnsToWatching() {
         val controller = CoachController()
-        val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), subjectDetection())
-        controller.scan()
+        controller.onFrame(frame(ts), zoomSceneSubject())
+        requireNotNull(controller.scan()) { "scan must pick a target" }
 
-        val offTarget = asDetectRect(offsetBy(target, 0.10f, 0f))
         repeat(3) {
             ts += FRAME_MS
-            controller.onFrame(frame(ts), offTarget)
+            controller.onFrame(frame(ts), zoomSceneSubject())
         }
         assertEquals(CoachMode.GUIDING, controller.mode)
 
@@ -402,21 +458,44 @@ class CoachControllerTest {
         assertTrue("40 distinct frames is well past the dwell", distinctFrames >= CoachConfig().autoCaptureDwellFrames)
     }
 
+    /**
+     * A caption is emitted only when the verb changes.
+     *
+     * WHY THE FIXTURE CHANGED: the old fixture offset the subject 0.10 from the target box
+     * and expected MOVE_LEFT. Under the anchor rule a subject that never moves is its own
+     * anchor, so the frame stayed exactly where the crop was chosen - which for that scene
+     * was the viewfinder centre - and the coach said HOLD_STILL from the first frame. There
+     * was no verb to hold, so the test's first assertion failed and the rule it exists for
+     * was never reached. The pan the product actually asks for is a MOVEMENT of the subject
+     * relative to the anchor, and that is what the fixture now does.
+     *
+     * BUG IT WOULD CATCH: re-setting the identical caption on every frame - pure
+     * recomposition thirty times a second, and a haptic/sound path that fires continuously
+     * on a stable scene.
+     */
     @Test
     fun instruction_isEmittedOnlyWhenTheVerbChanges() {
         val controller = CoachController()
-        val target = targetRect()
         var ts = 0L
-        controller.onFrame(frame(ts), subjectDetection())
-        controller.scan()
-
-        // Twelve frames with the subject in the same wrong place: one caption.
-        val offTarget = asDetectRect(offsetBy(target, 0.10f, 0f))
+        val scene = zoomSceneSubject()
+        controller.onFrame(frame(ts), scene)
+        requireNotNull(controller.scan()) { "scan must pick a target" }
+        // The anchor: the scene the frame was chosen from, one frame after the scan. The
+        // frame is a crop of it, and that crop is left of and below the viewfinder centre,
+        // so the coach's first instruction is about bringing it in.
+        ts = 1L
         val firstVerbs = ArrayList<GuidanceVerb>()
+        firstVerbs.addAll(
+            controller.onFrame(frame(ts), scene)
+                .filterIsInstance<CoachCommand.Instruction>()
+                .map { it.verb }
+        )
+
+        // Twelve more frames with the scene exactly where it was: no second caption.
         repeat(12) {
             ts += FRAME_MS
             firstVerbs.addAll(
-                controller.onFrame(frame(ts), offTarget)
+                controller.onFrame(frame(ts), scene)
                     .filterIsInstance<CoachCommand.Instruction>()
                     .map { it.verb }
             )
@@ -424,11 +503,16 @@ class CoachControllerTest {
         assertEquals("the same verb must not be re-emitted every frame", 1, firstVerbs.size)
         assertEquals(GuidanceVerb.MOVE_LEFT, firstVerbs.first())
 
-        // The subject moves to the other side: exactly one new caption, and it
-        // is a different verb. The loop is longer than the first one because the
-        // solver has to smooth the box across the frame AND hold the new verb for
+        // The user pans the other way, so the frame crosses the viewfinder centre: exactly
+        // one new caption, and it is a different verb. The loop is longer than the first one
+        // because the solver has to smooth the box across the pan AND hold the new verb for
         // its 250 ms persistence window before it is allowed to change.
-        val otherSide = asDetectRect(offsetBy(target, -0.10f, 0f))
+        val otherSide = DetectRect(
+            left = scene.left - 0.20f,
+            top = scene.top,
+            right = scene.right - 0.20f,
+            bottom = scene.bottom,
+        )
         val secondVerbs = ArrayList<GuidanceVerb>()
         repeat(30) {
             ts += FRAME_MS
@@ -799,6 +883,17 @@ class CoachControllerTest {
     /** The subject box the detector reports for [scene]. */
     private fun subjectDetection(): DetectRect = DetectRect(0.30f, 0.30f, 0.70f, 0.70f)
 
+    /**
+     * A scene whose recommended frame is a CROP that needs realising.
+     *
+     * WHY not [subjectDetection]: the frame the scorer picks for that subject spans the
+     * preview's full height, so its realising zoom is exactly 1.0 and no `SetZoom` is ever
+     * issued - which would make every zoom test here vacuous. A subject 0.4 tall in a 4:3
+     * buffer gets a frame three quarters of the preview tall, i.e. a magnification of 4/3,
+     * and the crop sits off the viewfinder centre so the coach has something to say.
+     */
+    private fun zoomSceneSubject(): DetectRect = DetectRect(0.35f, 0.30f, 0.65f, 0.70f)
+
     /** A frame the way the analyser would hand it over: flat mid-grey. */
     private fun frame(timestampMs: Long): CoachFrame = frameWithLuma(LUMA_MID, timestampMs)
 
@@ -864,9 +959,6 @@ class CoachControllerTest {
 
         /** Float slack for ratio comparisons. */
         const val EPSILON = 1e-4f
-
-        /** Mirrors CoachController's documented lower zoom step bound. */
-        const val ZOOM_STEP_FLOOR = 0.8f
 
         /**
          * Analysis buffer size. Small on purpose - the controller scans the whole

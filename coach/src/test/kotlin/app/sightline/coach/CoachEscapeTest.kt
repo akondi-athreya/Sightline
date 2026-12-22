@@ -51,16 +51,31 @@ import org.junit.Test
  * never captures and gives up at frame 68 with a 30-frame budget.
  */
 /**
- * SKIPPED, not deleted — 2026-12-21.
+ * RUNNING AGAIN — 2026-12-22.
  *
  * These seven tests were written against stand-in implementations of the guidance solver and
- * frame scorer (the real files were not in the author's bundle). Against the real solver the
- * synthetic scenes never reach ALIGNED, so every one of them fails for a reason that says
- * nothing about the product. A dedicated test-repair pass is rewriting them against the real
- * fixtures; this class is ignored rather than removed so the gap stays visible in the report
- * instead of quietly disappearing.
+ * frame scorer, and were skipped on 2026-12-21 because against the real solver the synthetic
+ * scenes never reached ALIGNED: the old contract compared the SUBJECT with the target box, and
+ * this fixture feeds the box back in as the subject, which aligned only when the crop was the
+ * subject's own size.
+ *
+ * They run again, unchanged in substance, because the redesigned contract makes the fixture
+ * valid on its own terms: the recommended frame is a crop of the live view and alignment is
+ * the frame's centre reaching the viewfinder's centre. The crop the scorer picks for a centred
+ * 0.4-tall subject IS centred, so a mid-grey frame is an aligned frame, and the scene below -
+ * three blown-out frames then nine clean ones - is exactly the oscillating alignment these
+ * tests are about. The subject's size is no longer part of any rule they exercise.
+ *
+ * WHY THEY ARE WORTH RUNNING: the near-miss tolerance, the bounded attempt and the give-up
+ * hand-over are the difference between a coach that takes the photo and one that quietly
+ * never does. A skipped class proves none of that.
+ *
+ * The scene is driven through the exposure channel (a tenth of the luma buffer blown to 255
+ * makes the solver say REDUCE_EXPOSURE) rather than through the subject box, because the
+ * solver smooths the box with an EMA and the transition would take several frames to cross
+ * the position tolerance. The exposure path is unsmoothed, so the scene's phase is exactly the
+ * phase the solver sees and the frame budgets below are exact rather than approximate.
  */
-@org.junit.Ignore("fixtures built against stand-in solver; superseded by the test-repair pass")
 class CoachEscapeTest {
 
     // ------------------------------------------------------------------ fix 1

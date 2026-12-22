@@ -17,6 +17,15 @@ import org.junit.Test
  * lens GRANTED was never read back, so the readout described the request.
  *
  * Both are about the same rule: the lens is the authority on the lens.
+ *
+ * ## What the redesign changed here
+ *
+ * The zoom is no longer the mechanism that makes alignment possible, so blocker 1
+ * cannot recur by the same route: the frame is a crop of the live view, alignment is
+ * the frame's centre reaching the viewfinder's centre, and the one zoom that realises
+ * the frame is fired on the edge into `ARMED`. Nothing waits for the lens to answer.
+ * The tests below keep both subjects - "a fixed lens still takes the photo" and "the
+ * readout is the lens's, not the request's" - and state them on the new rule.
  */
 class CoachControllerZoomTest {
 
@@ -70,25 +79,24 @@ class CoachControllerZoomTest {
     }
 
     /**
-     * BLOCKER 1, end to end: on a selfie lens the coach asks the user to walk,
-     * not to zoom, and the shutter does fire.
+     * BLOCKER 1, end to end: on a selfie lens the coach asks the user to PAN, not to
+     * change distance, and the shutter does fire.
      *
-     * WHY THIS TEST COULD NOT FAIL BEFORE: it carried `@org.junit.Ignore` with no
-     * `@Test`, so JUnit 4 never collected it - the audit found the class reported
-     * seven tests, not eight, and the blocker-1 proof simply did not exist. Two
-     * fixture bugs hid behind the quarantine note. First, the detection fed back
-     * in was the rect from `scan()`, which is SCREEN space, not the FRAME space `onFrame`
-     * reads. Second, the fixture's TARGET_HEIGHT was the guessed constant 0.30, but the
-     * scorer's crop for a centred 0.2-tall subject in a 4:3 buffer is about 0.75
-     * tall (a 9:16 thirds crop), so the simulated user "walked closer" to a size
-     * the solver still read as 2.5x too small and the loop could never align.
-     * Both are fixed here: the target is read from the controller's own snapshot
-     * and the simulated subject is sized and centred from it.
+     * WHAT IT PROVES NOW: the loop completes on a lens whose zoom range is 1.0..1.0.
+     * The user pans until the recommended frame's centre is the viewfinder's centre,
+     * the coach arms, asks for no zoom at all (there is no lens to realise the frame,
+     * and the frame is realised in post instead), and takes exactly one photo.
      *
-     * BUG IT WOULD CATCH: any regression that stops the shutter firing on a lens
-     * that cannot zoom - the exact symptom of blocker 1, where every SetZoom was
-     * clamped away by a fixed lens, the subject never grew and the dwell never
-     * elapsed.
+     * WHY THE OLD PREMISE WAS WRONG: the simulated user used to obey `STEP_CLOSER` and
+     * walk until the subject filled the target box. Neither half exists any more: the
+     * product never asks for distance, and "filling the box" is not what alignment
+     * means. The failure the test was written for - a fixed lens whose every SetZoom was
+     * clamped away, so the subject never grew, the dwell never elapsed and the shutter
+     * could never fire - is now structurally impossible, because the shutter does not
+     * depend on the lens moving at all. That is what this test pins.
+     *
+     * BUG IT WOULD CATCH: any regression that makes the shot wait on the lens, and a
+     * `SetZoom` issued to a lens that cannot zoom.
      */
     @Test
     fun autoCaptureFiresOnALensThatCannotZoom() {
@@ -100,38 +108,30 @@ class CoachControllerZoomTest {
         )
         val controller = CoachController(config)
 
-        controller.onFrame(frameAt(0L), centredBox(SUBJECT_HEIGHT))
-        // The target in FRAME space, and the size the user has to fill. Reading it
-        // from the controller instead of guessing a margin is what makes the
-        // simulated user converge on the crop the solver is actually aligning to.
+        val scanScene = centredBox(SUBJECT_HEIGHT)
+        controller.onFrame(frameAt(0L), scanScene)
+        // The target in FRAME space, and the pose the user has to walk to: the frame
+        // is a crop of the live view, so it is reached by panning, not by closing in.
         val target = scannedTarget(controller)
+        controller.anchorOnScanScene(scanScene, 1L)
+        val walked = walkedToCentre(target, scanScene)
 
         var photos = 0
         var zoomCommands = 0
-        var subjectHeight = SUBJECT_HEIGHT
-        var lastVerb: GuidanceVerb? = null
         var timestamp = 10L
 
-        repeat(60) {
-            val commands = controller.onFrame(frameAt(timestamp), subjectOfSize(target, subjectHeight))
-            timestamp += FRAME_MS
-            for (command in commands) {
+        repeat(90) {
+            for (command in controller.onFrame(frameAt(timestamp), walked)) {
                 when (command) {
                     is CoachCommand.SetZoom -> zoomCommands++
                     CoachCommand.Capture -> photos++
-                    is CoachCommand.Instruction -> lastVerb = command.verb
                     CoachCommand.ClearGuidance,
                     CoachCommand.HapticTick,
+                    is CoachCommand.Instruction,
                     is CoachCommand.ShowTarget -> Unit
                 }
             }
-            // The user acts on the one instruction a fixed lens can give.
-            if (lastVerb == GuidanceVerb.STEP_CLOSER && subjectHeight < target.height) {
-                // The user obeys the instruction fully: they close the distance in one move
-                // rather than by a fixed increment, so the test proves the LENS constraint and
-                // not the size of the simulated step.
-                subjectHeight = target.height
-            }
+            timestamp += FRAME_MS
         }
 
         assertEquals(
@@ -151,53 +151,61 @@ class CoachControllerZoomTest {
      * THE ZOOM GATE ITSELF, PROVEN - the mutant the audit found alive.
      *
      * Replacing `if (!config.zoomAvailable) return null` in
-     * [CoachController.nextZoomCommand] with `if (false) return null` left all 188
+     * [CoachController.frameRealisingZoom] with `if (false) return null` left all 188
      * coach tests green, because the only test that covered the gate was the
      * `@Ignore`-without-`@Test` method above.
      *
      * WHY THIS TEST AND NOT THAT ONE: on a lens built by
-     * [CoachConfig.forBoundLens] with `canZoom = false`, the range is 1.0..1.0, so
-     * a request that slipped past the gate would be clamped back to the ratio the
-     * lens is already at and the controller would return null for a second, wrong
-     * reason - the mutant survives even a fixed end-to-end test. This config keeps
-     * a real 1.0..8.0 range (what a device's CameraCharacteristics reports) while
-     * saying the lens cannot zoom (what its own canZoom flag reports), so the gate
-     * is the ONLY thing standing between the solver's "too small" and a
-     * [CoachCommand.SetZoom] the lens will ignore.
+     * [CoachConfig.forBoundLens] with `canZoom = false`, the range is 1.0..1.0, so a
+     * request that slipped past the gate would be clamped back to the ratio the lens is
+     * already at and the controller would return null for a second, wrong reason - the
+     * mutant survives even a fixed end-to-end test. This config keeps a real 1.0..8.0
+     * range (what a device's CameraCharacteristics reports) while saying the lens cannot
+     * zoom (what its own canZoom flag reports), so the gate is the ONLY thing standing
+     * between the frame's realising ratio and a [CoachCommand.SetZoom] the lens will
+     * ignore.
+     *
+     * WHAT IT PROVES NOW: the scene is walked to the centre, so it really does arm and
+     * really would be realised by a zoom - and the gate is what stops it. The advice the
+     * user gets is a walk instruction, never a distance one.
      *
      * BUG IT WOULD CATCH: deleting the `zoomAvailable` gate. The coach would ask a
-     * fixed-focus lens for a ratio on every rate-limit window, the lens would clamp
-     * it away, the subject would never grow and the dwell would never elapse -
-     * auto-capture dead on the selfie lens, with the readout claiming a zoom the
-     * picture does not have.
+     * fixed-focus lens for a ratio the lens clamps away, and the readout would claim a
+     * zoom the picture does not have.
      */
     @Test
     fun aLensThatCannotZoomIsNeverAskedForARatioEvenWithAUsableRange() {
         val config = CoachConfig(zoomAvailable = false, minZoom = 1f, maxZoom = 8f)
         val controller = CoachController(config)
 
-        controller.onFrame(frameAt(0L), centredBox(SUBJECT_HEIGHT))
+        val scanScene = centredBox(SUBJECT_HEIGHT)
+        controller.onFrame(frameAt(0L), scanScene)
         val target = scannedTarget(controller)
-        // 3x too small, forever: the solver wants a zoom on every frame.
-        val subject = subjectOfSize(target, target.height / 3f)
+        controller.anchorOnScanScene(scanScene, 1L)
+        // The pose that centres the frame, so the scene arms and the zoom rule is
+        // reached rather than never being asked.
+        val walked = walkedToCentre(target, scanScene)
 
         var zoomCommands = 0
-        var stepCloser = 0
+        var walkInstructions = 0
+        var distanceInstructions = 0
+        var armedFrames = 0
         var timestamp = 10L
-        repeat(40) {
-            for (command in controller.onFrame(frameAt(timestamp), subject)) {
+        repeat(60) {
+            for (command in controller.onFrame(frameAt(timestamp), walked)) {
                 when (command) {
                     is CoachCommand.SetZoom -> zoomCommands++
                     is CoachCommand.Instruction -> {
-                        if (command.verb == GuidanceVerb.STEP_CLOSER) stepCloser++
+                        if (command.verb in WALK_VERBS) walkInstructions++
+                        if (command.verb in DISTANCE_VERBS) distanceInstructions++
                     }
-
                     CoachCommand.Capture,
                     CoachCommand.ClearGuidance,
                     CoachCommand.HapticTick,
                     is CoachCommand.ShowTarget -> Unit
                 }
             }
+            if (controller.mode == CoachMode.ARMED) armedFrames++
             timestamp += FRAME_MS
         }
 
@@ -206,20 +214,41 @@ class CoachControllerZoomTest {
             0,
             zoomCommands,
         )
-        assertTrue(
-            "the walk instruction must be the advice instead of a zoom",
-            stepCloser >= 1,
+        assertEquals(
+            "and no distance advice may be offered instead",
+            0,
+            distanceInstructions,
         )
+        assertTrue("the scene must be coached, saw $walkInstructions", walkInstructions >= 1)
+        assertTrue("the fixture must reach the zoom rule, or it proves nothing", armedFrames >= 1)
         assertEquals("the reported zoom must not move", 1.0f, controller.snapshot().zoomRatio, 0.0001f)
     }
 
     /**
-     * The bug this fix removes, kept as a reproduction: the config the old
-     * `newController()` built for EVERY lens never produces a photo on a lens
+     * The blocker-1 reproduction, inverted: the hardcoded config DOES capture on a lens
      * that clamps every ratio to 1.0.
+     *
+     * WHAT IT PROVES NOW: the shutter does not wait on the lens. The frame-realising
+     * zoom is requested once, the lens clamps it to 1.0, the readout honestly reports
+     * 1.0 - and the photo is still taken. The frame that could not be realised optically
+     * is realised in post instead, which is the product's answer for a lens that cannot
+     * move.
+     *
+     * WHY THE OLD PREMISE WAS WRONG: this test pinned the OLD bug as a reproduction -
+     * "the config the old `newController()` built for every lens never produces a photo
+     * on a lens that clamps every ratio to 1.0", with the assertion `zoomCommands > 0`
+     * and `photos == 0`. The redesign removes the mechanism that caused it: the dwell no
+     * longer depends on the subject growing, because the subject's size is not part of
+     * alignment at all. Keeping the old assertion would now pin a defect that no longer
+     * exists and would fail the moment someone fixed it - so the test is re-pointed at
+     * the behaviour that replaced it.
+     *
+     * BUG IT WOULD CATCH: a capture path that gates the shutter on the lens having moved
+     * (blocker 1 returning), and a readout that reports the request rather than the
+     * granted ratio.
      */
     @Test
-    fun theHardcodedConfigNeverCapturesOnALensThatCannotZoom() {
+    fun theHardcodedConfigStillCapturesOnALensThatClampsEveryRatio() {
         val hardcoded = CoachConfig(
             enableAutoZoom = true,
             enableAutoCapture = true,
@@ -232,21 +261,19 @@ class CoachControllerZoomTest {
         )
         val controller = CoachController(hardcoded)
 
-        controller.onFrame(frameAt(0L), centredBox(SUBJECT_HEIGHT))
-        // The target in FRAME space, and a subject centred on it: the only thing
-        // keeping this scene from aligning is its size, which is the point.
+        val scanScene = centredBox(SUBJECT_HEIGHT)
+        controller.onFrame(frameAt(0L), scanScene)
         val target = scannedTarget(controller)
-        val subject = subjectOfSize(target, SUBJECT_HEIGHT)
+        controller.anchorOnScanScene(scanScene, 1L)
+        val walked = walkedToCentre(target, scanScene)
 
         val lens = FakeLens(min = 1.0f, max = 1.0f)
         var photos = 0
         var zoomCommands = 0
         var timestamp = 10L
 
-        repeat(60) {
-            val commands = controller.onFrame(frameAt(timestamp), subject)
-            timestamp += FRAME_MS
-            for (command in commands) {
+        repeat(90) {
+            for (command in controller.onFrame(frameAt(timestamp), walked)) {
                 when (command) {
                     is CoachCommand.SetZoom -> {
                         zoomCommands++
@@ -260,33 +287,41 @@ class CoachControllerZoomTest {
                     is CoachCommand.ShowTarget -> Unit
                 }
             }
+            timestamp += FRAME_MS
         }
 
-        assertTrue("the old config does ask for a zoom", zoomCommands > 0)
-        assertEquals("the old config never takes the photo", 0, photos)
-        assertEquals(1.0f, controller.snapshot().zoomRatio, 0.0001f)
+        assertEquals("the frame is realised by one request, not a ladder", 1, zoomCommands)
+        assertEquals("a lens that grants nothing must not stop the shot", 1, photos)
+        assertEquals(
+            "the readout reports what the lens granted, not what was asked",
+            lens.ratio,
+            controller.snapshot().zoomRatio,
+            0.0001f,
+        )
     }
 
     /**
-     * FINDING 8. The ratio the lens GRANTED is the one the coach reports, and a
-     * lens that refuses a step stops being asked for it.
+     * FINDING 8. The ratio the lens GRANTED is the one the coach reports, and the frame
+     * is asked for exactly once, so a lens that refuses is never asked again.
      *
-     * The lens here over-promised: the config says 1..4 and the device grants
-     * 1.0 for every request, which is exactly what a hardcoded range produces on
-     * real hardware.
+     * The lens here over-promised: the config says 1..4 and the device grants 1.0 for
+     * every request, which is exactly what a hardcoded range produces on real hardware.
      *
-     * WHY THIS TEST NEEDED REPAIR: its last assertion compared the snapshot against
-     * the literal 1.0f, one line after comparing the same snapshot against
-     * `lens.ratio`, which [FakeLens] initialises to its own minimum - a constant
-     * asserted against a constant it had just been equated to. It could not fail,
-     * and in particular it could not tell the lens's ratio from the requested one,
-     * which is the whole of finding 8. The assertions now pin the two apart: the
-     * request must be a real step above 1.0 and the report must NOT be that
-     * request.
+     * WHY THIS TEST NEEDED REPAIR TWICE: its last assertion used to compare the snapshot
+     * against the literal 1.0f, one line after comparing the same snapshot against
+     * `lens.ratio`, which [FakeLens] initialises to its own minimum - a constant asserted
+     * against a constant it had just been equated to. And its fixture made the subject
+     * "3.75x too small", which under this contract is not an error at all: the scene never
+     * armed, so the zoom rule was never reached and the count was zero for the wrong
+     * reason. Both are fixed: the user walks the frame to the centre so the rule really
+     * fires, and the two assertions pin the request and the report apart.
      *
-     * BUG IT WOULD CATCH: reporting the requested ratio instead of the applied one
-     * (the pre-fix readout), which shows "2.0x" for a lens that is still at 1.0x and
-     * makes the next step be computed from a zoom the picture does not have.
+     * WHAT IT PROVES NOW: exactly one request, at a ratio above 1.0, and a report that is
+     * the lens's answer rather than the request.
+     *
+     * BUG IT WOULD CATCH: reporting the requested ratio instead of the applied one (the
+     * pre-fix readout), which shows "2.0x" for a lens that is still at 1.0x; and a
+     * second request to a lens that has already refused.
      */
     @Test
     fun aLensThatRefusesTheStepStopsBeingAskedAndTheReadoutTellsTheTruth() {
@@ -299,25 +334,28 @@ class CoachControllerZoomTest {
         val controller = CoachController(config)
         val lens = FakeLens(min = 1.0f, max = 1.0f)
 
-        controller.onFrame(frameAt(0L), centredBox(SUBJECT_HEIGHT))
+        val scanScene = centredBox(SUBJECT_HEIGHT)
+        controller.onFrame(frameAt(0L), scanScene)
         val target = scannedTarget(controller)
-        // 3.75x too small on every frame: the solver keeps asking for a zoom the
-        // lens cannot grant.
-        val subject = subjectOfSize(target, SUBJECT_HEIGHT)
+        controller.anchorOnScanScene(scanScene, 1L)
+        val walked = walkedToCentre(target, scanScene)
 
         var zoomCommands = 0
         var requested = 0f
+        var reportedBeforeTheLensAnswered = 0f
         var timestamp = 10L
-        repeat(60) {
-            val commands = controller.onFrame(frameAt(timestamp), subject)
-            timestamp += FRAME_MS
-            for (command in commands) {
+        repeat(90) {
+            for (command in controller.onFrame(frameAt(timestamp), walked)) {
                 if (command is CoachCommand.SetZoom) {
                     zoomCommands++
                     requested = command.ratio
+                    // The readout at the instant of the request. The lens has not
+                    // answered yet, so the honest number is still the one it is at.
+                    reportedBeforeTheLensAnswered = controller.snapshot().zoomRatio
                     controller.onZoomApplied(lens.apply(command.ratio))
                 }
             }
+            timestamp += FRAME_MS
         }
 
         assertEquals(
@@ -328,6 +366,12 @@ class CoachControllerZoomTest {
         assertTrue(
             "the controller must have asked for a real step, not a no-op, was $requested",
             requested > 1f,
+        )
+        assertEquals(
+            "the readout must not claim the request before the lens has answered",
+            1.0f,
+            reportedBeforeTheLensAnswered,
+            0.0001f,
         )
         assertNotEquals(
             "reporting the request would claim a zoom the picture does not have",
@@ -381,5 +425,33 @@ class CoachControllerZoomTest {
 
         /** One frame interval at 30 fps. */
         const val FRAME_MS = 33L
+
+        /**
+         * The verbs that move the phone, which are the only advice the product gives.
+         *
+         * `STEP_CLOSER` and `STEP_BACK` are unreachable now, so "the coach is still
+         * helping" has to be asserted on the verbs that remain.
+         */
+        val WALK_VERBS: Set<GuidanceVerb> = setOf(
+            GuidanceVerb.MOVE_LEFT,
+            GuidanceVerb.MOVE_RIGHT,
+            GuidanceVerb.MOVE_UP,
+            GuidanceVerb.MOVE_DOWN,
+            GuidanceVerb.HOLD_STILL,
+            GuidanceVerb.ALIGNED,
+        )
+
+        /**
+         * The distance and lens verbs, which nothing may emit any more.
+         *
+         * The enum cases stay so an exhaustive `when` still compiles; the user can be
+         * against a wall or on a cliff edge, so the app does not ask them to move.
+         */
+        val DISTANCE_VERBS: Set<GuidanceVerb> = setOf(
+            GuidanceVerb.ZOOM_IN,
+            GuidanceVerb.ZOOM_OUT,
+            GuidanceVerb.STEP_CLOSER,
+            GuidanceVerb.STEP_BACK,
+        )
     }
 }

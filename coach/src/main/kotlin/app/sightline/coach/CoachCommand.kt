@@ -57,12 +57,19 @@ sealed interface CoachCommand {
      * Drive the camera zoom to [ratio], in the device's zoom units (1.0 = the
      * widest lens in use, 2.0 = twice that).
      *
-     * This is the auto-zoom: the subject is the wrong size for the aesthetic
-     * target box, so the app fixes the size instead of asking the user to walk.
-     * The value is always inside [CoachConfig.minZoom]..[CoachConfig.maxZoom]
-     * and always within one step of the previous value, so the presenter can
-     * pass it straight to `CameraControl.setZoomRatio` without clamping or
-     * smoothing of its own.
+     * This is NOT the auto-zoom of the old product, and the difference is the
+     * whole redesign: the coach no longer decides the subject is the wrong size
+     * and fixes it. The recommended frame is a crop of the live view, and
+     * [ratio] is the magnification that makes the saved photograph BE that
+     * frame - `1 / max(frame.width, frame.height)`, from
+     * [app.sightline.coach.guidance.GuidanceSolver.realisingZoomRatio]. It is
+     * issued at most ONCE per target, on the edge into [CoachMode.ARMED],
+     * because the zoom has to land before the shutter does and re-issuing it
+     * would move the picture under a user who has already framed the shot.
+     * The value is always inside [CoachConfig.minZoom]..[CoachConfig.maxZoom],
+     * so the presenter can pass it straight to `CameraControl.setZoomRatio`
+     * without clamping or smoothing of its own. The lens remains the authority
+     * on what it actually granted - see [CoachController.onZoomApplied].
      */
     data class SetZoom(val ratio: Float) : CoachCommand
 
