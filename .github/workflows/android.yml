@@ -135,6 +135,15 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', 'gradle/libs.versions.toml') }}
 
+      - name: Assemble the release APK (the one that is actually small)
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Report the release APK size
+        run: |
+          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
+          ls -l "$APK" | awk '{printf "release APK: %.1f MB\n", $5/1048576}'
+          unzip -l "$APK" | grep -E 'lib/' | awk '{s+=$1} END {printf "native libs: %.1f MB\n", s/1048576}'
+
       - name: Assemble the debug APK and the instrumented test APK
         # Both APKs are built HERE, before the emulator exists. Running Gradle inside the
         # emulator-runner's script fails to resolve plugins — it did, twice — and there is no
