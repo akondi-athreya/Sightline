@@ -4,6 +4,15 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## Unreleased — next build
+
+**Fixed**
+- **Updates now install over the previous build.** The CI runner generated a fresh debug signing
+  key on every run, so each APK was signed differently and Android refused the update with
+  "app was not installed". A shared debug keystore is now committed and every build uses it.
+  **One-time cost:** the first build with this fix must still be installed after uninstalling,
+  because the key changes once. Every build after that updates in place.
+
 ## 0.9.4 — 2026-12-21
 
 The build that tells me what happened.
