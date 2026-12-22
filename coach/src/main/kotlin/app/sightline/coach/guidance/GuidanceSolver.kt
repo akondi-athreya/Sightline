@@ -41,10 +41,14 @@ import kotlin.math.abs
  * 1. `clippedHighlights > 0.05` -> [GuidanceVerb.REDUCE_EXPOSURE]
  * 2. `clippedShadows > 0.20` -> [GuidanceVerb.INCREASE_EXPOSURE]
  * 3. `abs(rollDegrees) > 1.5` -> [GuidanceVerb.LEVEL_HORIZON]
- * 4. `scaleRatio > 1.25` -> [GuidanceVerb.ZOOM_IN] if a zoom lens is available,
- *    else [GuidanceVerb.STEP_CLOSER]
- * 5. `scaleRatio < 0.80` -> [GuidanceVerb.ZOOM_OUT] if a zoom lens is available,
- *    else [GuidanceVerb.STEP_BACK]
+ * 4. `scaleRatio > 1.25` -> [GuidanceVerb.ZOOM_IN] if a zoom lens is available and
+ *    has not been proven ineffective for this target, else [GuidanceVerb.STEP_CLOSER]
+ * 5. `scaleRatio < 0.80` -> [GuidanceVerb.ZOOM_OUT] if a zoom lens is available and
+ *    has not been proven ineffective for this target, else [GuidanceVerb.STEP_BACK]
+ *
+ * `scaleRatio` in rules 4 and 5 is NOT the height ratio on its own: see
+ * [sizeRatio]. A subject that already covers the target on the width axis, or a
+ * zoom the lens has already failed to deliver, cannot produce a zoom verb at all.
  * 6. `deltaCx > 0.07` -> [GuidanceVerb.MOVE_RIGHT], `deltaCx < -0.07` ->
  *    [GuidanceVerb.MOVE_LEFT]
  * 7. `deltaCy > 0.07` -> [GuidanceVerb.MOVE_DOWN], `deltaCy < -0.07` ->
@@ -141,6 +145,46 @@ class GuidanceSolver(
     private var lastNowMs: Long? = null
 
     /**
+     * The ratio the size rule measured on the most recent frame.
+     *
+     * Kept so that a lens confirmation arriving between two frames can be aged
+     * against the measurement it was asked to change: without it the solver would
+     * have no "before" to compare a post-zoom measurement against, and the
+     * convergence rule in [trackZoomProgress] would have nothing to detect.
+     */
+    private var lastSizeRatio: Float = NEUTRAL_SCALE_RATIO
+
+    /**
+     * The zoom command the lens is believed to have carried out, and the ratio
+     * that motivated it.
+     *
+     * WHY this exists: a zoom ratio is only a request. On a subject that is
+     * clipped by the frame edge - or on any subject whose normalised box cannot
+     * grow because the crop already ends where the frame does - the lens can move
+     * all the way to its ceiling and leave the measurement exactly where it was.
+     * The solver then asked for more zoom on the next frame, and again, until the
+     * lens ran out of range and the instruction was abandoned: the observed
+     * runaway. Comparing the ratio measured AFTER the lens reports a new ratio
+     * against the ratio that motivated the command is the only way to tell "the
+     * lens is working, give it time" from "zooming cannot fix this scene".
+     */
+    private var zoomProbe: ZoomProbe? = null
+
+    /**
+     * True once a zoom-in has been applied and the measurement did not move.
+     *
+     * WHY a latch and not a per-frame check: the conclusion is a property of the
+     * scene and the lens, not of one frame. Once zooming has been proven not to
+     * change the measured size, asking again is guaranteed to be futile for the
+     * rest of this target, and re-asking is exactly what drove the lens to its
+     * ceiling. [reset] clears it, because a new target is a new scene.
+     */
+    private var zoomInIneffective: Boolean = false
+
+    /** The zoom-out counterpart of [zoomInIneffective]. */
+    private var zoomOutIneffective: Boolean = false
+
+    /**
      * The current smoothed subject box, or null before the first frame.
      *
      * Exposed for diagnostics and overlays: this is the LIVE rectangle the
@@ -183,7 +227,9 @@ class GuidanceSolver(
 
         val deltaCx = frame.target.cx - blended.cx
         val deltaCy = frame.target.cy - blended.cy
-        val scaleRatio = frame.target.height / blended.height
+        val size = sizeVerdict(blended, frame.target)
+        val scaleRatio = size.ratio
+        trackZoomProgress(size)
 
         val candidate = rawVerb(frame, deltaCx, deltaCy, scaleRatio)
 
@@ -255,6 +301,143 @@ class GuidanceSolver(
         aligned = false
         holdStillShown = false
         lastNowMs = null
+        zoomProbe = null
+        zoomInIneffective = false
+        zoomOutIneffective = false
+        lastSizeRatio = NEUTRAL_SCALE_RATIO
+    }
+
+    /**
+     * Tells the solver that the lens has carried out a zoom command.
+     *
+     * Called by the owner of the lens (the controller) when the device reports the
+     * ratio it actually applied, because only the controller sees that callback.
+     * The solver needs it to start measuring whether the zoom changed anything:
+     * see [trackZoomProgress]. A call with no zoom outstanding is ignored, so a
+     * presenter that reports the ratio on every frame - which a real camera does,
+     * since `zoomState` is polled - cannot fabricate a probe.
+     */
+    fun onZoomApplied() {
+        val probe = zoomProbe ?: return
+        probe.ratioAtApply = lastSizeRatio
+        probe.framesSinceApply = 0
+        probe.applied = true
+    }
+
+    /**
+     * The size error for this frame, on both axes, as one ratio and one direction.
+     *
+     * WHY NOT `target.height / subject.height`, which is what this used to be: a
+     * height-only comparison is blind to the width, and the case that exposed it is
+     * a subject clipped by two frame edges. The detector reported
+     * `(0.000, 0.380)-(0.483, 1.000)` against a target of `(0.31, 0.00, 0.66, 0.84)`
+     * - 48% of the frame wide against a 35%-wide target, i.e. already wider than
+     * the box it is being compared with - and 62% tall against 84%, because the
+     * bottom of the box is the frame edge and not the subject. Height alone
+     * therefore said "1.35x too small, zoom in" and the solver zoomed to the 10x
+     * ceiling on a subject that already covered its target. Zooming in also cannot
+     * ever fix a height clipped by the frame: the box stays pinned to the edge, so
+     * the ratio never converges and every step asks for another.
+     *
+     * The rule now reads both axes, each against the tolerances the solver already
+     * uses for "the right size":
+     *
+     * - zoom in only when the subject is too SHORT **and** not already too wide.
+     *   A subject that is a quarter wider than its target is covering it; growing
+     *   it further moves the width away from the target, and no single zoom ratio
+     *   can satisfy both axes at once.
+     * - zoom out only when the subject is too TALL **and** not already too narrow,
+     *   by the same argument in the other direction.
+     * - anything else is inside the dead band, and reports the height ratio it
+     *   measured, so the verb rule cannot pre-empt a position or exposure
+     *   instruction while the controller's own, separately configurable, zoom
+     *   trigger still sees the honest size.
+     * - the one exception is the aspect mismatch: a subject that is too short AND
+     *   too wide (or too tall and too narrow) cannot be brought closer to the target
+     *   by any single ratio - zooming in would fix the height and break the width,
+     *   and zooming out the reverse - so no honest ratio exists and the neutral one
+     *   is published. That is the case the recorded session hit, and it is what makes
+     *   a subject that already covers its target report a size the zoom cannot act on
+     *   instead of the 1.35x that drove the lens to its ceiling.
+     *
+     * The published ratio is therefore the height ratio whenever the height axis is
+     * the one that decides the answer, which is every case except the aspect
+     * mismatch.
+     *
+     * @param subject the smoothed subject box for this frame.
+     * @param target the box the subject should occupy.
+     * @return the ratio to publish and the direction the lens would have to move,
+     *   `0` when the size is inside the dead band.
+     */
+    private fun sizeVerdict(subject: NormRect, target: NormRect): SizeVerdict {
+        if (subject.width < NormRect.MIN_EXTENT || subject.height < NormRect.MIN_EXTENT) {
+            return SizeVerdict(NEUTRAL_SCALE_RATIO, NO_ZOOM_DIRECTION)
+        }
+        val widthRatio = target.width / subject.width
+        val heightRatio = target.height / subject.height
+        if (!widthRatio.isFinite() || !heightRatio.isFinite()) {
+            return SizeVerdict(NEUTRAL_SCALE_RATIO, NO_ZOOM_DIRECTION)
+        }
+        val tooShort = heightRatio > SCALE_IN_LIMIT
+        val tooTall = heightRatio < SCALE_OUT_LIMIT
+        val tooWide = widthRatio < SCALE_OUT_LIMIT
+        val tooNarrow = widthRatio > SCALE_IN_LIMIT
+        if (tooShort && !tooWide) return SizeVerdict(heightRatio, ZOOM_IN_DIRECTION)
+        if (tooTall && !tooNarrow) return SizeVerdict(heightRatio, ZOOM_OUT_DIRECTION)
+        if (!tooShort && !tooTall) return SizeVerdict(heightRatio, NO_ZOOM_DIRECTION)
+        // The height wants a zoom and the width wants the opposite one: an aspect
+        // mismatch no lens setting can resolve.
+        return SizeVerdict(NEUTRAL_SCALE_RATIO, NO_ZOOM_DIRECTION)
+    }
+
+    /**
+     * Watches whether an applied zoom is actually changing the measured size, and
+     * latches the direction off when it is not.
+     *
+     * HOW A NON-CONVERGING ZOOM IS DETECTED: the probe records the ratio that
+     * motivated a zoom command. When the lens reports a new ratio
+     * ([onZoomApplied]) the probe is marked applied and its frame counter restarts;
+     * after [ZOOM_PROBE_FRAMES] frames - long enough for the exponential average to
+     * catch up with a scene that really did change - the ratio measured now is
+     * compared with the ratio recorded at apply time. A lens step of at least 1.25x
+     * moves that ratio by 25% or more; a measurement that has moved by less than
+     * [ZOOM_CONVERGENCE_EPSILON] means the lens moved and the picture did not, so
+     * the direction is latched off for the rest of this target.
+     *
+     * WHY frames and not milliseconds: the average is per frame, so the number of
+     * frames is what decides whether the measurement has caught up, whatever the
+     * frame rate.
+     *
+     * @param verdict this frame's size verdict.
+     */
+    private fun trackZoomProgress(verdict: SizeVerdict) {
+        lastSizeRatio = verdict.ratio
+        val probe = zoomProbe
+        if (verdict.direction == NO_ZOOM_DIRECTION) {
+            // Nothing wants a zoom any more: whatever was outstanding is settled.
+            zoomProbe = null
+            return
+        }
+        if (probe == null || probe.direction != verdict.direction) {
+            zoomProbe = ZoomProbe(direction = verdict.direction, ratioAtApply = verdict.ratio)
+            return
+        }
+        if (!probe.applied) return
+        probe.framesSinceApply += 1
+        if (probe.framesSinceApply < ZOOM_PROBE_FRAMES) return
+        val moved = if (probe.direction == ZOOM_IN_DIRECTION) {
+            verdict.ratio <= probe.ratioAtApply - ZOOM_CONVERGENCE_EPSILON
+        } else {
+            verdict.ratio >= probe.ratioAtApply + ZOOM_CONVERGENCE_EPSILON
+        }
+        if (!moved) {
+            if (probe.direction == ZOOM_IN_DIRECTION) {
+                zoomInIneffective = true
+            } else {
+                zoomOutIneffective = true
+            }
+        }
+        zoomProbe = null
     }
 
     /**
@@ -436,10 +619,18 @@ class GuidanceSolver(
             return GuidanceVerb.LEVEL_HORIZON
         }
         if (scaleRatio > SCALE_IN_LIMIT) {
-            return if (zoomAvailable) GuidanceVerb.ZOOM_IN else GuidanceVerb.STEP_CLOSER
+            return if (zoomAvailable && !zoomInIneffective) {
+                GuidanceVerb.ZOOM_IN
+            } else {
+                GuidanceVerb.STEP_CLOSER
+            }
         }
         if (scaleRatio < SCALE_OUT_LIMIT) {
-            return if (zoomAvailable) GuidanceVerb.ZOOM_OUT else GuidanceVerb.STEP_BACK
+            return if (zoomAvailable && !zoomOutIneffective) {
+                GuidanceVerb.ZOOM_OUT
+            } else {
+                GuidanceVerb.STEP_BACK
+            }
         }
         // Positive deltaCx means the subject is left of its target and must
         // travel right, so the verb names rightward subject travel: MOVE_RIGHT.
@@ -512,7 +703,79 @@ class GuidanceSolver(
         /** Reported when no honest zoom ratio exists (no usable measurement). */
         const val NEUTRAL_SCALE_RATIO = 1f
 
+        /**
+         * Sign of a zoom-in request, as carried in [SizeVerdict.direction].
+         *
+         * The same signs the controller uses for its own refusal bookkeeping, so a
+         * direction can be compared across the two without a translation table.
+         */
+        const val ZOOM_IN_DIRECTION = 1
+
+        /** Sign of a zoom-out request, as carried in [SizeVerdict.direction]. */
+        const val ZOOM_OUT_DIRECTION = -1
+
+        /**
+         * No direction: the size is inside the dead band and no lens move is wanted.
+         *
+         * WHY zero rather than a nullable direction: the verdict is read on every
+         * frame and compared with `==`, and a nullable field would make the common
+         * case - no zoom needed - the one that needs the extra branch everywhere.
+         */
+        const val NO_ZOOM_DIRECTION = 0
+
+        /**
+         * Frames to wait after the lens reports a new ratio before judging it.
+         *
+         * WHY ten: the subject box is an exponential average with alpha 0.35, so
+         * after ten frames only `0.65^10` - about 1.3% - of the old box is left. A
+         * scene that really did change has therefore fully arrived by then, and a
+         * scene that did not change cannot look as though it had. Judging earlier
+         * would mistake the average's own lag for a lens that failed.
+         */
+        const val ZOOM_PROBE_FRAMES = 10
+
+        /**
+         * Smallest change in the measured ratio that counts as "the zoom worked".
+         *
+         * WHY 0.02: the smallest step the controller issues is 1.25x, which moves a
+         * ratio by at least 20%, and the tolerance has to sit far below that while
+         * staying above float noise and above the residual lag of the average. Two
+         * percent is two orders of magnitude above the noise and ten times below the
+         * smallest real step.
+         */
+        const val ZOOM_CONVERGENCE_EPSILON = 0.02f
+
         /** Finite, zero-area stand-in published when the subject box is not a number. */
         val NO_SUBJECT_PLACEHOLDER = NormRect(left = 0f, top = 0f, right = 0f, bottom = 0f)
     }
+
+    /**
+     * This frame's size error: the ratio to publish, and the direction the lens
+     * would have to move to fix it.
+     *
+     * @property ratio the height ratio this frame measured, or `1.0` when the two
+     *   axes disagree and no single ratio describes the error.
+     * @property direction [ZOOM_IN_DIRECTION], [ZOOM_OUT_DIRECTION] or
+     *   [NO_ZOOM_DIRECTION].
+     */
+    private data class SizeVerdict(val ratio: Float, val direction: Int)
+
+    /**
+     * One zoom command the lens is believed to have carried out.
+     *
+     * Mutable on purpose: it is a short-lived record of one command, updated once
+     * per frame, and allocating a new one per frame would put an object on the
+     * analysis path for no benefit.
+     *
+     * @property direction which way the lens was asked to move.
+     * @property ratioAtApply the measured ratio when the lens confirmed the move.
+     * @property framesSinceApply frames measured since that confirmation.
+     * @property applied true once the lens has reported the new ratio.
+     */
+    private class ZoomProbe(
+        val direction: Int,
+        var ratioAtApply: Float,
+        var framesSinceApply: Int = 0,
+        var applied: Boolean = false
+    )
 }

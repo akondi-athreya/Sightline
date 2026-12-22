@@ -105,18 +105,80 @@ object FrameScorer {
      * winner, the same scores and the same candidate order.
      */
     fun best(scene: SceneFeatures): ScoredFrame? {
-        if (!scene.hasAnythingToFrame) return null
-        val candidates = CandidateGenerator.generate(scene)
+        val framed = framedScene(scene)
+        if (!framed.hasAnythingToFrame) return null
+        val candidates = CandidateGenerator.generate(framed)
         if (candidates.isEmpty()) return null
-        val scored = scoreCandidates(scene, candidates)
+        val scored = scoreCandidates(framed, candidates)
         if (scored.isEmpty()) return null
-        val winner = pickWinner(scored, scene) ?: return null
+        val winner = pickWinner(scored, framed) ?: return null
         return ScoredFrame(winner, scored)
     }
 
     /** Every candidate for [scene] with its score, in the generator's fixed order. */
-    fun scoreAll(scene: SceneFeatures): List<ScoredCandidate> =
-        scoreCandidates(scene, CandidateGenerator.generate(scene))
+    fun scoreAll(scene: SceneFeatures): List<ScoredCandidate> {
+        val framed = framedScene(scene)
+        return scoreCandidates(framed, CandidateGenerator.generate(framed))
+    }
+
+    /**
+     * [scene] with a subject that runs off the frame edge pulled back into it, so
+     * that a clipped subject is scoreable instead of unframeable.
+     *
+     * WHY THIS EXISTS: [SceneFeatures.hasSubject] asks whether the subject box is a
+     * valid rectangle, and [NormRect.isValid] answers "no" to a box that leaves the
+     * unit square at all. A subject clipped by the frame edge is exactly that: the
+     * detector's box for a person walking out of the bottom of the frame ends ON
+     * the edge, and one that also overhangs it - which the mapping layer's own KDoc
+     * says detectors emit, "boxes that overhang the buffer they were run on" - ends
+     * slightly past it. The box was then discarded, `hasAnythingToFrame` went
+     * false, [CandidateGenerator.generate] returned nothing, [best] returned null
+     * and `CoachController.scan` reported "no scoreable scene" on a frame where a
+     * person filled half of it. Six of the eight scans in the recorded session died
+     * that way.
+     *
+     * WHY clipping rather than rejecting: the rest of the coach already treats a
+     * partly-outside subject as a real framing state and not as corrupt data - the
+     * guidance solver's `NormRect.isValid` says so explicitly ("a subject partially
+     * outside the frame is a real, correctable framing state"), `DetectRect.clamped`
+     * exists for the same reason, and [CoachController.usableDetection] tracks such
+     * a box without complaint. Only the scorer disagreed, and it was wrong: the part
+     * of the subject the camera can see is the part the crop has to be judged
+     * against. The visible extent is what a photographer composes with.
+     *
+     * A box that is not even a rectangle - non-finite corners, or no visible area
+     * once clipped - is still not a subject, and the scene is returned unchanged so
+     * the "nothing to frame" answer stays honest.
+     *
+     * @param scene the scene as measured.
+     * @return the same scene with a frame-clipped subject box, or [scene] when the
+     *   subject is already usable or is not a usable subject at all.
+     */
+    fun framedScene(scene: SceneFeatures): SceneFeatures {
+        if (scene.hasSubject) return scene
+        val subject = scene.subjectBounds ?: return scene
+        val visible = subject.clippedToFrame() ?: return scene
+        return scene.copy(subjectBounds = visible)
+    }
+
+    /**
+     * This box intersected with the unit square, or null when nothing of it is left.
+     *
+     * The counterpart of [DetectRect.clamped] for the scorer's own rect type: the
+     * scorer may not import the detector's, and the two are kept field-for-field
+     * identical for exactly this kind of one-line bridge.
+     */
+    private fun NormRect.clippedToFrame(): NormRect? {
+        if (!left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite()) {
+            return null
+        }
+        val clippedLeft = left.coerceIn(0f, 1f)
+        val clippedTop = top.coerceIn(0f, 1f)
+        val clippedRight = right.coerceIn(0f, 1f)
+        val clippedBottom = bottom.coerceIn(0f, 1f)
+        if (clippedRight - clippedLeft <= 0f || clippedBottom - clippedTop <= 0f) return null
+        return NormRect(clippedLeft, clippedTop, clippedRight, clippedBottom)
+    }
 
     /**
      * Applies the tie-break rule to an already-scored list.

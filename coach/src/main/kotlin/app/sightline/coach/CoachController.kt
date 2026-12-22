@@ -20,17 +20,24 @@ import app.sightline.coach.track.TrackRect
  * [FrameScorer] picks the aesthetic frame, [FrameMapper] maps it to the screen,
  * [TargetTracker] keeps the subject pinned, [GuidanceSolver] decides the one
  * instruction, and the zoom and shutter are platform calls. None of them were
- * connected. This class is the wiring, and it owns the four rules that only
+ * connected. This class is the wiring, and it owns the six rules that only
  * exist at the level of the whole loop:
  *
  * 1. **Scan once, then guide.** [scan] scores the current scene and picks the
- *    target; from then on every frame is a guidance frame.
+ *    target; from then on every frame is a guidance frame. The scene scored is
+ *    the newest one that HAS a subject, within [SCOREABLE_SCENE_MAX_AGE_MS] -
+ *    see [scoreableScene].
  * 2. **One instruction at a time, and only when it changes.** The solver emits
  *    a verb every frame; the controller forwards it to the UI only on a change,
  *    because re-setting the same caption 30 times a second recomposes the view
  *    30 times a second for no visible difference.
  * 3. **Zoom to fill the target, but never while armed.** See the rule below.
  * 4. **Capture exactly once.** See the rule below.
+ * 5. **The zoom is bounded.** At most [MAX_ZOOM_COMMANDS_PER_TARGET] commands
+ *    per target, and when they are spent without alignment the coach stops
+ *    zooming and says so instead of going quiet.
+ * 6. **Nothing is ever abandoned silently.** Both budgets end in a caption; a
+ *    guidance session that stops helping must say what to do next.
  *
  * The class is pure: it holds no camera, no clock, no view and no thread. Every
  * command it wants issued is returned from [onFrame] as a [CoachCommand], so
@@ -427,6 +434,113 @@ class CoachController(
         private set
 
     /**
+     * The most recent scene that actually had a subject in it, and when it was
+     * measured.
+     *
+     * WHY a second remembered scene and not just [lastSceneFeatures]: a tap is
+     * scored against the newest frame, but the detector behind that frame is
+     * deliberately fail-soft and throttled - it runs at most ten times a second and
+     * reports "nothing here" for a run that found no person, while the analyser
+     * delivers frames several times faster. A tap whose three attempts all landed
+     * inside one such window threw away a scene the coach had measured a fraction of
+     * a second earlier and reported "no scoreable scene after 3 attempts": six of
+     * the eight scans in the recorded session. The scene the user is pointing at does
+     * not stop existing because one detector run came back empty, so the last scene
+     * that HAD a subject is kept and used when the newest one does not.
+     *
+     * Bounded by [SCOREABLE_SCENE_MAX_AGE_MS]: a scene older than that describes a
+     * frame the user has probably moved away from, and guiding to it would be worse
+     * than saying nothing.
+     */
+    private var lastScoreableScene: SceneFeatures? = null
+
+    /** Frame timestamp of [lastScoreableScene], or null when none has been seen. */
+    private var lastScoreableSceneAtMs: Long? = null
+
+    /**
+     * Frame timestamp of [lastSceneFeatures], or null before the first frame.
+     *
+     * Separate from [lastTimestampMs], which is the duplicate-frame guard and is
+     * therefore only advanced once a frame is actually processed. This one records
+     * when the newest scene was measured, which happens on every frame including the
+     * ones delivered before the sparkle is tapped - and the tap that starts a session
+     * is exactly the one that needs to know how old the scene is.
+     */
+    private var lastSceneAtMs: Long? = null
+
+    /**
+     * Zoom commands issued since the current target was chosen.
+     *
+     * WHY counted rather than merely rate limited: a lens that never changes the
+     * measurement will be asked for a bigger ratio on every rate-limit window until
+     * it reaches its ceiling, which is what the recorded session shows - four
+     * commands in three seconds, straight to 10x, then the instruction was dropped.
+     * The solver stops asking once it has PROVEN the zoom does not move the
+     * measurement, but that proof takes frames, and a device can be slower than the
+     * proof. This is the hard stop behind it: see [MAX_ZOOM_COMMANDS_PER_TARGET].
+     */
+    private var zoomCommandsIssued: Int = 0
+
+    /**
+     * The scene a tap should be scored against, or null when there is nothing to
+     * score.
+     *
+     * The newest measured scene wins whenever it has a subject - that is the scene
+     * the user is looking at right now. When it does not, the most recent scene that
+     * DID have a subject is used instead, provided it is no older than
+     * [SCOREABLE_SCENE_MAX_AGE_MS].
+     *
+     * WHY the fallback is the fix and not a workaround: `scan()` used to bind the
+     * user's tap to exactly one frame, the last one, and answer "no scoreable scene"
+     * when that frame's detector run happened to find nobody. The detector is
+     * fail-soft by design - it is throttled to ten runs a second and reports the last
+     * completed run - while the analyser delivers frames several times faster, so a
+     * tap that lands between two useful runs sees an empty scene even though the same
+     * person was measured a few tens of milliseconds earlier. In the recorded session
+     * that produced "no scoreable scene after 3 attempts" on six of eight taps: all
+     * three attempts sit inside the same dead window, so retrying cannot help. The
+     * scene is a measurement of the world, not of one buffer, and it stays valid for
+     * as long as the user is plausibly still pointing at it.
+     *
+     * WHY the age bound: without one, a tap a minute after the person walked away
+     * would lock a target onto a scene that no longer exists, and the coach would
+     * guide the user toward a crop of empty pavement. [SCOREABLE_SCENE_MAX_AGE_MS]
+     * matches the presenter's own `MAX_SCAN_AGE_MS`, so the coach never accepts a
+     * scene the presenter would already have thrown the request away for.
+     *
+     * @return the scene to score, or null when no scene has been measured at all.
+     */
+    private fun scoreableScene(): SceneFeatures? {
+        val newest = lastSceneFeatures ?: return null
+        if (FrameScorer.framedScene(newest).hasSubject) return newest
+        val remembered = lastScoreableScene ?: return newest
+        val rememberedAtMs = lastScoreableSceneAtMs ?: return newest
+        val nowMs = lastSceneAtMs ?: return newest
+        return if (nowMs - rememberedAtMs <= SCOREABLE_SCENE_MAX_AGE_MS) remembered else newest
+    }
+
+    /**
+     * True when this verb is the solver asking the lens to move.
+     *
+     * WHY the controller asks: once the zoom budget is spent the lens will not be
+     * asked again, so a ZOOM_IN caption would describe an action that is not going to
+     * happen - the exact failure the budget exists to end. The verb itself is the
+     * solver's to publish; only the controller knows whether a lens is still listening.
+     */
+    private fun GuidanceVerb.isZoomVerb(): Boolean =
+        this == GuidanceVerb.ZOOM_IN || this == GuidanceVerb.ZOOM_OUT
+
+    /**
+     * True when the lens has already been asked for as many ratios as this target
+     * gets.
+     *
+     * See [MAX_ZOOM_COMMANDS_PER_TARGET] for why the budget is a count of commands
+     * and not a length of time.
+     */
+    private fun zoomBudgetSpent(): Boolean =
+        zoomCommandsIssued >= MAX_ZOOM_COMMANDS_PER_TARGET
+
+    /**
      * The user tapped the sparkle: score the current scene and pick the target.
      *
      * Scores the last frame the analyser delivered with [FrameScorer.best],
@@ -452,7 +566,7 @@ class CoachController(
         // It is not an error and must not be reported as one.
         if (mode == CoachMode.CAPTURING) return null
 
-        val features = lastSceneFeatures ?: return null
+        val features = scoreableScene() ?: return null
         val scored = FrameScorer.best(features) ?: return null
         // The scorer's rect is the one score-owned box in this class; it is
         // converted to the guidance-owned rect here, at the boundary, and every
@@ -488,6 +602,7 @@ class CoachController(
         lastZoomFrameIndex = -1
         pendingZoom = null
         refusedDirection = 0
+        zoomCommandsIssued = 0
         lastTimestampMs = null
         tracker.reset()
         solver.reset()
@@ -517,6 +632,15 @@ class CoachController(
         // the loop for an identical answer.
         val features = sceneFeatures(frame, detection)
         lastSceneFeatures = features
+        lastSceneAtMs = frame.timestampMs
+        // The scene is also remembered as scoreable when it has a subject a crop
+        // could be built around, so a tap that lands on a frame whose detector run
+        // came back empty is still answered from the scene measured just before it.
+        // See [lastScoreableScene] and [scoreableScene].
+        if (FrameScorer.framedScene(features).hasSubject) {
+            lastScoreableScene = features
+            lastScoreableSceneAtMs = frame.timestampMs
+        }
 
         // Nothing is coached while the sparkle has not been tapped, and nothing
         // is coached while a capture is in flight - the latter is what stops a
@@ -587,6 +711,7 @@ class CoachController(
         // replaces whatever caption is up with the hand-over instruction.
         var captureDue = false
         var giveUpNow = false
+        var giveUpText = GIVE_UP_TEXT
         if (config.enableAutoCapture && !captureEmitted && !gaveUp) {
             pushDwellFrame(guidance.isAligned)
             captureDue = guidance.isAligned && dwellSatisfied()
@@ -599,6 +724,22 @@ class CoachController(
                 attemptFrames++
                 giveUpNow = attemptFrames >= config.autoCaptureGiveUpFrames
             }
+        }
+        // ---- the bounded zoom ---------------------------------------------
+        // The zoom budget is separate from the attempt budget above: it is spent by
+        // COMMANDS, not by frames, and it does not depend on auto-capture being on.
+        // Once [MAX_ZOOM_COMMANDS_PER_TARGET] commands have gone out and the framing
+        // is still not aligned while the solver is still asking for a zoom, the lens
+        // has had its say. Zooming stops and the user is told to take the picture
+        // themselves - which is what "guidance was abandoned" in the recorded session
+        // should have been: the coach went silent at 10x with nothing said.
+        if (!giveUpNow && !gaveUp && !captureEmitted &&
+            !guidance.isAligned &&
+            zoomBudgetSpent() &&
+            (guidance.verb == GuidanceVerb.ZOOM_IN || guidance.verb == GuidanceVerb.ZOOM_OUT)
+        ) {
+            giveUpNow = true
+            giveUpText = ZOOM_EXHAUSTED_TEXT
         }
         if (giveUpNow) {
             // The ring goes dark and stays dark, and the partial dwell is thrown
@@ -631,8 +772,11 @@ class CoachController(
             // guidance caption. lastInstructionVerb is set to the give-up verb so
             // the aligned frames that follow do not overwrite it.
             lastInstructionVerb = GIVE_UP_VERB
-            commands.add(CoachCommand.Instruction(GIVE_UP_TEXT, GIVE_UP_VERB))
-        } else if (!(gaveUp && guidance.isAligned) && guidance.verb != lastInstructionVerb) {
+            commands.add(CoachCommand.Instruction(giveUpText, GIVE_UP_VERB))
+        } else if (!(gaveUp && guidance.isAligned) &&
+            !(gaveUp && zoomBudgetSpent() && guidance.verb.isZoomVerb()) &&
+            guidance.verb != lastInstructionVerb
+        ) {
             // Only on a change. The presenter is free to hold the caption;
             // re-setting the identical string 30 times a second is pure
             // recomposition.
@@ -898,6 +1042,7 @@ class CoachController(
         pausedAfterCapture = false
         pendingZoom = null
         refusedDirection = 0
+        zoomCommandsIssued = 0
         // lastSceneFeatures is deliberately NOT cleared: it is a measurement of
         // the scene, not coach state, and a scan that shares its frame with an
         // exit has nothing else to score. Clearing it here dropped the user's
@@ -1077,6 +1222,11 @@ class CoachController(
         val previous = currentZoom
         currentZoom = appliedRatio
         pendingZoom = null
+        // The solver measures whether this move actually changed the picture, and
+        // stops asking for a zoom it has proven ineffective. It cannot see the lens
+        // itself, so the confirmation is forwarded here - this class is the only one
+        // that hears it.
+        solver.onZoomApplied()
         // The lens granted the ratio it was already at: this direction is finished,
         // so stop asking for it. Any movement at all clears the refusal.
         if (requested != null && appliedRatio == previous && requested != previous) {
@@ -1103,10 +1253,14 @@ class CoachController(
      *   subject box needs frames to catch up, so issuing a ratio per frame makes
      *   the lens hunt. Rate limiting is what turns a step into a glide.
      *
-     * At the device limit it stops asking entirely instead of emitting a
+     * At the device limit, and once [MAX_ZOOM_COMMANDS_PER_TARGET] commands have
+     * been spent on this target, it stops asking entirely instead of emitting a
      * no-op command every six frames.
      *
-     * @param scaleRatio `target.height / subject.height` from the solver.
+     * @param scaleRatio the ratio the solver measured for this frame: the height
+     *   ratio, or `1.0` when the subject's two axes disagree and no single ratio
+     *   describes the error. A `1.0` can never trip either trigger, which is what
+     *   stops a covering subject from being zoomed into.
      */
     private fun nextZoomCommand(scaleRatio: Float): CoachCommand.SetZoom? {
         if (!config.enableAutoZoom) return null
@@ -1144,6 +1298,15 @@ class CoachController(
             pendingZoom = null
         }
 
+        // The hard stop, checked after the outstanding request has been adopted: a
+        // budget that expired must still leave the bookkeeping describing the lens
+        // the coach last asked for, or the readout would sit one step behind the
+        // picture forever. A lens that never changes the measurement is asked for a
+        // bigger ratio every rate-limit window until it runs out of range; the solver
+        // proves that after a few frames, but the budget does not depend on that proof
+        // arriving. See [MAX_ZOOM_COMMANDS_PER_TARGET].
+        if (zoomBudgetSpent()) return null
+
         val factor = scaleRatio.coerceIn(ZOOM_STEP_FLOOR, config.zoomStepLimit)
         val next = (currentZoom * factor).coerceIn(config.minZoom, config.maxZoom)
         // Already at the end of the lens: say nothing rather than issue a command
@@ -1155,6 +1318,7 @@ class CoachController(
         // old one. onZoomApplied() is what moves the bookkeeping.
         pendingZoom = next
         lastZoomFrameIndex = frameIndex
+        zoomCommandsIssued++
         return CoachCommand.SetZoom(next)
     }
 
@@ -1380,6 +1544,45 @@ class CoachController(
 
         /** Sign of a zoom-out request, as recorded in the controller's refusal flag. */
         const val ZOOM_OUT_DIRECTION = -1
+
+        /**
+         * How many zoom commands one target may ever be given.
+         *
+         * WHY five: it is the whole ladder, and no more. From 1.0x the smallest step
+         * the controller issues (1.25x) reaches a 10x ceiling in eleven commands, but
+         * the largest (2x) reaches it in four - so a subject that the lens can actually
+         * fix needs at most four, and five leaves exactly one command for a correction
+         * the wrong way. Past that point every further command is either a no-op at the
+         * end of the lens or a hunt, which is what the recorded session shows: four
+         * commands in three seconds, straight to 10x, and then nothing at all.
+         *
+         * WHY a count and not a duration: a slow device delivers fewer frames per
+         * second, so a time budget would allow a fast device to issue twice as many
+         * commands for the same shot. The number of lens moves is the thing that has to
+         * be bounded, because each one moves the picture under the user.
+         */
+        const val MAX_ZOOM_COMMANDS_PER_TARGET = 5
+
+        /**
+         * How old a remembered scene may be and still be scored for a tap.
+         *
+         * WHY 1500 ms, the same bound the presenter applies to a queued scan request:
+         * the two limits are about the same question - "is the user still pointing at
+         * this?" - and a coach that accepted a scene the presenter had already
+         * discarded would answer a request that no longer exists.
+         */
+        const val SCOREABLE_SCENE_MAX_AGE_MS = 1_500L
+
+        /**
+         * What the user is told when the zoom budget runs out.
+         *
+         * WHY this sentence and not [GIVE_UP_TEXT]: that one says the framing is good,
+         * which is true when the attempt budget expired on an aligned-but-unstable
+         * scene and false here, where the subject is still the wrong size and the lens
+         * has run out of ways to help. Naming the lens keeps the caption honest and
+         * still ends on the one action left to the user.
+         */
+        const val ZOOM_EXHAUSTED_TEXT = "The lens cannot fix this - press the shutter"
 
         /**
          * The verb carried by the hand-over instruction.
