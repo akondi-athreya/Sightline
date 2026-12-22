@@ -15,6 +15,13 @@ draws the frame around **that region, at that region's size**. A scene whose bes
 third of the picture gets a frame a third of the picture wide; a scene whose best frame is a
 detail gets a small one. Any hardcoded size band, minimum area or fixed aspect is wrong.
 
+**The frame is always a crop of what is already on screen.** The app never asks the user to
+change their distance from the subject. "Step back" is not advice this app may give: the user
+is often against a wall, on a cliff edge, in a small room or on a busy street, and an
+instruction that cannot be followed is worse than silence. When the subject is larger than any
+aesthetic frame, the app frames a detail of the subject — a face, a pair of hands, an
+architectural edge — inside the current view.
+
 The user then moves the phone until the frame comes to **the centre of the viewfinder**. At
 that moment the app zooms into the frame and takes the photo. Alignment means *centred* —
 not "the subject fills the frame" and not "the subject is inside the frame".
