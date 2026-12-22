@@ -1,5 +1,7 @@
 package app.sightline.coach.score
 
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
@@ -73,9 +75,26 @@ data class ScoredFrame(
  *  1. No subject and no saliency box -> null. The scorer never invents a frame.
  *  2. Every candidate the generator offers is scored on the seven terms in [CompositionTerms]
  *     and combined with their fixed weights.
- *  3. The highest total wins. Ties within [TIE_EPSILON] are broken by, first, the candidate
+ *  3. **Reachability, before scoring.** Every candidate is passed through [reachable] first: a
+ *     crop that does not contain the detected subject is expanded until it does, or, when no
+ *     usable expansion exists, dropped. If no candidate survives, the answer is null - "no
+ *     scoreable scene" - and never a target the subject cannot occupy. See [reachable] for the
+ *     tolerance and why the invariant exists.
+ *  4. The highest total wins. Ties within [TIE_EPSILON] are broken by, first, the candidate
  *     whose crop centre is closest to the subject (or to the saliency centroid when there is
  *     no subject) and, second, the lower candidate index.
+ *
+ * ## WHY reachability outranks composition (the root cause this rule fixes)
+ *
+ * A 92-second device session chose the target `(0.31, 0.00)-(0.66, 0.84)` for a subject at
+ * `(0.000, 0.380)-(0.483, 1.000)`: the subject was 1.38x wider than the box it was supposed to
+ * fit into, and its bottom edge was 0.16 below the target's. No phone movement can put a subject
+ * into a box that is smaller than the subject - only distance and focal length change how much
+ * of the frame a subject covers - so the solver was asked for something geometrically
+ * impossible, `ARMED` could never be reached, and the auto-capture could never fire. The
+ * composition terms cannot see this: every one of them scores a crop against the subject, and a
+ * crop that has cut the subject in half still scores well on placement and headroom. The
+ * invariant therefore cannot be a term; it has to be a precondition on the field of candidates.
  *
  * WHY the tie-break is stated and tested rather than left to "whatever sort does": this
  * feature must give the same answer twice in a row, and two crops can legitimately score the
@@ -99,6 +118,17 @@ object FrameScorer {
     const val TIE_EPSILON = 1e-4f
 
     /**
+     * How far a subject may sit outside a crop and still count as contained by it.
+     *
+     * WHY 1% of the frame: see [reachable]. It absorbs float noise between two independent
+     * routes to the same edge, the detector's own per-frame jitter, and the frame boundary a
+     * crop is not allowed to cross when the subject is clipped by it - while staying well
+     * inside the guidance solver's 7% dead band, so the scorer cannot hand the solver a target
+     * it will then refuse to call aligned.
+     */
+    const val CONTAINMENT_TOLERANCE = 0.01f
+
+    /**
      * The best frame for [scene], or null when there is nothing to frame.
      *
      * Deterministic and side-effect free: the same [SceneFeatures] always produces the same
@@ -107,7 +137,7 @@ object FrameScorer {
     fun best(scene: SceneFeatures): ScoredFrame? {
         val framed = framedScene(scene)
         if (!framed.hasAnythingToFrame) return null
-        val candidates = CandidateGenerator.generate(framed)
+        val candidates = reachableCandidates(framed)
         if (candidates.isEmpty()) return null
         val scored = scoreCandidates(framed, candidates)
         if (scored.isEmpty()) return null
@@ -115,10 +145,118 @@ object FrameScorer {
         return ScoredFrame(winner, scored)
     }
 
-    /** Every candidate for [scene] with its score, in the generator's fixed order. */
+    /**
+     * Every candidate the subject can actually occupy, with its score, in the generator's
+     * fixed order.
+     *
+     * Reachability is applied here for the same reason it is applied in [best]: a caller that
+     * scored the raw field would be looking at crops the product will never offer, and the
+     * numbers it read would not describe the target the user is being guided into.
+     */
     fun scoreAll(scene: SceneFeatures): List<ScoredCandidate> {
         val framed = framedScene(scene)
-        return scoreCandidates(framed, CandidateGenerator.generate(framed))
+        return scoreCandidates(framed, reachableCandidates(framed))
+    }
+
+    /**
+     * The candidates of [scene] that the detected subject can occupy, after expansion.
+     *
+     * Empty when there is nothing to frame, and empty when the subject is not in the frame at
+     * all - in which case the honest answer is that there is no scoreable scene, not a target
+     * the user can never satisfy.
+     */
+    fun reachableCandidates(scene: SceneFeatures): List<Candidate> {
+        val framed = framedScene(scene)
+        if (!framed.hasAnythingToFrame) return emptyList()
+        return CandidateGenerator.generate(framed).mapNotNull { reachable(framed, it) }
+    }
+
+    /**
+     * [candidate] made reachable, or null when it cannot be.
+     *
+     * ## The invariant
+     *
+     * A crop offered to the user must be able to contain the subject the detector found. If it
+     * already does, it is returned unchanged. If it does not, it is grown - only ever outward,
+     * edge by edge - to the smallest box that contains both the crop and the subject. If that
+     * growth leaves a box that is not a usable crop (non-finite, degenerate, or below
+     * [CandidateGenerator.MIN_AREA_FRACTION]) the candidate is dropped.
+     *
+     * ## The tolerance, and why it is 1% of the frame
+     *
+     * Containment is tested against [CONTAINMENT_TOLERANCE], not exactly. Three things make an
+     * exact test wrong: the crop and the subject box are both floats derived from the same
+     * 960x720 buffer by two independent routes (the generator's arithmetic and the detector's
+     * mask), so an edge that is mathematically flush can compare a few ULPs apart; the detector
+     * box jitters by about a percent of the frame between runs, so a crop chosen on one frame is
+     * routinely a hair short on the next; and the frame edge is a hard boundary - the scorer
+     * clips a clipped subject INTO the unit square ([framedScene]), and a crop can never reach
+     * past that edge to meet it. One percent of the frame is about nine pixels at 960 wide:
+     * above all of that noise, and far below the 7% dead band the guidance solver aligns with,
+     * so a target this accepts as contained cannot be one the solver then refuses to call
+     * aligned.
+     *
+     * ## The clipped edge
+     *
+     * A subject pinned to a frame edge has no measurable extent beyond it - the detector's box
+     * stops at the boundary because the pixels do. The tolerance above is what absorbs that: the
+     * visible box is clipped into the frame first, so containment is judged on the part of the
+     * subject the camera can actually see, and a crop flush with that edge counts as containing
+     * it rather than being rejected for a boundary it is not permitted to cross.
+     *
+     * ## Why expansion rather than a wider generator
+     *
+     * Growing the crop keeps the composition the candidate was proposing (its centre, and the
+     * side of the frame it chose to keep) and only makes it as big as it must be to hold the
+     * subject. The alternative - dropping every candidate that misses - answers "no scoreable
+     * scene" on a scene that is perfectly photographable, which is the failure the session trace
+     * recorded six times. Expansion changes the delivered crop's aspect ratio, and that is the
+     * intended trade: the four product aspects are a preference for the photo that comes out, and
+     * a target the subject cannot occupy is not a photograph at all.
+     *
+     * @param scene the framed scene, i.e. the output of [framedScene].
+     * @param candidate a crop the generator proposed.
+     * @return the same candidate with a reachable crop, or null when it cannot be made one.
+     */
+    fun reachable(scene: SceneFeatures, candidate: Candidate): Candidate? {
+        val subject = scene.usableSubject ?: return candidate
+        val crop = candidate.crop
+        if (containsSubject(crop, subject)) return candidate
+        val expanded = crop.expandedToContain(subject) ?: return null
+        if (!CandidateGenerator.accepts(expanded)) return null
+        return candidate.copy(crop = expanded)
+    }
+
+    /**
+     * True when [crop] can hold [subject], within [CONTAINMENT_TOLERANCE].
+     *
+     * Public because it is the invariant, and the one thing a caller - or a test - most needs to
+     * be able to ask of a target before promising the user they can reach it.
+     */
+    fun containsSubject(crop: NormRect, subject: NormRect): Boolean =
+        subject.left >= crop.left - CONTAINMENT_TOLERANCE &&
+            subject.top >= crop.top - CONTAINMENT_TOLERANCE &&
+            subject.right <= crop.right + CONTAINMENT_TOLERANCE &&
+            subject.bottom <= crop.bottom + CONTAINMENT_TOLERANCE
+
+    /**
+     * The smallest box, inside the frame, that contains both this crop and [subject].
+     *
+     * Only ever grows, and only ever to a corner of one of the two rects, so the result is still
+     * anchored on the crop the candidate chose. Null when this rect is not a number, because a
+     * non-finite union is not a crop.
+     */
+    private fun NormRect.expandedToContain(subject: NormRect): NormRect? {
+        if (!left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite()) {
+            return null
+        }
+        val union = NormRect(
+            left = min(left, subject.left).coerceIn(0f, 1f),
+            top = min(top, subject.top).coerceIn(0f, 1f),
+            right = max(right, subject.right).coerceIn(0f, 1f),
+            bottom = max(bottom, subject.bottom).coerceIn(0f, 1f)
+        )
+        return union.takeIf { it.isValid() }
     }
 
     /**

@@ -95,6 +95,34 @@ import app.sightline.coach.track.TrackRect
  * user had just photographed, and the dwell expired eight frames later: a
  * second photo of the same scene that nobody asked for.
  *
+ * ## RULE: ARMED means the subject is inside the target, and the target can hold it
+ *
+ * [CoachMode.ARMED] is entered on exactly one condition: [GuidanceSolver] reports
+ * ALIGNED for this frame and the attempt has not been given up. "Aligned" is
+ * defined precisely on the solver (see the "What ALIGNED means" section of the
+ * [GuidanceSolver] KDoc), and the half of it this class owns is: THE TARGET ON
+ * SCREEN IS ONE THE SUBJECT CAN OCCUPY. [scan] takes its target from
+ * [FrameScorer.best], which rejects or expands any crop that cannot contain the
+ * detected subject, so a target smaller than its own subject cannot reach this
+ * class in the first place.
+ *
+ * WHY this is part of the state machine's contract and not only the scorer's: the
+ * impossible target in the recorded session - a 0.48-wide subject against a
+ * 0.35-wide target, chosen 8 times in 92 seconds - produced a coach that looked
+ * like it was working. Captions appeared, the lens moved, the bracket was on
+ * screen. But no amount of pointing could ever have satisfied that target, so
+ * [CoachMode.ARMED] was never reached, no [CoachCommand.Capture] was ever emitted,
+ * and the only photos in the session were the ones the user took by hand. ARMED is
+ * the promise that the app will take the picture, so the condition behind it has
+ * to be reachable by moving the phone.
+ *
+ * The reverse containment - the target inside the subject - is never ARMED: a
+ * subject that overflows its target is at least 25% too large on the deciding
+ * axis, which is outside the solver's size dead band, so the solver asks for a
+ * step back instead of arming. A subject clipped by a frame edge that is the wrong
+ * size never arms either: it is told to step back, because the frame is cutting it
+ * off and only distance can change that.
+ *
  * The dwell is what makes the one shot the right one: the shutter fires only
  * after a dwell window of [CoachConfig.autoCaptureDwellFrames] frames has been
  * filled with no more than [CoachConfig.autoCaptureNearMissFrames] non-aligned

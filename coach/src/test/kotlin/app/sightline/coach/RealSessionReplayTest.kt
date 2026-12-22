@@ -138,10 +138,18 @@ class RealSessionReplayTest {
         val target = requireNotNull(controller.snapshot().targetFrame) {
             "a successful scan must commit a frame-space target"
         }
+        // The old guard required the target to be NARROWER than its own subject, which the
+        // containment invariant now forbids: a target that can hold a 0.56-wide subject is at
+        // least 0.54 wide. The property this test exists to prove is "a subject as large as its
+        // target is never zoomed into", so assert the invariant instead and keep the rest.
         assertTrue(
-            "the fixture must be a subject that covers its target: subject width " +
-                "${subject.width} against target width ${target.width}",
-            subject.width >= target.width * COVERED_WIDTH_RATIO,
+            "the committed target must contain the subject it was chosen for: target " +
+                "${target.left},${target.top},${target.right},${target.bottom} subject " +
+                "${subject.left},${subject.top},${subject.right},${subject.bottom}",
+            target.left <= subject.left + CONTAINMENT_EPSILON &&
+                target.top <= subject.top + CONTAINMENT_EPSILON &&
+                target.right >= subject.right - CONTAINMENT_EPSILON &&
+                target.bottom >= subject.bottom - CONTAINMENT_EPSILON,
         )
 
         var zooms = 0
@@ -559,4 +567,8 @@ class RealSessionReplayTest {
          */
         const val ZOOM_COMMANDS_PER_TARGET = 5
     }
+
 }
+
+/** Slack for two float routes reaching the same edge; 1% of the frame. */
+private const val CONTAINMENT_EPSILON: Float = 0.01f

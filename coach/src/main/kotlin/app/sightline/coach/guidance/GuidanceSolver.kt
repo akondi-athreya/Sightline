@@ -41,23 +41,57 @@ import kotlin.math.abs
  * 1. `clippedHighlights > 0.05` -> [GuidanceVerb.REDUCE_EXPOSURE]
  * 2. `clippedShadows > 0.20` -> [GuidanceVerb.INCREASE_EXPOSURE]
  * 3. `abs(rollDegrees) > 1.5` -> [GuidanceVerb.LEVEL_HORIZON]
- * 4. `scaleRatio > 1.25` -> [GuidanceVerb.ZOOM_IN] if a zoom lens is available and
+ * 4. the subject is CLIPPED by a frame edge and its measured size is outside the
+ *    dead band -> [GuidanceVerb.STEP_BACK]. No zoom verb is ever emitted for a
+ *    clipped subject, in either direction; see [sizeVerdict] for why the lens
+ *    cannot fix it and why the answer is the user's feet.
+ * 5. `scaleRatio > 1.25` -> [GuidanceVerb.ZOOM_IN] if a zoom lens is available and
  *    has not been proven ineffective for this target, else [GuidanceVerb.STEP_CLOSER]
- * 5. `scaleRatio < 0.80` -> [GuidanceVerb.ZOOM_OUT] if a zoom lens is available and
+ * 6. `scaleRatio < 0.80` -> [GuidanceVerb.ZOOM_OUT] if a zoom lens is available and
  *    has not been proven ineffective for this target, else [GuidanceVerb.STEP_BACK]
  *
- * `scaleRatio` in rules 4 and 5 is NOT the height ratio on its own: see
- * [sizeRatio]. A subject that already covers the target on the width axis, or a
- * zoom the lens has already failed to deliver, cannot produce a zoom verb at all.
- * 6. `deltaCx > 0.07` -> [GuidanceVerb.MOVE_RIGHT], `deltaCx < -0.07` ->
+ * `scaleRatio` in rules 5 and 6 is NOT the height ratio on its own: see
+ * [sizeVerdict]. A subject that already covers the target on the width axis, or a
+ * zoom the lens has already failed to deliver, cannot produce a zoom verb at all,
+ * and a subject clipped by a frame edge never can.
+ * 7. `deltaCx > 0.07` -> [GuidanceVerb.MOVE_RIGHT], `deltaCx < -0.07` ->
  *    [GuidanceVerb.MOVE_LEFT]
- * 7. `deltaCy > 0.07` -> [GuidanceVerb.MOVE_DOWN], `deltaCy < -0.07` ->
+ * 8. `deltaCy > 0.07` -> [GuidanceVerb.MOVE_DOWN], `deltaCy < -0.07` ->
  *    [GuidanceVerb.MOVE_UP]
- * 8. otherwise [GuidanceVerb.HOLD_STILL], promoted to [GuidanceVerb.ALIGNED]
+ * 9. otherwise [GuidanceVerb.HOLD_STILL], promoted to [GuidanceVerb.ALIGNED]
  *    after five consecutive correct frames, and dropped after three bad ones.
  *
  * Rule 0, before all of the above: an unusable frame is
  * [GuidanceVerb.SUBJECT_LOST].
+ *
+ * ## What ALIGNED means (the answer to the question the bracket asks)
+ *
+ * [GuidanceVerb.ALIGNED] means THE SUBJECT'S BOX IS INSIDE THE TARGET'S BOX, and
+ * never the other way round. Precisely, both of these must hold on the smoothed
+ * box:
+ *
+ *  - `abs(target.cx - subject.cx) <= 0.07` and `abs(target.cy - subject.cy) <= 0.07`
+ *    of the frame (the dead band, [POSITION_TOLERANCE]); and
+ *  - `0.80 <= target.height / subject.height <= 1.25`, and the same on the width
+ *    axis whenever the width is the axis that decides (see [sizeVerdict]).
+ *
+ * WHY "the subject inside the target" and not "the target inside the subject":
+ * the target is the composition the scorer chose, and it is chosen only if it can
+ * hold the subject - `FrameScorer` rejects or expands any crop that cannot, so
+ * `target` is always at least as large as `subject` on the axis that matters. A
+ * target that the subject overflows is a target the subject can never satisfy: it
+ * would mean "become smaller than the box you are already larger than", which no
+ * pan, tilt or zoom can do, and which is exactly the state the recorded session was
+ * stuck in (a 0.48-wide subject against a 0.35-wide target) for its whole 92
+ * seconds. Alignment is therefore defined as containment, and the dead band is how
+ * much measurement noise - not how much geometry - containment tolerates.
+ *
+ * The size band is one-sided in practice: a subject up to 25% SMALLER than the
+ * target is still aligned (the target is the composition, and a subject that does
+ * not quite fill it is still composed inside it), while a subject more than 25%
+ * LARGER is not, because that is a subject overflowing its target and the answer is
+ * a step back, not a shrug. The two frame counts below are what turn "aligned" from
+ * a per-frame reading into a state the shutter can trust.
  *
  * ## Persistence exceptions (where the 250 ms window does not apply)
  *
@@ -231,7 +265,7 @@ class GuidanceSolver(
         val scaleRatio = size.ratio
         trackZoomProgress(size)
 
-        val candidate = rawVerb(frame, deltaCx, deltaCy, scaleRatio)
+        val candidate = rawVerb(frame, deltaCx, deltaCy, size)
 
         // An "aligned" frame is simply a frame that matched no correction rule.
         // Both streaks are maintained every frame so that the aligned latch can
@@ -364,10 +398,41 @@ class GuidanceSolver(
      * the one that decides the answer, which is every case except the aspect
      * mismatch.
      *
+     * ## A clipped subject gets STEP_BACK, and never a zoom
+     *
+     * A subject whose box is pinned to a frame edge has been cut off by the frame,
+     * so the number this function measures for it is a LOWER BOUND and not a
+     * measurement: the part that continues past the edge was never in the buffer.
+     * Two consequences, and this function is the only place that can act on either:
+     *
+     * - No honest ratio exists, so the neutral one is published. Reporting the
+     *   height ratio of a clipped box is what asked a 10x lens for "more reach" on a
+     *   subject that already filled the frame, four times in a row, in the recorded
+     *   session: `0.84 / 0.62 = 1.35` from a box whose bottom was the frame edge and
+     *   not the subject's bottom at all.
+     * - Moving the phone cannot make a clipped subject smaller, and neither can
+     *   zooming: zooming IN grows it further out of frame, and zooming OUT does
+     *   shrink it, but the app cannot know by how much, because it does not know how
+     *   much of the subject is off-frame. A ratio it cannot compute is not advice it
+     *   may give. The only action that shrinks a clipped subject predictably is the
+     *   user physically stepping back, which is [GuidanceVerb.STEP_BACK].
+     *
+     * So a clipped subject that is ALSO the wrong size produces
+     * [STEP_BACK_DIRECTION], and `rawVerb` turns that into [GuidanceVerb.STEP_BACK]
+     * ahead of every zoom rule. A clipped subject whose visible size is already
+     * inside the dead band is not sent back - it is only misplaced, and panning or
+     * tilting can put it where the target wants it.
+     *
+     * WHY an axis pinned at BOTH ends is not clipped: a box that spans the whole axis
+     * (left `0.0` and right `1.0`) has the frame's own edge as its own edge - nothing
+     * is cut off, the subject is simply larger than the frame - and there zooming out
+     * does genuinely shrink it. Only an axis pinned at ONE end is cut off.
+     *
      * @param subject the smoothed subject box for this frame.
      * @param target the box the subject should occupy.
      * @return the ratio to publish and the direction the lens would have to move,
-     *   `0` when the size is inside the dead band.
+     *   `0` when the size is inside the dead band or the subject is clipped,
+     *   [STEP_BACK_DIRECTION] when a clipped subject must be walked away from.
      */
     private fun sizeVerdict(subject: NormRect, target: NormRect): SizeVerdict {
         if (subject.width < NormRect.MIN_EXTENT || subject.height < NormRect.MIN_EXTENT) {
@@ -377,6 +442,16 @@ class GuidanceSolver(
         val heightRatio = target.height / subject.height
         if (!widthRatio.isFinite() || !heightRatio.isFinite()) {
             return SizeVerdict(NEUTRAL_SCALE_RATIO, NO_ZOOM_DIRECTION)
+        }
+        val clippedVertically = isClippedAtOneEnd(subject.top, subject.bottom)
+        val clippedHorizontally = isClippedAtOneEnd(subject.left, subject.right)
+        if (clippedVertically || clippedHorizontally) {
+            val verticalOff = heightRatio > SCALE_IN_LIMIT || heightRatio < SCALE_OUT_LIMIT
+            val horizontalOff = widthRatio > SCALE_IN_LIMIT || widthRatio < SCALE_OUT_LIMIT
+            val wantsStepBack =
+                (clippedVertically && verticalOff) || (clippedHorizontally && horizontalOff)
+            val direction = if (wantsStepBack) STEP_BACK_DIRECTION else NO_ZOOM_DIRECTION
+            return SizeVerdict(NEUTRAL_SCALE_RATIO, direction)
         }
         val tooShort = heightRatio > SCALE_IN_LIMIT
         val tooTall = heightRatio < SCALE_OUT_LIMIT
@@ -388,6 +463,18 @@ class GuidanceSolver(
         // The height wants a zoom and the width wants the opposite one: an aspect
         // mismatch no lens setting can resolve.
         return SizeVerdict(NEUTRAL_SCALE_RATIO, NO_ZOOM_DIRECTION)
+    }
+
+    /**
+     * True when the span [start]..[end] is pinned to a frame edge at exactly one end.
+     *
+     * Both ends pinned is a full axis, not a clipped one - see [sizeVerdict] - and
+     * neither end pinned is an ordinary box.
+     */
+    private fun isClippedAtOneEnd(start: Float, end: Float): Boolean {
+        val atStart = start <= CLIP_EDGE_TOLERANCE
+        val atEnd = end >= 1f - CLIP_EDGE_TOLERANCE
+        return atStart != atEnd
     }
 
     /**
@@ -413,8 +500,10 @@ class GuidanceSolver(
     private fun trackZoomProgress(verdict: SizeVerdict) {
         lastSizeRatio = verdict.ratio
         val probe = zoomProbe
-        if (verdict.direction == NO_ZOOM_DIRECTION) {
-            // Nothing wants a zoom any more: whatever was outstanding is settled.
+        if (verdict.direction == NO_ZOOM_DIRECTION || verdict.direction == STEP_BACK_DIRECTION) {
+            // Nothing wants a zoom any more: whatever was outstanding is settled. A
+            // step-back is included because no lens move was asked for, so there is
+            // nothing to measure the lens against - see [sizeVerdict].
             zoomProbe = null
             return
         }
@@ -607,7 +696,7 @@ class GuidanceSolver(
         frame: GuidanceFrame,
         deltaCx: Float,
         deltaCy: Float,
-        scaleRatio: Float
+        size: SizeVerdict
     ): GuidanceVerb {
         if (frame.clippedHighlights > CLIP_HIGHLIGHT_LIMIT) {
             return GuidanceVerb.REDUCE_EXPOSURE
@@ -618,14 +707,20 @@ class GuidanceSolver(
         if (abs(frame.rollDegrees) > ROLL_LIMIT_DEGREES) {
             return GuidanceVerb.LEVEL_HORIZON
         }
-        if (scaleRatio > SCALE_IN_LIMIT) {
+        // A clipped subject is walked away from before any zoom rule is consulted:
+        // the lens cannot change how much of the subject the frame cuts off, and the
+        // user's distance is the only thing that can. See [sizeVerdict].
+        if (size.direction == STEP_BACK_DIRECTION) {
+            return GuidanceVerb.STEP_BACK
+        }
+        if (size.ratio > SCALE_IN_LIMIT) {
             return if (zoomAvailable && !zoomInIneffective) {
                 GuidanceVerb.ZOOM_IN
             } else {
                 GuidanceVerb.STEP_CLOSER
             }
         }
-        if (scaleRatio < SCALE_OUT_LIMIT) {
+        if (size.ratio < SCALE_OUT_LIMIT) {
             return if (zoomAvailable && !zoomOutIneffective) {
                 GuidanceVerb.ZOOM_OUT
             } else {
@@ -724,6 +819,29 @@ class GuidanceSolver(
         const val NO_ZOOM_DIRECTION = 0
 
         /**
+         * Sign of a step-back request, as carried in [SizeVerdict.direction].
+         *
+         * WHY a direction of its own rather than [ZOOM_OUT_DIRECTION]: the lens is not
+         * being asked to move at all, and the two must stay distinguishable - a
+         * step-back mistaken for a zoom-out would let [trackZoomProgress] judge a lens
+         * that was never asked to do anything, and the controller's own refusal
+         * bookkeeping keys on the zoom directions. A distinct value makes both
+         * mistakes unrepresentable rather than merely unlikely.
+         */
+        const val STEP_BACK_DIRECTION = 2
+
+        /**
+         * How close to a frame edge a subject box must be to count as pinned to it.
+         *
+         * WHY 0.005: the detector's box for a subject leaving the frame ends exactly ON
+         * the boundary - the recorded trace shows `0.000` and `1.000`, not `0.004` - and
+         * the mapping layer clips anything that overhangs. Half a percent of the frame is
+         * about five pixels at 960 wide: comfortably above float noise and a pixel or two
+         * of box jitter, and far below any gap a user would call "not touching".
+         */
+        const val CLIP_EDGE_TOLERANCE = 0.005f
+
+        /**
          * Frames to wait after the lens reports a new ratio before judging it.
          *
          * WHY ten: the subject box is an exponential average with alpha 0.35, so
@@ -754,9 +872,10 @@ class GuidanceSolver(
      * would have to move to fix it.
      *
      * @property ratio the height ratio this frame measured, or `1.0` when the two
-     *   axes disagree and no single ratio describes the error.
-     * @property direction [ZOOM_IN_DIRECTION], [ZOOM_OUT_DIRECTION] or
-     *   [NO_ZOOM_DIRECTION].
+     *   axes disagree, or when the subject is clipped by a frame edge and no ratio
+     *   describes it.
+     * @property direction [ZOOM_IN_DIRECTION], [ZOOM_OUT_DIRECTION],
+     *   [STEP_BACK_DIRECTION] or [NO_ZOOM_DIRECTION].
      */
     private data class SizeVerdict(val ratio: Float, val direction: Int)
 

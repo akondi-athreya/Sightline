@@ -323,6 +323,23 @@ class CoachViewModel(
     /** The last target rect written to the trace; a box that moves less than this is not news. */
     private var lastLoggedTarget: DetectRect? = null
 
+    /**
+     * The last screen rect the published UI state carried as a bracket, or null when it carried none.
+     *
+     * Kept only so a still bracket is one trace line instead of one per analysis frame - the same
+     * reason [lastLoggedTarget] exists for the command stream.
+     */
+    private var lastPublishedTarget: DetectRect? = null
+
+    /**
+     * What the last publish said about the bracket: [BRACKET_NONE], [BRACKET_DRAWN] or
+     * [BRACKET_DROPPED].
+     *
+     * A string rather than an enum so the state and the word written into the trace cannot drift
+     * apart, and so a reader of the trace greps the same three words the code branches on.
+     */
+    private var lastBracketReport: String = BRACKET_NONE
+
     /** The last zoom command written to the trace, so a converging solver is one line per step. */
     private var lastLoggedZoomCommand: Float = -1f
 
@@ -979,6 +996,7 @@ class CoachViewModel(
         }
 
         logModeTransition(snapshot.mode)
+        logPublishedTarget(frameTarget = frameTarget, drawn = target)
 
         _state.value = CoachUiState(
             mode = snapshot.mode,
@@ -1084,6 +1102,74 @@ class CoachViewModel(
         }
     }
 
+    /**
+     * Writes whether the state the overlay is about to draw actually carries a bracket, and why not
+     * when it does not.
+     *
+     * WHY this event exists: a whole 92-second session on a vivo I2203 went by with the user saying
+     * the yellow bracket was never drawn, and the trace could not settle it, because the bracket had
+     * no event of its own. Everything around it was recorded - `command.show-target`, `mode.changed`,
+     * `instruction.changed`, every zoom - so the log showed a coach that was plainly working while
+     * the one artefact the user was looking for was absent from the record entirely. "Is the bracket
+     * on screen?" has to be answerable from the trace alone.
+     *
+     * The two answers are therefore told apart at the point the UI state carries them:
+     *
+     * - `coach.target.drawn`, with the SCREEN rect the overlay draws and the FRAME-space target it
+     *   was projected from, so a bracket drawn in the wrong place is visible in the numbers rather
+     *   than only in a screenshot.
+     * - `coach.target.dropped`, with the reason, whenever the state carries no drawable rect -
+     *   either because the coach holds no target any more, or because it holds one that could not
+     *   be projected. The second is a BUG and is logged as a warning: a target the user cannot see
+     *   is the same as no target.
+     *
+     * Latched on what was last reported, so a session that sits on one composition writes one line
+     * per state change and one per visible movement, not thirty a second.
+     *
+     * @param frameTarget the coach's target in normalised frame space, or null when it holds none.
+     * @param drawn the same target as the overlay will draw, or null when nothing is drawable.
+     */
+    private fun logPublishedTarget(frameTarget: DetectRect?, drawn: DetectRect?) {
+        if (frameTarget != null && drawn != null) {
+            val previous = lastPublishedTarget
+            val moved = previous == null || movedEnough(previous, drawn)
+            if (lastBracketReport == BRACKET_DRAWN && !moved) return
+            lastBracketReport = BRACKET_DRAWN
+            lastPublishedTarget = drawn
+            Trace.info(
+                Trace.AREA_COACH,
+                "coach.target.drawn",
+                "rect=" + describeRect(drawn) + " from target=" + describeRect(frameTarget),
+            )
+            return
+        }
+
+        lastPublishedTarget = null
+        // Nothing was drawn and nothing is held: the ordinary idle state, not news.
+        if (frameTarget == null && lastBracketReport == BRACKET_NONE) return
+        if (lastBracketReport == BRACKET_DROPPED) return
+        lastBracketReport = BRACKET_DROPPED
+        val reason = if (frameTarget == null) {
+            "reason=no-target; the coach holds no target, so the overlay has nothing to draw"
+        } else {
+            "reason=projection-failed; target=" + describeRect(frameTarget) +
+                " produced no screen rect, so NO bracket is on screen"
+        }
+        Trace.warn(Trace.AREA_COACH, "coach.target.dropped", reason)
+    }
+
+    /**
+     * True when [rect] has moved at least [TARGET_LOG_STEP] from [previous] on some edge.
+     *
+     * Same threshold the command-stream log uses, so the two lines in a trace agree about what
+     * counts as "the bracket moved".
+     */
+    private fun movedEnough(previous: DetectRect, rect: DetectRect): Boolean =
+        abs(previous.left - rect.left) >= TARGET_LOG_STEP ||
+            abs(previous.top - rect.top) >= TARGET_LOG_STEP ||
+            abs(previous.right - rect.right) >= TARGET_LOG_STEP ||
+            abs(previous.bottom - rect.bottom) >= TARGET_LOG_STEP
+
     /** One line per target that moved enough to be worth drawing, so motion is not a log flood. */
     private fun logShowTarget(rect: DetectRect) {
         val previous = lastLoggedTarget
@@ -1183,6 +1269,15 @@ class CoachViewModel(
          * lines instead of 1800.
          */
         const val TARGET_LOG_STEP = 0.02f
+
+        /** The three words [logPublishedTarget] writes, and branches on. */
+        const val BRACKET_NONE = "none"
+
+        /** See [BRACKET_NONE]. */
+        const val BRACKET_DRAWN = "drawn"
+
+        /** See [BRACKET_NONE]. */
+        const val BRACKET_DROPPED = "dropped"
 
         /** The smallest zoom command worth a line; matches the camera session's own gate. */
         const val ZOOM_LOG_STEP = 0.05f
