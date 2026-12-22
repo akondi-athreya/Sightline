@@ -32,6 +32,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.ui.graphics.drawscope.drawCircle
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -861,8 +864,6 @@ fun ViewfinderScreen(
                     }
                 },
                 onOpenProControls = onOpenProControls,
-                canFlipLens = capabilities.canFlipLens,
-                flipEnabled = controlsEnabled && !flipInFlight,
                 onFlipLens = { flipLens() },
             )
 
@@ -1246,8 +1247,6 @@ fun ViewfinderScreen(
             ShutterRow(
                 shutterEnabled = controlsEnabled && !capturing,
                 armed = shutterArmed,
-                canFlipLens = capabilities.canFlipLens,
-                flipEnabled = controlsEnabled && !flipInFlight,
                 // Drawn only once there is a photo to open. Before the first capture the slot would
                 // be a dimmed tile that cannot act and cannot say why - one of the three dead
                 // controls the audit found in this row. It is now the way into the editor, so it
