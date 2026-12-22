@@ -4,6 +4,42 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.5 — 2026-12-22
+
+The first build where the core loop is reachable at all.
+
+**Fixed — the reason the yellow box never worked**
+- A target could be chosen that the detected subject could never occupy: the traced
+  target was `0.31,0.00–0.66,0.84` against a subject at `0.00,0.38–0.48,1.00`. No phone
+  movement can put a subject inside a box that does not contain it, so "aligned" was
+  unreachable and the auto-click could never fire. Candidates are now grown to contain
+  the subject, or dropped and reported as "no scoreable scene".
+- A subject clipped by the frame edge was told to zoom in — which moves it further from
+  the target and can never make it smaller. It is now told to step back.
+- Size was judged on height alone, so a subject 1.38x wider than its target still read as
+  "too small". Both axes are judged; when they disagree the app stops asking for zoom.
+- A zoom that moved the lens without changing the picture is now detected and abandoned
+  instead of climbing to the lens maximum and going silent.
+- Zoom is bounded at five commands per target, then "The lens cannot fix this — press the
+  shutter".
+- Scan scored only the newest frame while the detector is throttled to 10/s, so retries
+  inside one dead window could never succeed. It now scores the newest frame that has a
+  subject, within 1.5 s.
+- A camera frame released on a shut-down thread pool threw `RejectedExecutionException`
+  300 ms after every capture. The teardown now unbinds before closing the pool.
+- The bracket now logs whether it was drawn (`coach.target.drawn` / `coach.target.dropped`).
+
+**Fixed — updates**
+- A shared debug keystore, so an update installs over the last build. **The first install
+  of this build needs one uninstall**, because the signing key changes once.
+
+**Not yet proven**
+- None of this has run on a phone. The loop reaches ARMED and fires exactly one capture in
+  the replay of the real session, but the yellow bracket has still never been seen on
+  screen.
+- The editor still saves the original photo; the GL preview is not wired yet.
+- Poses, the library screen and full-resolution export are not built.
+
 ## Unreleased — next build
 
 **Fixed**
