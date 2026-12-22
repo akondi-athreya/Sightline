@@ -32,9 +32,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.ui.graphics.drawscope.drawCircle
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -834,6 +834,8 @@ fun ViewfinderScreen(
                 gridVisible = gridVisible,
                 selectedAspect = selectedAspect,
                 enabled = controlsEnabled,
+                canFlipLens = capabilities.canFlipLens,
+                flipEnabled = controlsEnabled && !flipInFlight,
                 onToggleFlash = {
                     Trace.info(Trace.AREA_UI, "tap.flash", "on=" + !flashEnabled)
                     flashEnabled = !flashEnabled
