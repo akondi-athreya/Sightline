@@ -88,6 +88,28 @@ android {
     }
 
     /**
+     * A STABLE debug signing config.
+     *
+     * WHY this exists: the default debug keystore is generated fresh in `~/.android` on every
+     * machine, and a CI runner starts with none — so every CI build was signed with a different
+     * key. Android refuses to install an APK over one signed by a different key, which is exactly
+     * the "app was not installed" failure on an update. Committing a shared debug key makes every
+     * build update the previous one.
+     *
+     * This key is PUBLIC and must never sign a release: the release config below is separate, and
+     * a release build that cannot find its own keystore falls back to this one only so a QA build
+     * installs — never for anything distributed.
+     */
+    signingConfigs {
+        getByName("debug") {
+            storeFile = rootProject.file("keystore/sightline-debug.jks")
+            storePassword = "sightlinedebug"
+            keyAlias = "sightline-debug"
+            keyPassword = "sightlinedebug"
+        }
+    }
+
+    /**
      * The release signing config, created only when its inputs exist.
      *
      * Why it is not created unconditionally: an empty config still makes the build type "signed" as
