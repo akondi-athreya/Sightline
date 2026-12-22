@@ -4,6 +4,34 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.6 — 2026-12-22
+
+The first build that works the way the iPhone app does.
+
+**The interaction, rebuilt**
+- The yellow frame is now a **crop of what is already on screen**, sized by the analysis —
+  a detail on one scene, a third of the picture on another. No fixed size anywhere.
+- **Aligned means the frame has reached the centre of the viewfinder.** On that edge the app
+  issues **one** zoom to realise the frame, then takes **exactly one** photo.
+- **"Step back" and "Step closer" are gone.** You may be against a wall or on a cliff edge.
+  When the subject is larger than any good frame, the app frames a part of it instead.
+- The frame is drawn the way the recording shows it: rounded, 4 dp yellow, a corner handle,
+  a horizon line, and the two captions. The mode strip is gone; `X` cancels.
+
+**Zoom limited by the sensor, not the lens**
+- Ceiling = `min(sensorWidth / outputWidth, sensorHeight / outputHeight)`. On a 4000x3000
+  mid-range sensor saving 1080x1440 that is **2.08x**; on a flagship, 4.25x. Past it the app
+  crops instead of zooming and says once why. The 5x chip disappears when the sensor cannot
+  back it up.
+
+**Tests**
+- 43 tests rewritten from the old rule to the new one; 29 mutations prove each can fail.
+- The 7 ignored coach tests are re-enabled — they pass against the redesigned controller.
+- 229 coach tests, 0 failures.
+
+**Not yet proven**
+- None of this has run on a phone.
+
 ## 0.9.5 — 2026-12-22
 
 The first build where the core loop is reachable at all.
