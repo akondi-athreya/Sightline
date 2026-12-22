@@ -1372,12 +1372,19 @@ class CameraSession(
             mutableZoomRatio.value = null
             providerToRelease ?: held
         }
-        // Shut the analysis thread down before the unbind. This is graceful, so at most the one
-        // in-flight frame finishes and closes its own ImageProxy - and it happens outside
-        // stateLock, because that frame must never need the lock the teardown holds. Skipping this
-        // would leave a live daemon thread per stop/start cycle.
-        controllerToShutdown?.shutdown()
-        releaseProviderBinding(provider)
+        // The producer stops first, the analysis pool second, and the gap between them is the bug
+        // this ordering closes. `shutdown()` used to run here, before the unbind - but the unbind is
+        // marshalled to the main thread, so the pool was closed while CameraX was still delivering:
+        // the next frame was rejected with RejectedExecutionException and released on the delivering
+        // thread, which on a vivo I2203 was every capture (see AnalysisController and
+        // FrameDispatcher). Unbinding first means no frame is produced once the pool is gone.
+        //
+        // `stop()` here, not `shutdown()`: it makes an in-flight frame release itself instead of
+        // being processed into a session that is coming apart, while leaving the pool alive so the
+        // shutdown below can still be graceful. Both happen outside stateLock, because the frame
+        // must never need the lock the teardown holds.
+        controllerToShutdown?.stop()
+        releaseProviderBinding(provider) { controllerToShutdown?.shutdown() }
         Trace.info(
             Trace.AREA_CAMERA,
             "session.stopped",
@@ -1385,20 +1392,36 @@ class CameraSession(
         )
     }
 
-    /** Unbinds on the main thread and disarms the observer and the display listener. */
-    private fun releaseProviderBinding(provider: ProcessCameraProvider?) {
+    /**
+     * Unbinds on the main thread and disarms the observer and the display listener.
+     *
+     * @param afterRelease run on the main thread once the use cases have been unbound, whatever the
+     *   unbind's outcome. This is how [teardown] sequences "stop the producer, then close the
+     *   analysis pool": `runOnMain` posts when the caller is not on the main thread, so a shutdown
+     *   issued after the call would otherwise still run before the unbind did.
+     */
+    private fun releaseProviderBinding(
+        provider: ProcessCameraProvider?,
+        afterRelease: () -> Unit = {},
+    ) {
         runOnMain {
-            if (provider != null) {
-                try {
-                    provider.unbindAll()
-                } catch (throwable: Throwable) {
-                    Log.w(TAG, "Could not unbind the CameraX use cases", throwable)
-                    Trace.error(Trace.AREA_CAMERA, "unbind.failed", throwable)
+            try {
+                if (provider != null) {
+                    try {
+                        provider.unbindAll()
+                    } catch (throwable: Throwable) {
+                        Log.w(TAG, "Could not unbind the CameraX use cases", throwable)
+                        Trace.error(Trace.AREA_CAMERA, "unbind.failed", throwable)
+                    }
                 }
+                unregisterDisplayListener()
+                detachZoomObserver()
+                lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
+            } finally {
+                // Runs even when the unbind threw: a pool left open is a leaked daemon thread, and
+                // the failure it would hide is already recorded above.
+                afterRelease()
             }
-            unregisterDisplayListener()
-            detachZoomObserver()
-            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
         }
     }
 
