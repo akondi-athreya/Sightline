@@ -3,6 +3,7 @@ package app.sightline.camera.capabilities
 import app.sightline.camera.aspect.ShotAspect
 import app.sightline.camera.probe.LensCapabilities
 import java.util.Locale
+import java.util.logging.Logger
 
 /**
  * Aspect ratios the UI is allowed to offer for one lens.
@@ -208,6 +209,26 @@ data class CameraCapabilities(
     val canZoom: Boolean
         get() = (maxZoomRatio ?: 1f) > 1f
 
+    /**
+     * The highest ratio at which this sensor still has a real pixel behind every saved pixel.
+     *
+     * Convenience over [maxSafeZoom] that reads the sensor geometry from this probe report, so a
+     * caller holding a `CameraCapabilities` never has to remember which two fields are the sensor
+     * size. It is the same number the coach is handed as its zoom ceiling; see the KDoc on
+     * [maxSafeZoom] for why the ceiling exists at all.
+     *
+     * @param outputWidth the width, in pixels, of the photograph the app will actually save.
+     * @param outputHeight the height, in pixels, of that photograph.
+     * @return at least `1.0f`, and `1.0f` when the probe has no usable sensor geometry.
+     */
+    fun safeZoomFor(outputWidth: Int, outputHeight: Int): Float =
+        maxSafeZoom(
+            sensorWidth = sensorJpegWidth,
+            sensorHeight = sensorJpegHeight,
+            outputWidth = outputWidth,
+            outputHeight = outputHeight,
+        )
+
     /** Convenience for "show the pro controls section at all". */
     val supportsAnyManualControl: Boolean
         get() = canSetIso || canSetShutter || canSetManualFocus
@@ -352,6 +373,115 @@ data class CameraCapabilities(
         }
     }
 }
+
+/**
+ * The highest zoom ratio at which the sensor still has a real pixel behind every saved pixel.
+ *
+ * ## WHY this ceiling exists, and why it is computed rather than typed
+ *
+ * A sensor delivers W x H pixels. Zooming by Z makes the camera read a region of W/Z x H/Z sensor
+ * pixels and still hand back a photograph at the output size, so:
+ *
+ *  - while `W/Z >= outputWidth` and `H/Z >= outputHeight`, every output pixel is a sensor pixel and
+ *    the image is oversampled: detail, noise and colour all hold;
+ *  - past that point the pipeline is inventing pixels. On a phone whose JPEG pipeline is well
+ *    tuned this hides; on a mid-range Android the crop goes soft, noisy and blocky quickly. The
+ *    product owner reported exactly this against the iPhone and was right about the cause.
+ *
+ * Solving both inequalities for Z gives the ceiling this function returns:
+ *
+ * ```
+ * maxSafeZoom = min(sensorWidth / outputWidth, sensorHeight / outputHeight)
+ * ```
+ *
+ * The number is per-device and per-capture-size, so it can never be a constant: the same build
+ * yields about 2.08x on a 4000x3000 mid-range sensor saving a 1080x1440 portrait crop, and 4.25x
+ * on an 8160x6120 flagship saving the same crop. A typed `maxZoom = 2f` would either cripple the
+ * flagship or lie on the mid-range phone, which is the bug this replaces.
+ *
+ * The two axes are compared independently and the SMALLER wins because a crop is a rectangle: a
+ * zoom that still fits horizontally but overruns vertically is already upscaling on the short axis.
+ * Sensor and output may be given in different orientations (a landscape sensor feeding a portrait
+ * photo, the normal case); the per-axis minimum absorbs that, which is why this function does not
+ * normalise either pair.
+ *
+ * ## Failure is 1.0, never a fraction and never a NaN
+ *
+ * A zero or negative dimension means the probe (or the caller's output size) is not a measurement.
+ * A ratio cannot be derived from it, and two wrong answers are available: 0.0 or a negative ratio
+ * (which would let a caller clamp the lens to nonsense) and `Infinity` (which would disable the
+ * ceiling entirely and reinstate the over-zoom). Returning `1.0f` says "no headroom beyond the
+ * native field of view", which is the only claim that is true of every sensor, and it is logged
+ * because a probe reporting a zero edge is a device bug worth seeing in a logcat. A sensor
+ * smaller than the output resolves to a ratio below 1.0 by the same arithmetic and is likewise
+ * floored at `1.0f`: zooming out is not what this ceiling is for, and a `0.8` handed to a lens
+ * that cannot go below 1.0 would be clamped away anyway.
+ *
+ * @param sensorWidth the sensor's JPEG width in pixels, i.e. `CameraCapabilities.sensorJpegWidth`.
+ * @param sensorHeight the sensor's JPEG height in pixels.
+ * @param outputWidth the width of the photograph the app will save.
+ * @param outputHeight the height of that photograph.
+ * @return the highest ratio that keeps the capture oversampled, at least `1.0f`; `1.0f` for any
+ *   non-positive dimension.
+ */
+fun maxSafeZoom(
+    sensorWidth: Int,
+    sensorHeight: Int,
+    outputWidth: Int,
+    outputHeight: Int,
+): Float {
+    if (sensorWidth <= 0 || sensorHeight <= 0 || outputWidth <= 0 || outputHeight <= 0) {
+        // Logged rather than thrown: a bad probe edge must not take the camera down, and the
+        // caller is given the only answer that is safe for every sensor.
+        SAFE_ZOOM_LOG.warning(
+            "maxSafeZoom: non-positive dimension (sensor ${sensorWidth}x$sensorHeight, " +
+                "output ${outputWidth}x$outputHeight); assuming no headroom, ceiling 1.0"
+        )
+        return NO_HEADROOM_ZOOM
+    }
+    // Double, not Float: a 50 MP sensor is 8e6 pixels across, and the division is then rounded
+    // once, at the end, instead of twice.
+    val horizontal = sensorWidth.toDouble() / outputWidth.toDouble()
+    val vertical = sensorHeight.toDouble() / outputHeight.toDouble()
+    val ceiling = minOf(horizontal, vertical)
+    if (!ceiling.isFinite() || ceiling < 1.0) return NO_HEADROOM_ZOOM
+    return ceiling.toFloat()
+}
+
+/**
+ * Whether a zoom stop may be drawn for a capture size whose ceiling is [maxSafeZoom].
+ *
+ * WHY a stop has to be gated by the ceiling and not only by the lens range: the chip row is a
+ * promise. A 1x / 2x / 5x row on a phone whose sensor runs out of real detail at 2.08x offers a
+ * 5x chip that produces a visibly soft photograph, and the user has no way to know that the app
+ * knew. Hiding the chip is the honest answer; the lens range alone cannot express it, because the
+ * lens can physically reach 5x - it just cannot reach it with pixels.
+ *
+ * The stop AT the ceiling is offered: at exactly `maxSafeZoom` every output pixel is still a
+ * sensor pixel, which is the last stop that is worth taking.
+ *
+ * @param stop a candidate stop's ratio.
+ * @param maxSafeZoom the ceiling for the current capture size, from [maxSafeZoom]. A non-finite or
+ *   non-positive ceiling means "no ceiling known" and allows every stop, so a caller that has not
+ *   computed one degrades to the lens-range behaviour rather than to an empty row.
+ * @return false for a non-finite or non-positive [stop], true when it does not exceed the ceiling.
+ */
+fun isZoomStopSafe(stop: Float, maxSafeZoom: Float): Boolean {
+    if (!stop.isFinite() || stop <= 0f) return false
+    if (!maxSafeZoom.isFinite() || maxSafeZoom <= 0f) return true
+    return stop <= maxSafeZoom
+}
+
+/**
+ * The ceiling reported when no zoom headroom can be established: the native field of view.
+ *
+ * Not a tunable. It is the multiplicative identity of zoom, so it is the only ratio that is
+ * simultaneously "do not zoom" and "at least the sensor can do this".
+ */
+private const val NO_HEADROOM_ZOOM: Float = 1.0f
+
+/** Tag for the one warning this file can raise; kept as a constant so logcat filtering works. */
+private val SAFE_ZOOM_LOG: Logger = Logger.getLogger("app.sightline.camera.capabilities.SafeZoom")
 
 /**
  * The one supported translation between the sensor ratios a lens can produce

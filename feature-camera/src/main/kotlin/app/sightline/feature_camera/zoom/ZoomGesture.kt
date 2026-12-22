@@ -1,5 +1,6 @@
 package app.sightline.feature_camera.zoom
 
+import app.sightline.camera.capabilities.isZoomStopSafe
 import kotlin.math.abs
 
 /**
@@ -98,20 +99,40 @@ fun pinchToRatio(
  * front camera fixed at 1.0 draws a single chip - which the screen then hides, because a row of one
  * chip cannot change anything (see `ZoomUiState.showsStops`).
  *
+ * A stop is ALSO offered only when the SENSOR can deliver it, which is a different question from
+ * whether the lens can. [maxSafeZoom] is the ratio past which the capture is inventing pixels, so a
+ * 5x chip on a phone whose sensor runs out of real detail at 2.08x is a chip that produces a
+ * visibly soft photograph - and the row is a promise, so it must not offer one. The two limits are
+ * applied together because either one alone would lie: the lens range says "this hardware can go
+ * to 5x", the ceiling says "not with pixels it can't".
+ *
  * 1.0 is the anchor: it is the lens's native field of view and the ratio every camera app treats as
  * "no zoom", so it is included whenever the range contains it. It is NOT invented when the range
  * does not contain it - a lens whose minimum is 2.0 genuinely cannot show 1x, and a chip that
- * silently clamps to 2.0 would be a lie about the hardware.
+ * silently clamps to 2.0 would be a lie about the hardware. It is also never removed by the
+ * ceiling, because the ceiling is floored at 1.0 by construction (`maxSafeZoom`).
  *
  * @param range the lens's usable range. An inverted range yields no stops rather than throwing.
- * @return the reachable stops, ascending and deduplicated; empty when the lens cannot reach any of
- *   them, which the screen renders as no chip row at all.
+ * @param maxSafeZoom the sensor's safe ceiling for the CURRENT capture size, i.e.
+ *   `CameraCapabilities.safeZoomFor(outputWidth, outputHeight)`. Default
+ *   [Float.POSITIVE_INFINITY] = "no ceiling known", which keeps the lens-range-only behaviour for
+ *   callers that have not measured one - so this stays source-compatible, but a caller that has a
+ *   probe MUST pass it or the row will keep offering stops the sensor cannot fill.
+ * @return the reachable and deliverable stops, ascending and deduplicated; empty when the lens
+ *   cannot reach any of them, which the screen renders as no chip row at all.
  */
-fun visibleStops(range: ClosedFloatingPointRange<Float>): List<Float> {
+fun visibleStops(
+    range: ClosedFloatingPointRange<Float>,
+    maxSafeZoom: Float = Float.POSITIVE_INFINITY,
+): List<Float> {
     if (range.start > range.endInclusive) return emptyList()
     if (range.start.isNaN() || range.endInclusive.isNaN()) return emptyList()
     return ZOOM_STOP_LADDER
-        .filter { stop -> stop >= range.start && stop <= range.endInclusive }
+        .filter { stop ->
+            stop >= range.start &&
+                stop <= range.endInclusive &&
+                isZoomStopSafe(stop, maxSafeZoom)
+        }
         .distinct()
         .sorted()
 }

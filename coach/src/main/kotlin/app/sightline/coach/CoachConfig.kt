@@ -117,6 +117,15 @@ import app.sightline.coach.detect.PreviewScaleType
  * @property maxZoom highest ratio the device lens supports. Default 8.0, a
  *   typical phone's digital ceiling. The controller clamps every [CoachCommand.SetZoom]
  *   into this range and stops asking once it is reached.
+ * @property maxSafeZoom the highest ratio at which the SENSOR still has a real pixel
+ *   behind every saved pixel, for the capture size in use. Default
+ *   [Float.POSITIVE_INFINITY], i.e. "no ceiling known", so a caller that has not
+ *   computed one keeps the pre-ceiling behaviour rather than silently losing its zoom.
+ *   [forBoundLens] passes the derived value here and folds it into [maxZoom]; this
+ *   property is kept separate because it is a fact about the DEVICE, while [maxZoom]
+ *   is the ratio the lens is allowed to be asked for. The two differ on every phone
+ *   whose lens reaches further than its pixels do, and the difference is what the
+ *   honest-degradation caption is about.
  * @property initialZoom the ratio the camera starts at. Default 1.0.
  * @property zoomAvailable whether this session can change focal length at all;
  *   forwarded to the solver, which then says ZOOM_IN/ZOOM_OUT instead of
@@ -159,6 +168,14 @@ data class CoachConfig(
     val previewScaleType: PreviewScaleType = PreviewScaleType.FILL_CENTER,
     val sensorAspect: Float = 4f / 3f,
     val viewAspect: Float = 3f / 4f,
+    /**
+     * The sensor's safe zoom ceiling for the capture size in use, or
+     * [Float.POSITIVE_INFINITY] when no ceiling has been derived.
+     *
+     * Declared last so that every existing positional construction of this class keeps
+     * meaning what it meant; the only supported way to fill it is [forBoundLens].
+     */
+    val maxSafeZoom: Float = Float.POSITIVE_INFINITY,
 ) {
     init {
         // A dwell of zero would fire the shutter on the first aligned frame,
@@ -196,6 +213,18 @@ data class CoachConfig(
         }
         require(minZoom > 0f && maxZoom >= minZoom) {
             "zoom range must be positive and ordered, was $minZoom..$maxZoom"
+        }
+        // A ceiling below 1.0 would forbid the native field of view, which every lens
+        // can always deliver; NaN is not a ceiling at all. Both are programming errors
+        // rather than device reports - the derived value comes from
+        // `maxSafeZoom`, which never returns either - so this fails loudly instead of
+        // quietly pinning the lens to a ratio the arithmetic cannot justify.
+        require(maxSafeZoom >= 1f) {
+            "maxSafeZoom must be at least 1.0, was $maxSafeZoom"
+        }
+        require(maxZoom <= maxSafeZoom) {
+            "maxZoom ($maxZoom) must not exceed the sensor's safe ceiling " +
+                "($maxSafeZoom), or the coach could ask for an upscaled frame"
         }
         require(initialZoom in minZoom..maxZoom) {
             "initialZoom must lie inside $minZoom..$maxZoom, was $initialZoom"
@@ -244,21 +273,47 @@ data class CoachConfig(
          * @param viewAspect width / height of the preview box. Non-positive or
          *   non-finite values fall back to the default rather than producing a
          *   config whose mapping is undefined.
-         * @return a config whose zoom range describes the lens, never a guess.
+         * @param maxSafeZoom the sensor's derived ceiling for the capture size in use,
+         *   i.e. `CameraCapabilities.safeZoomFor(outputWidth, outputHeight)`. Default
+         *   [Float.POSITIVE_INFINITY] for callers that have no probe yet, which leaves
+         *   the lens range as the only limit - exactly the pre-ceiling behaviour. A
+         *   non-finite or sub-1.0 value is treated as "no ceiling known" rather than as
+         *   "ceiling of 1.0", because a caller that passed garbage should lose the
+         *   improvement, not the zoom.
+         * @return a config whose zoom range describes the lens AND the sensor, never a
+         *   guess.
          */
         fun forBoundLens(
             canZoom: Boolean,
             zoomRange: ClosedFloatingPointRange<Float>?,
             isFrontFacing: Boolean,
             viewAspect: Float,
+            maxSafeZoom: Float = Float.POSITIVE_INFINITY,
         ): CoachConfig {
             // A range with a non-positive floor, an inverted pair or a single
             // point is not a zoom range; treating it as one would reintroduce a
             // range the lens cannot honour.
             val usable = zoomRange?.takeIf { it.start > 0f && it.endInclusive >= it.start }
-            val zoomable = canZoom && usable != null && usable.endInclusive > usable.start
-            val minZoom = if (zoomable) usable.start else DEFAULT_FIXED_ZOOM
-            val maxZoom = if (zoomable) usable.endInclusive else DEFAULT_FIXED_ZOOM
+            val lensZoomable = canZoom && usable != null && usable.endInclusive > usable.start
+            val lensMin = if (lensZoomable) usable.start else DEFAULT_FIXED_ZOOM
+            val lensMax = if (lensZoomable) usable.endInclusive else DEFAULT_FIXED_ZOOM
+            // The sensor's ceiling and the lens's range answer different questions -
+            // "how far can this hardware go?" and "how far can it go with real pixels?" -
+            // and the smaller is the only ratio that satisfies both. Folding it into the
+            // limit here, rather than checking it at each SetZoom, is what makes the
+            // over-zoom unrepresentable: the solver clamps into minZoom..maxZoom, so a
+            // ceiling inside that range physically cannot be exceeded.
+            val ceiling = if (maxSafeZoom.isFinite() && maxSafeZoom >= 1f) {
+                maxSafeZoom
+            } else {
+                NO_CEILING
+            }
+            val maxZoom = minOf(lensMax, ceiling).coerceAtLeast(lensMin)
+            // A ceiling at or below the lens's own floor leaves nothing to zoom into, so
+            // the session is a fixed lens: the honest answer, and the same shape as a
+            // selfie camera. Without this the coach would issue a 1.0x command that
+            // changes nothing and keep reporting a zoom it does not have.
+            val zoomable = lensZoomable && maxZoom > lensMin
             val aspect = if (viewAspect > 0f && viewAspect.isFinite()) {
                 viewAspect
             } else {
@@ -269,17 +324,18 @@ data class CoachConfig(
                 enableAutoZoom = true,
                 enableAutoCapture = true,
                 zoomAvailable = zoomable,
-                minZoom = minZoom,
-                maxZoom = maxZoom,
+                minZoom = lensMin,
+                maxZoom = if (zoomable) maxZoom else lensMin,
                 // Start at the wide end of the lens that is bound: the coach
                 // grows the subject from there, and a selfie lens starts - and
                 // stays - at 1.0.
-                initialZoom = minZoom,
+                initialZoom = lensMin,
                 isFrontFacing = isFrontFacing,
                 viewAspect = aspect,
                 sensorAspect = aspect,
                 sensorOrientationDegrees = 0,
                 displayRotationDegrees = 0,
+                maxSafeZoom = ceiling,
             )
         }
 
@@ -294,5 +350,15 @@ data class CoachConfig(
 
         /** The portrait 3:4 preview, used when the caller cannot report one. */
         private const val DEFAULT_VIEW_ASPECT = 3f / 4f
+
+        /**
+         * "No ceiling known", i.e. the lens range is the only limit.
+         *
+         * WHY infinity and not a typed 8.0: a caller that has not computed the ceiling
+         * must keep the behaviour it had before the ceiling existed. Substituting any
+         * finite number here would be the same class of bug this factory was written to
+         * fix - a constant standing in for a hardware fact.
+         */
+        private const val NO_CEILING: Float = Float.POSITIVE_INFINITY
     }
 }

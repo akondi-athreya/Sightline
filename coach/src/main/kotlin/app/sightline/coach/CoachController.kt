@@ -11,6 +11,7 @@ import app.sightline.coach.score.NormRect as ScoreNormRect
 import app.sightline.coach.score.SceneFeatures
 import app.sightline.coach.track.TargetTracker
 import app.sightline.coach.track.TrackRect
+import java.util.Locale
 
 /**
  * The conductor: the state machine that turns a stream of analysis frames into
@@ -332,7 +333,11 @@ class CoachController(
 
     /** The single-instruction decision maker. Re-created state is cleared in [reset]. */
     private val solver: GuidanceSolver =
-        GuidanceSolver(zoomAvailable = config.zoomAvailable, clock = { frameClockMs })
+        GuidanceSolver(
+            zoomAvailable = config.zoomAvailable,
+            clock = { frameClockMs },
+            maxSafeZoom = config.maxSafeZoom,
+        )
 
     /** The current state. */
     var mode: CoachMode = CoachMode.OFF
@@ -799,8 +804,7 @@ class CoachController(
         // realise - which is exactly what the old "never zoom while armed" rule was
         // protecting, bought there by forbidding the zoom altogether.
         if (mode == CoachMode.ARMED && previousMode != CoachMode.ARMED) {
-            val zoom = frameRealisingZoom()
-            if (zoom != null) commands.add(zoom)
+            commands.addAll(frameRealisingZoom())
         }
 
         // Auto-capture: fire once on a satisfied dwell window, then hand over to
@@ -1219,18 +1223,29 @@ class CoachController(
     }
 
     /**
-     * The one zoom this target gets: the ratio that makes the saved photograph BE the
-     * recommended frame, or null when there is nothing to issue.
+     * What the frame-realising zoom asks for on this target, as a list of commands.
      *
-     * `ratio = 1 / max(frame.width, frame.height)` (see
-     * [GuidanceSolver.realisingZoomRatio]): a lens at `r` shows `1 / r` of the
-     * viewfinder, so this is the smallest magnification that keeps the whole frame in
-     * the picture, with the leftover margin on the shorter axis cropped away at save
-     * time. It is computed from the TARGET, which never changes once scanned, so the
-     * command cannot hunt: there is exactly one right answer per target and it is the
-     * same answer on every frame.
+     * The frame is realised by CROPPING the captured image: `crop = 1 / max(frame.width,
+     * frame.height)` (see [GuidanceSolver.realisingCropRatio]), which is lossless while it
+     * stays at or below the sensor's safe ceiling - those pixels were captured anyway.
+     * The lens is moved to the same ratio only so the viewfinder shows what the saved
+     * photograph will be. The ratio is computed from the TARGET, which never changes once
+     * scanned, so the command cannot hunt: there is exactly one right answer per target and
+     * it is the same answer on every frame.
      *
-     * Returns null - and latches the decision - when:
+     * ## Which path runs when
+     *
+     * - **The frame fits inside the ceiling** (`crop == wanted`): the crop delivers it, and
+     *   a [CoachCommand.SetZoom] to that same ratio is issued so the preview matches the
+     *   photo. This is the only path that ever moves the lens.
+     * - **The frame does not fit** (`crop < wanted`, i.e. the frame wants more magnification
+     *   than the sensor has pixels for): the lens is NOT moved past the ceiling, nothing is
+     *   refused, the capture crops to the ceiling and saves that at the highest real
+     *   resolution available, and the user is told ONCE, in [zoomCeilingText], that this is
+     *   what the device does. A soft photo framed exactly is not an improvement on a sharp
+     *   one framed slightly wide, and the app must not pretend otherwise by upscaling.
+     *
+     * Returns nothing - and latches the decision - when:
      *
      * - auto-zoom or the lens is unavailable: the presenter still crops to the frame, so
      *   the photograph is the frame; it is simply realised in post rather than optically;
@@ -1244,25 +1259,56 @@ class CoachController(
      * is the promise that the lens moves a bounded number of times per shot, and a rule
      * that holds only because this particular caller happens to ask once is a rule that
      * breaks the first time a second caller appears.
+     *
+     * @return the commands to run, in order: a [CoachCommand.SetZoom], or the one-off
+     *   device fact about the ceiling, or nothing at all.
      */
-    private fun frameRealisingZoom(): CoachCommand.SetZoom? {
-        if (frameZoomIssued) return null
+    private fun frameRealisingZoom(): List<CoachCommand> {
+        if (frameZoomIssued) return emptyList()
         frameZoomIssued = true
-        if (!config.enableAutoZoom) return null
-        if (!config.zoomAvailable) return null
-        if (zoomCommandsIssued >= MAX_ZOOM_COMMANDS_PER_TARGET) return null
-        val target = targetFrame ?: return null
+        if (!config.enableAutoZoom) return emptyList()
+        if (!config.zoomAvailable) return emptyList()
+        if (zoomCommandsIssued >= MAX_ZOOM_COMMANDS_PER_TARGET) return emptyList()
+        val target = targetFrame ?: return emptyList()
         val wanted = GuidanceSolver.realisingZoomRatio(target)
+        // The crop that will actually be taken. Equal to `wanted` unless the frame asks for
+        // more magnification than the sensor has pixels for; see the KDoc above.
+        val crop = GuidanceSolver.realisingCropRatio(target, config.maxSafeZoom)
+        if (crop < wanted - ZOOM_RATIO_EPSILON) {
+            // Degrade honestly. No SetZoom: asking for the ceiling would still leave the
+            // preview showing a crop the photograph does not have, and asking for more is
+            // the bug being fixed. Said once, as a fact about the device, because a caption
+            // that reappeared every attempt would read as an error the user could fix.
+            return listOf(CoachCommand.Instruction(zoomCeilingText(crop), ZOOM_CEILING_VERB))
+        }
         // Nothing to magnify: the frame is already the viewfinder on its long axis.
-        if (wanted <= currentZoom + ZOOM_RATIO_EPSILON) return null
-        val next = wanted.coerceIn(config.minZoom, config.maxZoom)
-        if (next <= currentZoom + ZOOM_RATIO_EPSILON) return null
+        if (wanted <= currentZoom + ZOOM_RATIO_EPSILON) return emptyList()
+        // config.maxZoom is already min(lens range, safe ceiling) - see
+        // CoachConfig.forBoundLens - so this clamp cannot produce an over-zoom even if the
+        // ceiling above were somehow bypassed.
+        val next = crop.coerceIn(config.minZoom, config.maxZoom)
+        if (next <= currentZoom + ZOOM_RATIO_EPSILON) return emptyList()
         // currentZoom is NOT advanced here. The lens is the authority: it may clamp the
         // request, and until it reports back the honest value is the old one.
         // onZoomApplied() is what moves the bookkeeping.
         zoomCommandsIssued++
-        return CoachCommand.SetZoom(next)
+        return listOf(CoachCommand.SetZoom(next))
     }
+
+    /**
+     * The one sentence shown when the sensor cannot deliver the recommended frame.
+     *
+     * WHY it names the ratio and the device: the user's model of the app is "it zooms to my
+     * frame", and when it stops early the only two readings available are "the app is
+     * broken" and "the phone cannot do that". Naming the ratio as a limit of the phone - not
+     * an instruction, not an apology - is the honest reading, and it is a fact the user can
+     * act on by stepping closer. Deliberately phrased as a statement, not a verb: nothing
+     * here is being asked of the user.
+     *
+     * @param ceiling the largest crop the sensor can deliver, in zoom units.
+     */
+    private fun zoomCeilingText(ceiling: Float): String =
+        String.format(Locale.US, "This phone stays sharp up to %.1fx - framing is a little wider", ceiling)
 
     /**
      * Maps a frame-space rect into screen space, or null when it cannot be drawn.
@@ -1523,6 +1569,16 @@ class CoachController(
          * than an arrow.
          */
         val GIVE_UP_VERB: GuidanceVerb = GuidanceVerb.ALIGNED
+
+        /**
+         * The verb carried by the zoom-ceiling fact.
+         *
+         * WHY [GuidanceVerb.ALIGNED]: the fact is published on the edge into ARMED, where
+         * the framing really is aligned - the app is declining to magnify further, not
+         * asking for a correction. A presenter draws the shutter affordance for ALIGNED,
+         * which is exactly right: the photo is still there to be taken, only wider.
+         */
+        val ZOOM_CEILING_VERB: GuidanceVerb = GuidanceVerb.ALIGNED
 
         /**
          * What the user is told when the automatic shutter gives up.

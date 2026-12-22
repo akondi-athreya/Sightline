@@ -151,11 +151,31 @@ import kotlin.math.max
  *   emits a zoom verb — the zoom is the controller's, fired once on alignment, because
  *   only the controller knows the lens range it has to clamp the ratio into.
  * @param clock time source in milliseconds, injected for deterministic tests.
+ * @param maxSafeZoom the sensor's derived ceiling for the capture size in use
+ *   (`CameraCapabilities.safeZoomFor`, or [CoachConfig][app.sightline.coach.CoachConfig]
+ *   `maxSafeZoom`), or [Float.POSITIVE_INFINITY] when none has been derived. The
+ *   solver uses it to cap the ratio it PUBLISHES, so the number shown to the user is
+ *   one the sensor can actually deliver: a frame a third of the preview wide wants
+ *   3.0x, and on a mid-range sensor whose ceiling is 2.08x the honest published number
+ *   is 2.08x, not 3.0x. Publishing 3.0x and letting the controller clamp it would put
+ *   the caption and the saved photo on different numbers, which is the disagreement
+ *   this ceiling exists to end. A non-finite or sub-1.0 value means "no ceiling known".
  */
 class GuidanceSolver(
     private val zoomAvailable: Boolean,
-    private val clock: () -> Long = { System.currentTimeMillis() }
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    maxSafeZoom: Float = NO_CEILING,
 ) {
+
+    /**
+     * [maxSafeZoom], sanitised once: at least 1.0, or [NO_CEILING] when unknown.
+     *
+     * WHY sanitised in the constructor rather than at each use: [realisingCropRatio] is
+     * called once per frame, and a NaN ceiling would otherwise have to be re-checked in
+     * every arithmetic path that touches it.
+     */
+    private val safeCeiling: Float =
+        if (maxSafeZoom.isFinite() && maxSafeZoom >= 1f) maxSafeZoom else NO_CEILING
 
     /** Smoothed subject box, or null before the first frame / after [reset]. */
     private var smoothed: NormRect? = null
@@ -428,10 +448,15 @@ class GuidanceSolver(
      * away when the photo is saved. Published rather than commanded: the controller owns
      * the lens, its range and its budget, and is the only place a [CoachCommand.SetZoom]
      * can be bounded.
+     *
+     * Capped by [safeCeiling] via [realisingCropRatio]: the published ratio is the crop
+     * the capture will actually deliver, and on a device whose sensor stops giving real
+     * detail at 2.08x that crop is 2.08x even when the frame asks for 3x. The user is
+     * shown what the photo will be, not what the arithmetic would have liked.
      */
     private fun publishedZoomRatio(target: NormRect): Float {
         if (!zoomAvailable) return NEUTRAL_SCALE_RATIO
-        return realisingZoomRatio(target)
+        return realisingCropRatio(target, safeCeiling)
     }
 
     /**
@@ -651,6 +676,54 @@ class GuidanceSolver(
             val ratio = 1f / longest
             return if (ratio.isFinite() && ratio >= 1f) ratio else NEUTRAL_SCALE_RATIO
         }
+
+        /**
+         * The crop that realises [frame] without inventing a single pixel: the zoom the
+         * frame wants, capped at the sensor's safe ceiling.
+         *
+         * ## WHY cropping comes first, and why the crop is the answer rather than the lens
+         *
+         * The frame is a region of the SCENE, and the sensor has already captured it. Saving
+         * `1 / r` of the captured image at the output size costs nothing and loses nothing
+         * while `r <= maxSafeZoom`: those pixels exist, so the crop is lossless. Moving the
+         * lens instead spends the same detail to produce the same photograph, and it can go
+         * wrong in ways a crop cannot - the lens takes frames to settle, it may clamp the
+         * request, and it changes the scene the detector is measuring. So the crop is what
+         * realises the frame, and the lens zoom exists only to show the user what the saved
+         * photograph will be.
+         *
+         * ## Which path runs when
+         *
+         *  - `wanted <= ceiling`: this returns `wanted`. The frame is deliverable as a
+         *    lossless crop, and the lens may be driven to the same ratio so the viewfinder
+         *    matches the photo.
+         *  - `wanted > ceiling`: this returns the ceiling. The frame is NOT deliverable -
+         *    the remainder would be invented pixels - so the honest answer is the largest
+         *    real crop, and the caller must not ask the lens for more. The saved photo is
+         *    then framed slightly wider than the recommendation, which is the trade the
+         *    product chose: a sharp photo framed a little wide beats a soft one framed
+         *    exactly.
+         *
+         * @param frame the recommended frame, normalised in preview space.
+         * @param maxSafeZoom the sensor's ceiling for the capture size in use. A non-finite
+         *   or sub-1.0 value means "no ceiling known", and the uncapped ratio is returned.
+         * @return a finite ratio at or above 1.0: never above the ceiling, never below 1x.
+         */
+        fun realisingCropRatio(frame: NormRect, maxSafeZoom: Float): Float {
+            val wanted = realisingZoomRatio(frame)
+            if (!maxSafeZoom.isFinite() || maxSafeZoom < 1f) return wanted
+            return if (wanted <= maxSafeZoom) wanted else maxSafeZoom
+        }
+
+        /**
+         * "No ceiling known": the lens range is the only limit on the realising zoom.
+         *
+         * The default for both the solver's constructor and [realisingCropRatio]'s callers
+         * that have no probe, so behaviour is unchanged until a ceiling is derived. Not a
+         * stand-in for a device fact: it says "nobody has measured this", which is exactly
+         * what an absent ceiling means.
+         */
+        const val NO_CEILING: Float = Float.POSITIVE_INFINITY
 
         /** Weight given to the newest frame by the EMA. 0.35 damps without lagging badly. */
         private const val EMA_ALPHA = 0.35f
