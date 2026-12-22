@@ -4,7 +4,22 @@ Source: a 12.7 s screen recording of the iOS app, 720x1280, 30 fps. Measurements
 video pixels; the preview area is 648 x 1060 within it. Everything here is read off the
 frames, not remembered.
 
-## The yellow frame is SMALL and the user resizes it
+## THE RULE: the frame's size comes from the analysis, never from a constant
+
+**Corrected by the product owner, 2026-12-22.** An earlier version of this document treated
+the ~8% figure below as a design rule. It is not. It is a measurement of *one frame on one
+scene*, recorded because it happened to be what the app chose there.
+
+The app analyses the live feed, decides which region would make an aesthetic photograph, and
+draws the frame around **that region, at that region's size**. A scene whose best frame is a
+third of the picture gets a frame a third of the picture wide; a scene whose best frame is a
+detail gets a small one. Any hardcoded size band, minimum area or fixed aspect is wrong.
+
+The user then moves the phone until the frame comes to **the centre of the viewfinder**. At
+that moment the app zooms into the frame and takes the photo. Alignment means *centred* —
+not "the subject fills the frame" and not "the subject is inside the frame".
+
+## What the frame looks like (measured on one scene)
 
 At 6.2 s the screen shows a **rounded yellow rectangle roughly 54 x 100 px** — about
 **8% of the preview width and 9% of its height**. It sits over a specific detail in the
