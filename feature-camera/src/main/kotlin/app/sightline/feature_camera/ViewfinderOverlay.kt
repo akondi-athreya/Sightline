@@ -5,9 +5,9 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -23,16 +24,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
-import app.sightline.coach.detect.DetectRect
 import app.sightline.core_ui.components.drawGuideLine
+import app.sightline.core_ui.components.drawGuideRoundRect
 import app.sightline.core_ui.theme.SightlineColors
+import app.sightline.feature_camera.frame.FrameCornerRadiusDp
+import app.sightline.feature_camera.frame.FrameHandleDiameterDp
+import app.sightline.feature_camera.frame.FrameRect
+import app.sightline.feature_camera.frame.FrameStrokeDp
+import app.sightline.feature_camera.frame.handleCentre
+import app.sightline.feature_camera.frame.horizonLine
 import kotlin.math.abs
 import kotlin.math.atan2
 
@@ -53,76 +59,71 @@ private val LevelEndTickHeight = 10.dp
 private val LevelCentreMarkWidth = 2.dp
 private val LevelCentreMarkHeight = 10.dp
 
-/**
- * The target bracket's stroke, in dp.
- *
- * 1.5 dp is the spec's guide core: thin enough that it reads as a corner rather
- * than as a box drawn on the picture, heavy enough that the halo below it has
- * something to sit behind.
- */
-private val BracketCoreWidth = 1.5.dp
+/** The frame appears with a 240 ms scale-and-fade, per the spec's motion table. */
+private const val FrameAppearMs = 240
 
-/** Long enough to read as a frame corner, short enough not to box the subject in. */
-private val BracketArmLength = 14.dp
+/** Alignment pulls the frame in by 4 dp, over 160 ms, per the spec's motion table. */
+private val FrameArmedInset = 4.dp
+private const val FrameArmedMs = 160
 
-/** Brackets appear with a 240 ms scale-and-fade, per the spec's motion table. */
-private const val BracketAppearMs = 240
-
-/** Alignment pulls the bracket in by 4 dp, over 160 ms, per the spec's motion table. */
-private val BracketArmedInset = 4.dp
-private const val BracketArmedMs = 160
-
-/** The bracket arrives at 1.06x and settles at 1.00x: it drops into place, never springs. */
-private const val BracketStartScale = 1.06f
+/** The frame arrives at 1.06x and settles at 1.00x: it drops into place, never springs. */
+private const val FrameStartScale = 1.06f
 
 /** The spec's emphasized.decelerate: fast in, slow out, no overshoot. */
 private val EmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
 
 /**
+ * How much wider the corner dot's black halo is than the dot itself: the spec's 2 dp, total.
+ *
+ * The same figure `drawGuideStroke` applies to every guide line, restated here because the dot is a
+ * filled shape and the halo is therefore drawn by hand rather than by that helper.
+ */
+private val HandleHaloExtraDp = 2.dp
+
+/**
  * Everything drawn on top of the preview, inside the photo frame.
  *
- * Four layers, bottom to top: the rule-of-thirds grid (opt-in), the horizon
- * level (opt-in), and the coach's target bracket. Each is pure decoration, so
- * every canvas is wrapped in [clearAndSetSemantics] - TalkBack must not stop on
- * a grid line, and the level's continuous value would be an unusable
- * announcement. The caption is NOT here: it lives in the hint row in the black
- * dead space below the photo, because the spec forbids chrome over the frame.
+ * Three layers, bottom to top: the rule-of-thirds grid (opt-in), the horizon level (opt-in), and the
+ * yellow guidance frame. Each is pure decoration, so every canvas is wrapped in
+ * [clearAndSetSemantics] - TalkBack must not stop on a grid line, and the level's continuous value
+ * would be an unusable announcement. The caption is NOT here: it lives in the black dead space below
+ * the photo, because the spec forbids chrome over the frame.
  *
- * ## The bracket, and why it is drawn twice
+ * ## The yellow frame, and why it is drawn twice
  *
- * The target is accent yellow, and yellow is an identity colour rather than a
- * legible one: at 1.41:1 against a blown white sky it is invisible on its own.
- * Every arm is therefore drawn through [drawGuideLine], which lays a 55% black
- * halo first and the core on top at a smaller width. Core-against-halo never
- * drops below 4.7:1 on any background, so the corner is perceivable on a white
- * sky (the halo does the work) and in a dark room (the core does).
+ * The frame is accent yellow, and yellow is an identity colour rather than a legible one: at 1.41:1
+ * against a blown white sky it is invisible on its own. Every part of it is therefore drawn through
+ * the guide helpers in `core-ui`, which lay a 55% black halo first and the core on top at a smaller
+ * width. Core-against-halo never drops below 4.7:1 on any background, so the shape is perceivable on
+ * a white sky (the halo does the work) and in a dark room (the core does).
  *
- * The bracket geometry - four corner arms rather than a filled or outlined
- * rectangle - is the same shape `GuidanceOverlay` draws for the subject box:
- * an outline would compete with the subject's own edges, and a filled box would
- * hide the thing the user is trying to frame. That helper is private to
- * `GuidanceOverlay`, so the eight lines are restated here against
- * [drawGuideLine]; the shared visual language is the halo, and it is shared
- * rather than copied.
+ * ## What the frame is, and what it is not
+ *
+ * It is the rectangle the coach's analysis says would make an aesthetic photograph, at whatever size
+ * and position the analysis reports - see [app.sightline.feature_camera.frame.frameRectOf]. It is not a
+ * design constant: a frame covering a third of the preview and a frame covering a twelfth are both
+ * drawn correctly, because this composable is handed a rect and draws it. The corner dot is a handle
+ * the user may drag to refine that rectangle; it is not how the rectangle gets its size.
+ *
+ * The rounded rectangle replaces the four corner arms this overlay used to draw. Both marked the same
+ * target, and drawing both would double-draw one rect - the arms inside a box that already has edges.
+ * The arms' appear animation and their 4 dp alignment inset are kept, so the motion language is
+ * unchanged; only the shape is.
  *
  * @param gridVisible draws the rule-of-thirds grid.
- * @param levelVisible draws the horizon level. Off at rest: it sits over the
- *   middle of the photo, which the spec allows only while the user is being
- *   coached.
- * @param targetRect the coach's target, in normalised screen coordinates, or
- *   null when no guidance is running. It has already been rotated, mirrored,
- *   clamped into `0..1` and checked for a positive area by
- *   `AnalysisBridge.projectToScreen`, which reports a target it cannot draw as
- *   null rather than as an empty rect - so this composable has no silent
- *   "nothing to draw" path of its own. A non-null rect is always drawn.
- * @param armed true when the framing is aligned: the bracket tightens by 4 dp.
+ * @param levelVisible draws the horizon level. Off at rest: it sits over the middle of the photo,
+ *   which the spec allows only while the user is being coached.
+ * @param frameRect the guidance frame in preview pixels, or null when there is no frame to draw. It is
+ *   the resolved rect - the analysis's, or the user's manual adjustment - and this composable does not
+ *   decide between them; see `resolveFrame`.
+ * @param armed true when the framing is aligned: the frame tightens by 4 dp.
  */
 @Composable
 fun ViewfinderOverlay(
     modifier: Modifier = Modifier,
     gridVisible: Boolean = false,
     levelVisible: Boolean = false,
-    targetRect: DetectRect? = null,
+    frameRect: FrameRect? = null,
     armed: Boolean = false,
 ) {
     Box(modifier = modifier) {
@@ -132,127 +133,155 @@ fun ViewfinderOverlay(
         if (levelVisible) {
             HorizonLevel(modifier = Modifier.align(Alignment.Center))
         }
-        TargetBracket(
-            targetRect = targetRect,
-            armed = armed,
-            modifier = Modifier.fillMaxSize(),
-        )
+        if (frameRect != null) {
+            GuidanceFrame(
+                rect = frameRect,
+                armed = armed,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
     }
 }
 
 /**
- * The coach's target: four accent corner arms, haloed.
+ * The guidance frame: a rounded yellow rectangle, a filled corner dot, and a horizon line.
  *
- * The appear animation is driven by the presence of a rect rather than by a
- * stored flag, so a target that changes (a re-scan) fades in at the new place
- * instead of sliding from the old one - a slide would claim the app had moved
- * the subject, which it has not.
+ * The appear animation is driven by composition - the caller composes this only while there is a frame
+ * - rather than by a stored flag, so a frame that disappears and comes back fades in at its new place
+ * instead of sliding from the old one. A slide would claim the app had moved the subject, which it has
+ * not: the subject moved and the analysis followed it.
+ *
+ * Nothing here animates the rect itself. The coach publishes a new rectangle on every analysis frame
+ * while the user pans, and interpolating between two of them would lag the frame behind the scene it is
+ * supposed to be anchored to - the one property this mark must have is that it stays over the thing it
+ * measured.
  */
 @Composable
-private fun TargetBracket(
-    targetRect: DetectRect?,
+private fun GuidanceFrame(
+    rect: FrameRect,
     armed: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val appear by animateFloatAsState(
-        targetValue = if (targetRect != null) 1f else 0f,
-        animationSpec = tween(durationMillis = BracketAppearMs, easing = EmphasizedDecelerate),
-        label = "bracketAppear",
-    )
+    val appear = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        appear.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = FrameAppearMs, easing = EmphasizedDecelerate),
+        )
+    }
     val inset by animateDpAsState(
-        targetValue = if (armed) BracketArmedInset else 0.dp,
-        animationSpec = tween(durationMillis = BracketArmedMs, easing = EmphasizedDecelerate),
-        label = "bracketArmedInset",
+        targetValue = if (armed) FrameArmedInset else 0.dp,
+        animationSpec = tween(durationMillis = FrameArmedMs, easing = EmphasizedDecelerate),
+        label = "frameArmedInset",
     )
-
-    if (targetRect == null || appear <= 0f) return
 
     Canvas(modifier = modifier.clearAndSetSemantics { }) {
-        drawTargetBrackets(
-            rect = targetRect,
-            appear = appear,
+        drawGuidanceFrame(
+            rect = rect,
+            appear = appear.value,
             insetPx = inset.toPx(),
         )
     }
 }
 
 /**
- * Draws four corner arms around [rect], clamped to the canvas and haloed.
+ * Draws [rect] as the yellow frame, haloed, with its corner handle and its horizon line.
  *
- * Clamping matters because a subject can legitimately be half outside the frame
- * - the solver answers that with "pan left", not with an error - and an
- * unclamped arm would be drawn off the surface. Each arm is also shortened so
- * that two arms on a very small box cannot overlap into what reads as a solid
- * outline.
+ * ## WHY the drawn rect is inset but the logical one is not
  *
- * WHY the inset is clamped to a quarter of the box instead of being subtracted
- * outright: the armed state pulls the bracket in by 4 dp a side, and a target
- * can be smaller than 8 dp on screen - a face at the far end of a room, or a
- * crop of a distant subject. Subtracting a fixed inset turned such a box inside
- * out, the guard below returned, and a target that genuinely existed drew
- * nothing at all. A quarter of the box is the most the alignment animation may
- * eat, so the box always survives its own tightening.
+ * `insetPx` is the alignment tightening: when the framing is aligned the frame is drawn 4 dp smaller on
+ * every side, which reads as "the app is holding still". It must never be subtracted from the rect the
+ * gestures and the analysis use - the user's frame would jump under their fingers and the reported
+ * target would stop matching the picture. So the inset lives here, in the drawing, and is clamped to a
+ * quarter of the box so a small analysed rect cannot be turned inside out by it (the same defect the
+ * old bracket had: a face at the far end of a room is only a few dp wide, and a fixed 4 dp inset ate
+ * it).
  *
  * @param appear 0..1, used for both the fade and the 1.06 -> 1.00 settle.
- * @param insetPx how far the bracket is pulled in towards its centre, before the
- *   clamp that keeps the box from collapsing.
+ * @param insetPx how far the frame is drawn inwards, before the clamp that keeps the box alive.
  */
-private fun DrawScope.drawTargetBrackets(
-    rect: DetectRect,
+private fun DrawScope.drawGuidanceFrame(
+    rect: FrameRect,
     appear: Float,
     insetPx: Float,
 ) {
-    val outerLeft = rect.left.coerceIn(0f, 1f) * size.width
-    val outerRight = rect.right.coerceIn(0f, 1f) * size.width
-    val outerTop = rect.top.coerceIn(0f, 1f) * size.height
-    val outerBottom = rect.bottom.coerceIn(0f, 1f) * size.height
-    if (outerRight <= outerLeft || outerBottom <= outerTop) return
+    if (rect.width <= 0f || rect.height <= 0f) return
 
-    val maxInset = minOf((outerRight - outerLeft) / 4f, (outerBottom - outerTop) / 4f)
+    val maxInset = minOf(rect.width / 4f, rect.height / 4f)
     val inset = insetPx.coerceIn(0f, maxInset)
 
-    val left = outerLeft + inset
-    val right = outerRight - inset
-    val top = outerTop + inset
-    val bottom = outerBottom - inset
+    val left = rect.left + inset
+    val top = rect.top + inset
+    val right = rect.right - inset
+    val bottom = rect.bottom - inset
     if (right <= left || bottom <= top) return
 
-    val centreX = (left + right) / 2f
-    val centreY = (top + bottom) / 2f
-    val scale = BracketStartScale - (BracketStartScale - 1f) * appear
-    fun x(value: Float): Float = centreX + (value - centreX) * scale
-    fun y(value: Float): Float = centreY + (value - centreY) * scale
+    val scale = FrameStartScale - (FrameStartScale - 1f) * appear
+    fun x(value: Float): Float = rect.centreX + (value - rect.centreX) * scale
+    fun y(value: Float): Float = rect.centreY + (value - rect.centreY) * scale
 
-    val leftPx = x(left)
-    val rightPx = x(right)
-    val topPx = y(top)
-    val bottomPx = y(bottom)
-
-    val arm = minOf(BracketArmLength.toPx(), (rightPx - leftPx) / 2f, (bottomPx - topPx) / 2f)
-    if (arm <= 0f) return
+    val drawn = FrameRect(
+        left = x(left),
+        top = y(top),
+        right = x(right),
+        bottom = y(bottom),
+    )
 
     val core = SightlineColors.Accent.copy(alpha = SightlineColors.Accent.alpha * appear)
-    val strokePx = BracketCoreWidth.toPx()
+    val strokePx = FrameStrokeDp.dp.toPx()
+    val radiusPx = FrameCornerRadiusDp.dp.toPx()
+    val handleRadiusPx = (FrameHandleDiameterDp / 2f).dp.toPx()
 
-    // Top-left.
-    drawGuideLine(Offset(leftPx, topPx), Offset(leftPx + arm, topPx), core, strokePx)
-    drawGuideLine(Offset(leftPx, topPx), Offset(leftPx, topPx + arm), core, strokePx)
-    // Top-right.
-    drawGuideLine(Offset(rightPx, topPx), Offset(rightPx - arm, topPx), core, strokePx)
-    drawGuideLine(Offset(rightPx, topPx), Offset(rightPx, topPx + arm), core, strokePx)
-    // Bottom-left.
-    drawGuideLine(Offset(leftPx, bottomPx), Offset(leftPx + arm, bottomPx), core, strokePx)
-    drawGuideLine(Offset(leftPx, bottomPx), Offset(leftPx, bottomPx - arm), core, strokePx)
-    // Bottom-right.
-    drawGuideLine(Offset(rightPx, bottomPx), Offset(rightPx - arm, bottomPx), core, strokePx)
-    drawGuideLine(Offset(rightPx, bottomPx), Offset(rightPx, bottomPx - arm), core, strokePx)
+    // The frame itself: an outline with no fill, so the picture inside it is the only thing that
+    // changes when the user grows it.
+    drawGuideRoundRect(
+        left = drawn.left,
+        top = drawn.top,
+        right = drawn.right,
+        bottom = drawn.bottom,
+        cornerRadiusPx = radiusPx,
+        coreColor = core,
+        coreWidthPx = strokePx,
+    )
+
+    // The level reference: at the frame's vertical centre, outside its right edge. It is derived from
+    // the drawn rect, so it follows whatever height the analysis placed the frame at.
+    val (horizonStart, horizonEnd) = horizonLine(drawn, size.width)
+    drawGuideLine(
+        start = Offset(horizonStart.x, horizonStart.y),
+        end = Offset(horizonEnd.x, horizonEnd.y),
+        coreColor = core,
+        coreWidthPx = strokePx,
+    )
+
+    // The corner handle: a filled dot centred on the bottom-right corner, haloed like everything else.
+    // It is drawn even though it is only usable while the frame is unlocked, because it is also the
+    // affordance that says "this frame can be adjusted" - a handle that appeared and vanished with the
+    // state would read as a rendering glitch.
+    //
+    // Drawn as two filled circles rather than through `drawGuideCircle`: that helper strokes a path, and
+    // a stroke wide enough to fill a circle also paints a ring of half that width outside it, which would
+    // draw a dot twice the spec's size. The halo is the same 55% black the helper uses, applied by hand.
+    val centre = handleCentre(drawn, handleRadiusPx)
+    val dotCentre = Offset(centre.x, centre.y)
+    val haloExtraPx = HandleHaloExtraDp.toPx()
+    drawCircle(
+        color = SightlineColors.GuideHalo,
+        radius = handleRadiusPx + haloExtraPx / 2f,
+        center = dotCentre,
+    )
+    drawCircle(
+        color = core,
+        radius = handleRadiusPx,
+        center = dotCentre,
+    )
 }
 
 /**
  * Rule-of-thirds grid: two vertical and two horizontal hairlines at the thirds.
  *
- * Drawn across the whole photo frame, because the thirds are a property of the
- * image the sensor captures, not of the visible viewport.
+ * Drawn across the whole photo frame, because the thirds are a property of the image the sensor
+ * captures, not of the visible viewport.
  */
 @Composable
 private fun RuleOfThirdsGrid(modifier: Modifier = Modifier) {
@@ -280,16 +309,16 @@ private fun RuleOfThirdsGrid(modifier: Modifier = Modifier) {
 /**
  * Horizon level.
  *
- * The bar rotates with the phone's roll and turns to the accent when it is
- * within [LevelToleranceDegrees] of flat. A fixed centre mark stays upright so
- * there is always a reference to compare against.
+ * The bar rotates with the phone's roll and turns to the accent when it is within
+ * [LevelToleranceDegrees] of flat. A fixed centre mark stays upright so there is always a reference to
+ * compare against.
  */
 @Composable
 private fun HorizonLevel(modifier: Modifier = Modifier) {
     val measuredRoll = rememberGravityRollDegrees()
     if (measuredRoll != null) {
-        // Bound to a plain non-null val: the value below is read inside a graphicsLayer lambda, and
-        // a nullable smart cast would not survive that closure.
+        // Bound to a plain non-null val: the value below is read inside a graphicsLayer lambda, and a
+        // nullable smart cast would not survive that closure.
         val rollDegrees: Float = measuredRoll
         val isLevel = abs(rollDegrees) <= LevelToleranceDegrees
         val barColor = if (isLevel) SightlineColors.Accent else SightlineColors.OnChrome
@@ -368,16 +397,16 @@ private fun HorizonLevel(modifier: Modifier = Modifier) {
  * Uses [Sensor.TYPE_GRAVITY] rather than the accelerometer: gravity is already fused and low-pass
  * filtered by the platform, so the bar does not jitter with hand shake, and it costs no extra work.
  *
- * The maths: in the device frame X points right, Y points up the screen and Z out of the screen.
- * A phone held perfectly upright in portrait reads gravity as almost all Y, so
- * `atan2(x, y)` is 0. Rolling the phone tips gravity from Y toward X, and `atan2(x, y)` grows with
- * that tilt, in degrees. Positive means the top of the phone went to the right. Because level is
- * symmetric, the indicator only compares the absolute value.
+ * The maths: in the device frame X points right, Y points up the screen and Z out of the screen. A
+ * phone held perfectly upright in portrait reads gravity as almost all Y, so `atan2(x, y)` is 0.
+ * Rolling the phone tips gravity from Y toward X, and `atan2(x, y)` grows with that tilt, in degrees.
+ * Positive means the top of the phone went to the right. Because level is symmetric, the indicator
+ * only compares the absolute value.
  *
  * The listener is registered in a DisposableEffect and unregistered in onDispose: a leaked sensor
  * registration keeps the sensor awake and burns battery long after the viewfinder is gone. When the
- * device has no gravity sensor the state stays null and the indicator is not drawn at all, rather
- * than showing a confident but invented reading.
+ * device has no gravity sensor the state stays null and the indicator is not drawn at all, rather than
+ * showing a confident but invented reading.
  */
 @Composable
 private fun rememberGravityRollDegrees(): Float? {
@@ -391,8 +420,8 @@ private fun rememberGravityRollDegrees(): Float? {
     var rollDegrees by remember { mutableStateOf<Float?>(null) }
 
     DisposableEffect(sensorManager, gravitySensor) {
-        // Local aliases so the null check below produces non-null values for the whole block
-        // without relying on smart casts of values captured from the enclosing function.
+        // Local aliases so the null check below produces non-null values for the whole block without
+        // relying on smart casts of values captured from the enclosing function.
         val manager = sensorManager
         val sensor = gravitySensor
         if (manager == null || sensor == null) {
@@ -429,34 +458,4 @@ private fun rememberGravityRollDegrees(): Float? {
     }
 
     return rollDegrees
-}
-
-/**
- * Four L-shaped corner brackets filling the current canvas.
- *
- * Retained from the full-bleed layout for any surface that still wants a "frame
- * waiting for something" affordance; the viewfinder itself no longer draws it,
- * because the photo frame's own edges now say where the picture is and a second
- * set of corners over the image would be chrome on the photo.
- */
-internal fun DrawScope.drawCornerBrackets(
-    color: Color,
-    armLength: Float,
-    strokeWidth: Float,
-) {
-    val width = size.width
-    val height = size.height
-    val cap = StrokeCap.Round
-
-    drawLine(color, Offset(0f, 0f), Offset(armLength, 0f), strokeWidth, cap)
-    drawLine(color, Offset(0f, 0f), Offset(0f, armLength), strokeWidth, cap)
-
-    drawLine(color, Offset(width, 0f), Offset(width - armLength, 0f), strokeWidth, cap)
-    drawLine(color, Offset(width, 0f), Offset(width, armLength), strokeWidth, cap)
-
-    drawLine(color, Offset(0f, height), Offset(armLength, height), strokeWidth, cap)
-    drawLine(color, Offset(0f, height), Offset(0f, height - armLength), strokeWidth, cap)
-
-    drawLine(color, Offset(width, height), Offset(width - armLength, height), strokeWidth, cap)
-    drawLine(color, Offset(width, height), Offset(width, height - armLength), strokeWidth, cap)
 }

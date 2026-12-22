@@ -628,14 +628,21 @@ data class CoachUiState(
     }
 }
 
-// ---- The mode strip --------------------------------------------------------
+// ---- The mode strip's derivation, kept for the X ------------------------------------------
+//
+// The strip itself is GONE: the iOS app this screen is modelled on has no Photo/Scan row, and the frame
+// is summoned by the sparkle and dismissed by the X (see `docs/FRAMED_UX_SPEC.md`). What survives here is
+// the part that was ever worth having - the pure derivation of what "no guidance" means, which the X now
+// performs and which `ViewfinderModeTest` pins. Deleting it would have meant two definitions of that
+// action (one in the screen, one in the test) instead of one.
 
 /**
- * Which of the mode strip's two words is the current one.
+ * Which of the strip's two words would be current, if the strip existed.
  *
- * WHY an enum and not two Booleans: "Photo and Scan are both selected" is not a state the strip can
- * render, and with two Booleans it is a state the caller can build. One value makes the illegal
- * combination unrepresentable, the same reason [ViewfinderState] is sealed.
+ * WHY it is still here after the strip was removed: the X performs [StripSelection.Photo]'s action, so
+ * the question "does the current mode mean guidance is on?" still has to be answered somewhere, and the
+ * answer is the one this function and [stripActionOf] already give. One value makes the illegal
+ * combination (both selected) unrepresentable, the same reason [ViewfinderState] is sealed.
  */
 enum class StripSelection {
     Photo,
@@ -643,17 +650,15 @@ enum class StripSelection {
 }
 
 /**
- * The mode strip's selection, from what the coach is doing.
+ * The mode the current coach state represents, for the one action that still reads it.
  *
- * WHY `mode != OFF` and not [CoachUiState.isGuiding]: the strip used to be derived from
- * `isGuiding`, which excludes [CoachMode.WATCHING] - and `WATCHING` is exactly the state the app is
- * in right after a scan and after every capture, i.e. whenever a bracket is on screen. So the strip
- * read "Photo" while the viewfinder was showing a target box and a shutter that would fire on its
- * own, and the one control that names the mode disagreed with the picture. Anything other than
- * `OFF` means the coach has a target or an instruction, and that is what "Scan" names.
+ * WHY `mode != OFF` and not [CoachUiState.isGuiding]: `isGuiding` excludes [CoachMode.WATCHING] - and
+ * `WATCHING` is exactly the state the app is in right after a scan and after every capture, i.e. whenever
+ * a frame is on screen. Anything other than `OFF` means the coach has a target or an instruction, and
+ * that is what "there is guidance to leave" means.
  *
- * The `when` is exhaustive over [CoachMode], so a sixth mode cannot be added without this function
- * being updated - the failure mode of an `if` here is a silently wrong strip, which is the defect.
+ * The `when` is exhaustive over [CoachMode], so a sixth mode cannot be added without this function being
+ * updated - the failure mode of an `if` here is a silently wrong answer, which is the defect it fixed.
  */
 fun stripSelection(mode: CoachMode): StripSelection = when (mode) {
     CoachMode.OFF -> StripSelection.Photo
@@ -705,9 +710,12 @@ sealed interface StripAction {
 }
 
 /**
- * The action a tap on [entry] performs.
+ * What a tap on [entry] performs.
  *
- * @param entry which word was tapped.
+ * The X in the bottom row is [StripSelection.Photo]: it leaves guidance and closes the frame, and it
+ * reads this function rather than deciding for itself, so there is one definition of that action.
+ *
+ * @param entry which entry was tapped.
  * @param mode what the coach is doing. Deliberately ignored by the Photo branch: `exitGuidance` is
  *   idempotent, so "no guidance" is the correct answer in every mode - OFF, WATCHING and CAPTURING
  *   included. Taking the parameter at all is what makes that independence testable rather than
