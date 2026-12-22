@@ -31,11 +31,12 @@ import app.sightline.coach.track.TrackRect
  *    a verb every frame; the controller forwards it to the UI only on a change,
  *    because re-setting the same caption 30 times a second recomposes the view
  *    30 times a second for no visible difference.
- * 3. **Zoom to fill the target, but never while armed.** See the rule below.
+ * 3. **The zoom REALISES the frame, once, on alignment.** See the rule below.
  * 4. **Capture exactly once.** See the rule below.
- * 5. **The zoom is bounded.** At most [MAX_ZOOM_COMMANDS_PER_TARGET] commands
- *    per target, and when they are spent without alignment the coach stops
- *    zooming and says so instead of going quiet.
+ * 5. **The zoom is bounded and convergent.** At most
+ *    [MAX_ZOOM_COMMANDS_PER_TARGET] commands per target, one of which is the
+ *    frame-realising zoom, and a lens that answers with the ratio it is already
+ *    at is never asked again.
  * 6. **Nothing is ever abandoned silently.** Both budgets end in a caption; a
  *    guidance session that stops helping must say what to do next.
  *
@@ -95,33 +96,30 @@ import app.sightline.coach.track.TrackRect
  * user had just photographed, and the dwell expired eight frames later: a
  * second photo of the same scene that nobody asked for.
  *
- * ## RULE: ARMED means the subject is inside the target, and the target can hold it
+ * ## RULE: ARMED means the recommended frame has come to the centre of the viewfinder
  *
  * [CoachMode.ARMED] is entered on exactly one condition: [GuidanceSolver] reports
  * ALIGNED for this frame and the attempt has not been given up. "Aligned" is
  * defined precisely on the solver (see the "What ALIGNED means" section of the
- * [GuidanceSolver] KDoc), and the half of it this class owns is: THE TARGET ON
- * SCREEN IS ONE THE SUBJECT CAN OCCUPY. [scan] takes its target from
- * [FrameScorer.best], which rejects or expands any crop that cannot contain the
- * detected subject, so a target smaller than its own subject cannot reach this
- * class in the first place.
+ * [GuidanceSolver] KDoc): the frame the scorer recommended has come within 7% of
+ * the viewfinder's centre on both axes. Nothing else. The subject does not have to
+ * fill the frame, and does not have to fit inside it.
  *
- * WHY this is part of the state machine's contract and not only the scorer's: the
- * impossible target in the recorded session - a 0.48-wide subject against a
- * 0.35-wide target, chosen 8 times in 92 seconds - produced a coach that looked
- * like it was working. Captions appeared, the lens moved, the bracket was on
- * screen. But no amount of pointing could ever have satisfied that target, so
- * [CoachMode.ARMED] was never reached, no [CoachCommand.Capture] was ever emitted,
- * and the only photos in the session were the ones the user took by hand. ARMED is
- * the promise that the app will take the picture, so the condition behind it has
- * to be reachable by moving the phone.
+ * The half of that condition this class owns is the reachability of the frame:
+ * [scan] takes its target from [FrameScorer.best], which never returns a crop the
+ * detected subject cannot reach - it grows a crop that misses the subject and
+ * refuses the scene when there is nothing to grow around. A frame that is not over
+ * the scene it describes is a frame the user could walk to the centre and still
+ * have photographed nothing, so it must not be offered at all.
  *
- * The reverse containment - the target inside the subject - is never ARMED: a
- * subject that overflows its target is at least 25% too large on the deciding
- * axis, which is outside the solver's size dead band, so the solver asks for a
- * step back instead of arming. A subject clipped by a frame edge that is the wrong
- * size never arms either: it is told to step back, because the frame is cutting it
- * off and only distance can change that.
+ * WHY this is part of the state machine's contract and not only the solver's: the
+ * recorded session produced a coach that looked like it was working - captions
+ * appeared, the lens moved, the bracket was on screen - while its alignment
+ * condition was impossible, so [CoachMode.ARMED] was never reached in 92 seconds,
+ * no [CoachCommand.Capture] was ever emitted, and the only photos in the session
+ * were the ones the user took by hand. ARMED is the promise that the app will take
+ * the picture, so the condition behind it has to be something the user can satisfy
+ * by moving the phone. Walking the frame to the centre always is.
  *
  * The dwell is what makes the one shot the right one: the shutter fires only
  * after a dwell window of [CoachConfig.autoCaptureDwellFrames] frames has been
@@ -239,23 +237,30 @@ import app.sightline.coach.track.TrackRect
  * and nothing ever retried - so the user was left holding a framing the app had
  * silently abandoned. Spending the latch is only correct when a photo exists.
  *
- * ## RULE: never zoom while armed
+ * ## RULE: the zoom REALISES the recommended frame, once, on the frame that arms
  *
- * [CoachCommand.SetZoom] is emitted only while the mode is
- * [CoachMode.GUIDING] - never in ARMED, never in CAPTURING, never on the frame
- * that reaches ARMED.
+ * [CoachCommand.SetZoom] is emitted at most once per target, on the edge into
+ * [CoachMode.ARMED], and its ratio is [GuidanceSolver.realisingZoomRatio] of the
+ * target: `1 / max(frame.width, frame.height)`, clamped into the lens range. That
+ * is the magnification at which the viewfinder shows exactly the frame, so the
+ * saved photograph IS the frame the app recommended. Nothing is zoomed while
+ * [CoachMode.GUIDING]: the user's one job before alignment is to walk the frame to
+ * the centre, and a lens that moves while the frame is still travelling moves the
+ * scene under the thing being centred.
  *
- * WHY: ARMED means the framing is inside every tolerance, and the scale ratio
- * that drives the zoom is measured from a SMOOTHED subject box, so it lags the
- * scene by a few frames. If a zoom command were issued on an aligned frame, the
- * lens would start moving AFTER the app had declared the shot good: the subject
- * would grow or shrink under a box that is no longer aligned, the solver would
- * drop out of ALIGNED, the dwell counter would reset, and the shot the user was
- * told to hold would be lost at the exact instant it succeeded. Worse, it can
- * oscillate - zoom in, lose alignment, converge, align, zoom again - so the
- * lens hunts forever and the shutter never fires. Alignment is therefore a
- * veto, not a priority: no zoom command may be issued from inside it, however
- * stale the measurement that wants one.
+ * WHY on the edge into ARMED and not on a later frame: the zoom is what the
+ * alignment was FOR, and it must land before the shutter does. The dwell window
+ * ([CoachConfig.autoCaptureDwellFrames], about a quarter of a second) is the
+ * settle time between the two, which is why the capture cannot race the lens.
+ *
+ * WHY this replaced "never zoom while armed": that rule existed because a zoom
+ * driven by the subject's measured size would start moving AFTER the app had
+ * declared the shot good, and the shot would then slide out of alignment - a lens
+ * hunting against the very measurement it was correcting. This zoom is not a
+ * correction and cannot hunt: it is computed from the target rect, which does not
+ * move once chosen, it is issued exactly once, and the subject's size plays no part
+ * in it. What the old rule protected against is now impossible by construction
+ * rather than by veto.
  *
  * ## Duplicate frames
  *
@@ -412,32 +417,17 @@ class CoachController(
     private var pausedAfterCapture: Boolean = false
 
     /**
-     * The ratio of the last [CoachCommand.SetZoom] that has not been confirmed
-     * by [onZoomApplied] yet, or null.
+     * True once the frame-realising zoom has been decided for the current target,
+     * whether or not a command was actually issued.
      *
-     * A second command must not be derived from a lens that may still be
-     * moving: [currentZoom] is the OLD ratio until the lens reports the new one,
-     * so issuing again inside the same rate-limit window would ask for the same
-     * step twice and overshoot.
+     * WHY a latch rather than a comparison: the ratio to realise a frame is a property of
+     * the target, so it is decided once. Without the latch the controller would
+     * re-derive the same ratio on every aligned frame, and a lens that clamped the
+     * request would be asked again and again for a move it cannot make - the ladder the
+     * recorded session climbed to 10x. See the frame-realising zoom rule in the class
+     * KDoc.
      */
-    private var pendingZoom: Float? = null
-
-    /**
-     * The direction a SetZoom asked for and the lens refused to move in, or 0.
-     *
-     * +1 for zoom-in, -1 for zoom-out. Set by [onZoomApplied] when the lens granted the ratio it
-     * was already at, which is what "at the end of the lens" looks like from here. While it matches
-     * the direction the measurement wants, no command is issued: the lens has already answered, and
-     * re-asking every rate-limit window is a request the device will clamp away forever - the
-     * controller then believes it is zooming while the picture never changes.
-     */
-    private var refusedDirection: Int = 0
-
-    /** Monotonic index of the frame being processed; drives the zoom rate limit. */
-    private var frameIndex: Int = 0
-
-    /** Frame index of the last zoom command, or -1 when none has been issued. */
-    private var lastZoomFrameIndex: Int = -1
+    private var frameZoomIssued: Boolean = false
 
     /** The zoom ratio the controller believes the lens is at. */
     private var currentZoom: Float = config.initialZoom
@@ -548,17 +538,6 @@ class CoachController(
     }
 
     /**
-     * True when this verb is the solver asking the lens to move.
-     *
-     * WHY the controller asks: once the zoom budget is spent the lens will not be
-     * asked again, so a ZOOM_IN caption would describe an action that is not going to
-     * happen - the exact failure the budget exists to end. The verb itself is the
-     * solver's to publish; only the controller knows whether a lens is still listening.
-     */
-    private fun GuidanceVerb.isZoomVerb(): Boolean =
-        this == GuidanceVerb.ZOOM_IN || this == GuidanceVerb.ZOOM_OUT
-
-    /**
      * True when the lens has already been asked for as many ratios as this target
      * gets.
      *
@@ -627,9 +606,7 @@ class CoachController(
         // what the post-capture pause suppresses. It is also a fresh decision
         // about size, so a lens that refused the last request may be asked again.
         pausedAfterCapture = false
-        lastZoomFrameIndex = -1
-        pendingZoom = null
-        refusedDirection = 0
+        frameZoomIssued = false
         zoomCommandsIssued = 0
         lastTimestampMs = null
         tracker.reset()
@@ -686,7 +663,6 @@ class CoachController(
         // happened. See the class KDoc.
         if (frame.timestampMs == lastTimestampMs) return emptyList()
         lastTimestampMs = frame.timestampMs
-        frameIndex++
         frameClockMs = frame.timestampMs
 
         val target = targetFrame ?: return emptyList()
@@ -753,22 +729,11 @@ class CoachController(
                 giveUpNow = attemptFrames >= config.autoCaptureGiveUpFrames
             }
         }
-        // ---- the bounded zoom ---------------------------------------------
+        // ---- the frame-realising zoom -------------------------------------
         // The zoom budget is separate from the attempt budget above: it is spent by
-        // COMMANDS, not by frames, and it does not depend on auto-capture being on.
-        // Once [MAX_ZOOM_COMMANDS_PER_TARGET] commands have gone out and the framing
-        // is still not aligned while the solver is still asking for a zoom, the lens
-        // has had its say. Zooming stops and the user is told to take the picture
-        // themselves - which is what "guidance was abandoned" in the recorded session
-        // should have been: the coach went silent at 10x with nothing said.
-        if (!giveUpNow && !gaveUp && !captureEmitted &&
-            !guidance.isAligned &&
-            zoomBudgetSpent() &&
-            (guidance.verb == GuidanceVerb.ZOOM_IN || guidance.verb == GuidanceVerb.ZOOM_OUT)
-        ) {
-            giveUpNow = true
-            giveUpText = ZOOM_EXHAUSTED_TEXT
-        }
+        // COMMANDS, not by frames, and it does not depend on auto-capture being on. The
+        // only command it bounds is the single zoom that realises the frame, fired on
+        // the edge into ARMED below.
         if (giveUpNow) {
             // The ring goes dark and stays dark, and the partial dwell is thrown
             // away rather than kept: this attempt is over. See the bounded-attempt
@@ -802,7 +767,6 @@ class CoachController(
             lastInstructionVerb = GIVE_UP_VERB
             commands.add(CoachCommand.Instruction(giveUpText, GIVE_UP_VERB))
         } else if (!(gaveUp && guidance.isAligned) &&
-            !(gaveUp && zoomBudgetSpent() && guidance.verb.isZoomVerb()) &&
             guidance.verb != lastInstructionVerb
         ) {
             // Only on a change. The presenter is free to hold the caption;
@@ -824,17 +788,18 @@ class CoachController(
             commands.add(CoachCommand.HapticTick)
         }
 
-        // Auto-zoom, gated on GUIDING. This is the "never zoom while armed" rule
-        // and it is a veto rather than a priority: on the frame that reaches
-        // ARMED the mode is already ARMED, so the zoom cannot fire even if the
-        // ratio still asks for one. See the class KDoc.
+        // The frame-realising zoom, fired on the edge INTO ARMED and never again for
+        // this target. See the frame-realising zoom rule in the class KDoc: this is the
+        // magnification at which the saved photograph is the recommended frame, and it
+        // must land before the shutter does.
         //
-        // The veto is on the MEASUREMENT as well as on the mode, because the two
-        // can now disagree: a given-up attempt sits in GUIDING while the framing is
-        // aligned, and a zoom issued there would move the lens under a shot the
-        // user is about to take - the exact pathology the veto exists to prevent.
-        if (mode == CoachMode.GUIDING && !guidance.isAligned) {
-            val zoom = nextZoomCommand(guidance.scaleRatio)
+        // The frames the lens takes to land are absorbed rather than vetoed: the aligned
+        // latch needs three bad frames to let go, and the dwell window tolerates five misses
+        // in eight, so a lens that is still moving cannot cancel the shot it was asked to
+        // realise - which is exactly what the old "never zoom while armed" rule was
+        // protecting, bought there by forbidding the zoom altogether.
+        if (mode == CoachMode.ARMED && previousMode != CoachMode.ARMED) {
+            val zoom = frameRealisingZoom()
             if (zoom != null) commands.add(zoom)
         }
 
@@ -880,13 +845,15 @@ class CoachController(
         alignedFrames = 0
         currentVerb = null
         subjectFrame = null
-        pendingZoom = null
         clearDwell()
         // A capture is a new attempt, whichever way it started: the budget and the
         // hand-over belong to the shot that is now being taken, not to the one
         // after it.
         attemptFrames = 0
         gaveUp = false
+        // The frame-realising zoom belonged to the shot now being taken, so the next
+        // attempt may realise its own frame.
+        frameZoomIssued = false
         // The verb is cleared here so the next real instruction is a change.
         lastInstructionVerb = null
         // The caption is the presenter's text, so the controller cannot blank it
@@ -933,9 +900,9 @@ class CoachController(
         clearDwell()
         attemptFrames = 0
         gaveUp = false
+        frameZoomIssued = false
         currentVerb = null
         subjectFrame = null
-        pendingZoom = null
         // The solver's aligned latch must be re-earned from scratch: the scene
         // may have changed completely while the shutter was open, and a stale
         // latch would re-arm on the first frame after the capture.
@@ -986,9 +953,9 @@ class CoachController(
         clearDwell()
         attemptFrames = 0
         gaveUp = false
+        frameZoomIssued = false
         currentVerb = null
         subjectFrame = null
-        pendingZoom = null
         lastInstructionVerb = null
         // Both collaborators carry state from before the shutter opened: the
         // solver's aligned latch and EMA describe a scene up to a second old, and
@@ -1062,14 +1029,11 @@ class CoachController(
         clearDwell()
         attemptFrames = 0
         gaveUp = false
-        frameIndex = 0
-        lastZoomFrameIndex = -1
         currentZoom = config.initialZoom
         lastTimestampMs = null
         frameClockMs = 0L
         pausedAfterCapture = false
-        pendingZoom = null
-        refusedDirection = 0
+        frameZoomIssued = false
         zoomCommandsIssued = 0
         // lastSceneFeatures is deliberately NOT cleared: it is a measurement of
         // the scene, not coach state, and a scan that shares its frame with an
@@ -1182,8 +1146,13 @@ class CoachController(
         // solver's EMA would otherwise average the next real detection against
         // the ghost of the lost one and drag the first correction the wrong way,
         // and its aligned latch would let a lost subject re-arm instantly.
+        //
+        // The solver's ANCHOR is deliberately kept: it is where the recommended frame
+        // sits in the scene, and a subject that was lost for a moment has not moved it.
+        // Re-anchoring on the box the detector found on recovery would teleport the
+        // frame by however far the user moved while the subject was missing.
         tracker.reset()
-        solver.reset()
+        solver.forgetSubject()
         alignedFrames = 0
         // A subject that vanished cannot have been held still for, so the dwell
         // restarts. The ATTEMPT BUDGET deliberately does not: it bounds the whole
@@ -1243,109 +1212,54 @@ class CoachController(
      */
     fun onZoomApplied(appliedRatio: Float) {
         if (!appliedRatio.isFinite() || appliedRatio <= 0f) return
-        val requested = pendingZoom
         // Deliberately not clamped into config.minZoom..config.maxZoom: the
         // applied value IS the lens, and clamping it back into a range the device
         // has just contradicted would recreate the divergence being fixed.
-        val previous = currentZoom
         currentZoom = appliedRatio
-        pendingZoom = null
-        // The solver measures whether this move actually changed the picture, and
-        // stops asking for a zoom it has proven ineffective. It cannot see the lens
-        // itself, so the confirmation is forwarded here - this class is the only one
-        // that hears it.
-        solver.onZoomApplied()
-        // The lens granted the ratio it was already at: this direction is finished,
-        // so stop asking for it. Any movement at all clears the refusal.
-        if (requested != null && appliedRatio == previous && requested != previous) {
-            refusedDirection = if (requested > previous) ZOOM_IN_DIRECTION else ZOOM_OUT_DIRECTION
-        } else if (appliedRatio != previous) {
-            refusedDirection = 0
-        }
     }
 
     /**
-     * The zoom command for this frame, or null when none should be issued.
+     * The one zoom this target gets: the ratio that makes the saved photograph BE the
+     * recommended frame, or null when there is nothing to issue.
      *
-     * The ratio CONVERGES rather than jumping: it is the current zoom times the
-     * scale ratio the solver measured (the factor by which the subject is the
-     * wrong size), clamped to one step and to the device range. Two rules keep
-     * it from fighting itself:
+     * `ratio = 1 / max(frame.width, frame.height)` (see
+     * [GuidanceSolver.realisingZoomRatio]): a lens at `r` shows `1 / r` of the
+     * viewfinder, so this is the smallest magnification that keeps the whole frame in
+     * the picture, with the leftover margin on the shorter axis cropped away at save
+     * time. It is computed from the TARGET, which never changes once scanned, so the
+     * command cannot hunt: there is exactly one right answer per target and it is the
+     * same answer on every frame.
      *
-     * - **One step at a time** (factor clamped to [ZOOM_STEP_FLOOR]..[zoomStepLimit]).
-     *   A subject four times too small takes two steps instead of one, which
-     *   takes a few more frames but keeps every step measurable - the next
-     *   frame's scale ratio has to describe a scene that still exists.
-     * - **One command every [CoachConfig.zoomRateLimitFrames]** (default 6, about
-     *   5 Hz at 30 fps). The lens needs frames to settle and the smoothed
-     *   subject box needs frames to catch up, so issuing a ratio per frame makes
-     *   the lens hunt. Rate limiting is what turns a step into a glide.
+     * Returns null - and latches the decision - when:
      *
-     * At the device limit, and once [MAX_ZOOM_COMMANDS_PER_TARGET] commands have
-     * been spent on this target, it stops asking entirely instead of emitting a
-     * no-op command every six frames.
+     * - auto-zoom or the lens is unavailable: the presenter still crops to the frame, so
+     *   the photograph is the frame; it is simply realised in post rather than optically;
+     * - the frame already spans the viewfinder on its long axis (`ratio` at or below the
+     *   current zoom): there is nothing to magnify. This is the common case for a
+     *   maximal aesthetic region, and issuing a 1.0x command would be a lie about the
+     *   lens;
+     * - the lens range cannot reach the ratio, or the per-target budget is spent.
      *
-     * @param scaleRatio the ratio the solver measured for this frame: the height
-     *   ratio, or `1.0` when the subject's two axes disagree and no single ratio
-     *   describes the error. A `1.0` can never trip either trigger, which is what
-     *   stops a covering subject from being zoomed into.
+     * WHY the budget still applies to a single command: [MAX_ZOOM_COMMANDS_PER_TARGET]
+     * is the promise that the lens moves a bounded number of times per shot, and a rule
+     * that holds only because this particular caller happens to ask once is a rule that
+     * breaks the first time a second caller appears.
      */
-    private fun nextZoomCommand(scaleRatio: Float): CoachCommand.SetZoom? {
+    private fun frameRealisingZoom(): CoachCommand.SetZoom? {
+        if (frameZoomIssued) return null
+        frameZoomIssued = true
         if (!config.enableAutoZoom) return null
-        // A lens with no zoom range cannot act on a ratio at all. Asking anyway is
-        // what made auto-capture impossible on the selfie camera: the solver kept
-        // reporting "too small", every SetZoom was clamped to 1.0 by the device,
-        // the subject never grew and the dwell never elapsed. With this gate the
-        // solver's STEP_CLOSER/STEP_BACK is the only advice, and the user's feet
-        // are the zoom.
         if (!config.zoomAvailable) return null
-        if (!scaleRatio.isFinite() || scaleRatio <= 0f) return null
-
-        val tooSmall = scaleRatio > config.zoomInTriggerRatio
-        val tooLarge = scaleRatio < config.zoomOutTriggerRatio
-        if (!tooSmall && !tooLarge) return null
-
-        // The lens already refused this direction. Asking again every rate-limit
-        // window would leave the readout claiming a zoom the picture does not have.
-        val wantedDirection = if (tooSmall) ZOOM_IN_DIRECTION else ZOOM_OUT_DIRECTION
-        if (refusedDirection == wantedDirection) return null
-
-        if (lastZoomFrameIndex >= 0 &&
-            frameIndex - lastZoomFrameIndex < config.zoomRateLimitFrames
-        ) {
-            return null
-        }
-
-        val pending = pendingZoom
-        if (pending != null) {
-            // No confirmation arrived inside the rate-limit window. Assume the
-            // request was granted rather than freeze the zoom for the session; a
-            // presenter that does feed back through onZoomApplied never reaches
-            // this branch.
-            currentZoom = pending
-            pendingZoom = null
-        }
-
-        // The hard stop, checked after the outstanding request has been adopted: a
-        // budget that expired must still leave the bookkeeping describing the lens
-        // the coach last asked for, or the readout would sit one step behind the
-        // picture forever. A lens that never changes the measurement is asked for a
-        // bigger ratio every rate-limit window until it runs out of range; the solver
-        // proves that after a few frames, but the budget does not depend on that proof
-        // arriving. See [MAX_ZOOM_COMMANDS_PER_TARGET].
-        if (zoomBudgetSpent()) return null
-
-        val factor = scaleRatio.coerceIn(ZOOM_STEP_FLOOR, config.zoomStepLimit)
-        val next = (currentZoom * factor).coerceIn(config.minZoom, config.maxZoom)
-        // Already at the end of the lens: say nothing rather than issue a command
-        // that changes nothing, and do not consume the rate-limit budget on it.
-        if (next == currentZoom) return null
-
-        // currentZoom is NOT advanced here. The lens is the authority: it may
-        // clamp the request, and until it reports back the honest value is the
-        // old one. onZoomApplied() is what moves the bookkeeping.
-        pendingZoom = next
-        lastZoomFrameIndex = frameIndex
+        if (zoomCommandsIssued >= MAX_ZOOM_COMMANDS_PER_TARGET) return null
+        val target = targetFrame ?: return null
+        val wanted = GuidanceSolver.realisingZoomRatio(target)
+        // Nothing to magnify: the frame is already the viewfinder on its long axis.
+        if (wanted <= currentZoom + ZOOM_RATIO_EPSILON) return null
+        val next = wanted.coerceIn(config.minZoom, config.maxZoom)
+        if (next <= currentZoom + ZOOM_RATIO_EPSILON) return null
+        // currentZoom is NOT advanced here. The lens is the authority: it may clamp the
+        // request, and until it reports back the honest value is the old one.
+        // onZoomApplied() is what moves the bookkeeping.
         zoomCommandsIssued++
         return CoachCommand.SetZoom(next)
     }
@@ -1388,20 +1302,27 @@ class CoachController(
      * shows the string verbatim.
      */
     private fun instructionFor(verb: GuidanceVerb): String = when (verb) {
-        // Subject must travel LEFT in frame -> the phone pans RIGHT.
+        // The scene must travel LEFT in frame -> the phone pans RIGHT.
         GuidanceVerb.MOVE_LEFT -> "Pan right a little"
-        // Subject must travel RIGHT in frame -> the phone pans LEFT.
+        // The scene must travel RIGHT in frame -> the phone pans LEFT.
         GuidanceVerb.MOVE_RIGHT -> "Pan left a little"
-        // Subject must travel UP in frame -> the phone tilts DOWN.
+        // The scene must travel UP in frame -> the phone tilts DOWN.
         GuidanceVerb.MOVE_UP -> "Tilt down a little"
-        // Subject must travel DOWN in frame -> the phone tilts UP.
+        // The scene must travel DOWN in frame -> the phone tilts UP.
         GuidanceVerb.MOVE_DOWN -> "Tilt up a little"
+        // The five verbs below are never emitted by the solver: they are all distance or
+        // lens corrections, and the coach asks for neither. A frame that does not fit the
+        // view is answered by choosing a different frame inside it, not by telling the user
+        // to move - they are routinely against a wall or in a crowd when the app would say
+        // it. They keep their captions because [GuidanceVerb] still declares them and an
+        // exhaustive `when` is how a future verb gets caught at compile time rather than at
+        // runtime; see the solver's "no step back" rule.
         GuidanceVerb.ZOOM_IN -> "Zooming in"
         GuidanceVerb.ZOOM_OUT -> "Zooming out"
-        GuidanceVerb.TILT_UP -> "Tilt up"
-        GuidanceVerb.TILT_DOWN -> "Tilt down"
         GuidanceVerb.STEP_CLOSER -> "Step closer"
         GuidanceVerb.STEP_BACK -> "Step back"
+        GuidanceVerb.TILT_UP -> "Tilt up"
+        GuidanceVerb.TILT_DOWN -> "Tilt down"
         GuidanceVerb.LEVEL_HORIZON -> "Level the horizon"
         GuidanceVerb.REDUCE_EXPOSURE -> "Too bright, reduce the light"
         GuidanceVerb.INCREASE_EXPOSURE -> "Too dark, find more light"
@@ -1555,34 +1476,25 @@ class CoachController(
         const val SHADOW_CLIP_LEVEL = 5
 
         /**
-         * Lower bound of the per-command zoom factor.
+         * Ratio difference below which two lens positions are the same position.
          *
-         * The counterpart of [CoachConfig.zoomStepLimit]: a command may shrink
-         * the zoom to at most 0.8x as well as grow it to at most
-         * [CoachConfig.zoomStepLimit]x. WHY 0.8 and not 1/zoomStepLimit (0.5):
-         * zooming OUT is far more disruptive than zooming in - the subject is
-         * already too large, so a big step throws away most of it and the user
-         * has to re-aim - and 0.8 is the same bound the solver uses for its own
-         * "too large" tolerance, so the two agree about what one step means.
+         * WHY 1e-3: the realise-a-frame ratio is a division of two floats and the lens
+         * reports what it actually applied, so "the lens is already there" has to
+         * tolerate the last few bits. A thousandth of a ratio is far below any step a
+         * phone lens can make and far above float noise, so it never suppresses a real
+         * move and never issues a no-op one.
          */
-        const val ZOOM_STEP_FLOOR = 0.8f
-
-        /** Sign of a zoom-in request, as recorded in the controller's refusal flag. */
-        const val ZOOM_IN_DIRECTION = 1
-
-        /** Sign of a zoom-out request, as recorded in the controller's refusal flag. */
-        const val ZOOM_OUT_DIRECTION = -1
+        const val ZOOM_RATIO_EPSILON = 1e-3f
 
         /**
          * How many zoom commands one target may ever be given.
          *
-         * WHY five: it is the whole ladder, and no more. From 1.0x the smallest step
-         * the controller issues (1.25x) reaches a 10x ceiling in eleven commands, but
-         * the largest (2x) reaches it in four - so a subject that the lens can actually
-         * fix needs at most four, and five leaves exactly one command for a correction
-         * the wrong way. Past that point every further command is either a no-op at the
-         * end of the lens or a hunt, which is what the recorded session shows: four
-         * commands in three seconds, straight to 10x, and then nothing at all.
+         * WHY five, when the frame-realising zoom needs exactly one: the budget is a
+         * property of the SHOT, not of the current implementation of one caller. Five is
+         * the recorded device's whole ladder in the session that went wrong - four
+         * commands in three seconds, straight to 10x, and then silence - so any future
+         * rule that asks the lens to move more than four times for a single photograph
+         * is asking for something this product has already proved it cannot finish.
          *
          * WHY a count and not a duration: a slow device delivers fewer frames per
          * second, so a time budget would allow a fast device to issue twice as many
@@ -1600,17 +1512,6 @@ class CoachController(
          * discarded would answer a request that no longer exists.
          */
         const val SCOREABLE_SCENE_MAX_AGE_MS = 1_500L
-
-        /**
-         * What the user is told when the zoom budget runs out.
-         *
-         * WHY this sentence and not [GIVE_UP_TEXT]: that one says the framing is good,
-         * which is true when the attempt budget expired on an aligned-but-unstable
-         * scene and false here, where the subject is still the wrong size and the lens
-         * has run out of ways to help. Naming the lens keeps the caption honest and
-         * still ends on the one action left to the user.
-         */
-        const val ZOOM_EXHAUSTED_TEXT = "The lens cannot fix this - press the shutter"
 
         /**
          * The verb carried by the hand-over instruction.

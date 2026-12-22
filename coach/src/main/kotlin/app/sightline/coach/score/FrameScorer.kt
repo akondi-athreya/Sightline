@@ -76,25 +76,34 @@ data class ScoredFrame(
  *  2. Every candidate the generator offers is scored on the seven terms in [CompositionTerms]
  *     and combined with their fixed weights.
  *  3. **Reachability, before scoring.** Every candidate is passed through [reachable] first: a
- *     crop that does not contain the detected subject is expanded until it does, or, when no
- *     usable expansion exists, dropped. If no candidate survives, the answer is null - "no
- *     scoreable scene" - and never a target the subject cannot occupy. See [reachable] for the
- *     tolerance and why the invariant exists.
+ *     crop that is not over the detected subject is SLID - never grown, never shrunk - until the
+ *     subject's centre is inside it, or dropped when no such placement exists inside the preview.
+ *     If no candidate survives, the answer is null - "no scoreable scene" - and never a frame the
+ *     subject is not in. See [reachable] for why the frame moves and never resizes.
  *  4. The highest total wins. Ties within [TIE_EPSILON] are broken by, first, the candidate
  *     whose crop centre is closest to the subject (or to the saliency centroid when there is
  *     no subject) and, second, the lower candidate index.
  *
- * ## WHY reachability outranks composition (the root cause this rule fixes)
+ * ## WHY the frame is a CROP OF WHAT IS ON SCREEN, and never a crop the user must back away from
  *
  * A 92-second device session chose the target `(0.31, 0.00)-(0.66, 0.84)` for a subject at
  * `(0.000, 0.380)-(0.483, 1.000)`: the subject was 1.38x wider than the box it was supposed to
- * fit into, and its bottom edge was 0.16 below the target's. No phone movement can put a subject
- * into a box that is smaller than the subject - only distance and focal length change how much
- * of the frame a subject covers - so the solver was asked for something geometrically
- * impossible, `ARMED` could never be reached, and the auto-capture could never fire. The
- * composition terms cannot see this: every one of them scores a crop against the subject, and a
- * crop that has cut the subject in half still scores well on placement and headroom. The
- * invariant therefore cannot be a term; it has to be a precondition on the field of candidates.
+ * fit into, and its bottom edge was 0.16 below the target's. The app then asked the user to
+ * change their distance - the one instruction it cannot deliver on, because the user is often
+ * against a wall, on a cliff edge or in a small room exactly when it is given.
+ *
+ * The product answer is the opposite one: the app looks at the live view and finds the
+ * photograph INSIDE it. A frame is therefore always a sub-rectangle of the preview, chosen
+ * because the region is aesthetic as it stands. When the subject is larger than any good frame -
+ * a person filling the screen - the frame is a sub-region OF THE SUBJECT: their face, their
+ * hands, the upper body, the detail that carries the picture. Nothing the scorer returns can
+ * require the user to move closer or further away; the only move it asks for is a pan or tilt to
+ * bring the frame to the centre of the viewfinder, and the only lens move is the zoom that
+ * realises the frame optically.
+ *
+ * The composition terms cannot police this on their own: every one of them scores a crop against
+ * the subject, and a crop that has cut the subject in half still scores well on placement and
+ * headroom. So it is a precondition on the field of candidates, not a term.
  *
  * WHY the tie-break is stated and tested rather than left to "whatever sort does": this
  * feature must give the same answer twice in a row, and two crops can legitimately score the
@@ -176,43 +185,38 @@ object FrameScorer {
      *
      * ## The invariant
      *
-     * A crop offered to the user must be able to contain the subject the detector found. If it
-     * already does, it is returned unchanged. If it does not, it is grown - only ever outward,
-     * edge by edge - to the smallest box that contains both the crop and the subject. If that
-     * growth leaves a box that is not a usable crop (non-finite, degenerate, or below
-     * [CandidateGenerator.MIN_AREA_FRACTION]) the candidate is dropped.
+     * A frame offered to the user must be a frame the subject is IN, and it must be a crop of
+     * what is on screen RIGHT NOW. Concretely: the frame must contain the subject's centre, and
+     * it must be a sub-rectangle of the preview. If the candidate already does, it is returned
+     * unchanged. If it does not, it is SLID - the smallest translation that puts the subject's
+     * centre inside it - and kept at exactly the size the generator proposed.
      *
-     * ## The tolerance, and why it is 1% of the frame
+     * ## WHY sliding, and never resizing
      *
-     * Containment is tested against [CONTAINMENT_TOLERANCE], not exactly. Three things make an
-     * exact test wrong: the crop and the subject box are both floats derived from the same
-     * 960x720 buffer by two independent routes (the generator's arithmetic and the detector's
-     * mask), so an edge that is mathematically flush can compare a few ULPs apart; the detector
-     * box jitters by about a percent of the frame between runs, so a crop chosen on one frame is
-     * routinely a hair short on the next; and the frame edge is a hard boundary - the scorer
-     * clips a clipped subject INTO the unit square ([framedScene]), and a crop can never reach
-     * past that edge to meet it. One percent of the frame is about nine pixels at 960 wide:
-     * above all of that noise, and far below the 7% dead band the guidance solver aligns with,
-     * so a target this accepts as contained cannot be one the solver then refuses to call
-     * aligned.
+     * The size of the frame is an OUTPUT of the analysis: the generator chose it because that
+     * region is aesthetic, and a crop that is grown to swallow a subject, or shrunk to fit
+     * inside one, is no longer the composition that was judged. Growing is what the shipped
+     * build did, and it is what produced a frame the subject overflowed and a caption telling
+     * the user to step back - an instruction they frequently cannot follow, and one the solver
+     * no longer has in its vocabulary at all. Sliding keeps both promises: the frame stays the
+     * size the analysis asked for, and the subject stays in it.
      *
-     * ## The clipped edge
+     * ## WHY containment of the whole subject is NOT the test
      *
-     * A subject pinned to a frame edge has no measurable extent beyond it - the detector's box
-     * stops at the boundary because the pixels do. The tolerance above is what absorbs that: the
-     * visible box is clipped into the frame first, so containment is judged on the part of the
-     * subject the camera can actually see, and a crop flush with that edge counts as containing
-     * it rather than being rejected for a boundary it is not permitted to cross.
+     * A subject larger than any good frame is the normal case, not an error: a person filling
+     * the viewfinder should be framed as their face or their upper body, which is a sub-region
+     * of the subject and a perfectly good photograph. Requiring the frame to contain the whole
+     * subject would forbid exactly the crop the product wants, so the invariant is the subject's
+     * CENTRE - the point the guidance solver then walks to the middle of the viewfinder - rather
+     * than the subject's whole extent.
      *
-     * ## Why expansion rather than a wider generator
+     * ## The tolerance
      *
-     * Growing the crop keeps the composition the candidate was proposing (its centre, and the
-     * side of the frame it chose to keep) and only makes it as big as it must be to hold the
-     * subject. The alternative - dropping every candidate that misses - answers "no scoreable
-     * scene" on a scene that is perfectly photographable, which is the failure the session trace
-     * recorded six times. Expansion changes the delivered crop's aspect ratio, and that is the
-     * intended trade: the four product aspects are a preference for the photo that comes out, and
-     * a target the subject cannot occupy is not a photograph at all.
+     * Judged against [CONTAINMENT_TOLERANCE], not exactly: the crop and the subject box are both
+     * floats derived from the same buffer by two independent routes, the detector's box jitters
+     * by about a percent of the frame between runs, and a subject pinned to the frame edge has
+     * no measurable extent beyond it - the box is clipped into the unit square first, in
+     * [framedScene], so the visible part is what the frame is judged against.
      *
      * @param scene the framed scene, i.e. the output of [framedScene].
      * @param candidate a crop the generator proposed.
@@ -221,43 +225,68 @@ object FrameScorer {
     fun reachable(scene: SceneFeatures, candidate: Candidate): Candidate? {
         val subject = scene.usableSubject ?: return candidate
         val crop = candidate.crop
-        if (containsSubject(crop, subject)) return candidate
-        val expanded = crop.expandedToContain(subject) ?: return null
-        if (!CandidateGenerator.accepts(expanded)) return null
-        return candidate.copy(crop = expanded)
+        if (containsPoint(crop, subject.cx, subject.cy)) return candidate
+        val slid = crop.slidOver(subject.cx, subject.cy) ?: return null
+        if (!CandidateGenerator.accepts(slid)) return null
+        return candidate.copy(crop = slid)
     }
 
     /**
-     * True when [crop] can hold [subject], within [CONTAINMENT_TOLERANCE].
+     * True when ([x], [y]) lies inside [crop], within [CONTAINMENT_TOLERANCE].
      *
-     * Public because it is the invariant, and the one thing a caller - or a test - most needs to
-     * be able to ask of a target before promising the user they can reach it.
+     * The point test the reachability invariant is stated on. Public so a caller - or a test -
+     * can ask of any frame "is this a frame the subject is in?" without re-deriving the
+     * tolerance.
+     */
+    fun containsPoint(crop: NormRect, x: Float, y: Float): Boolean {
+        if (!x.isFinite() || !y.isFinite()) return false
+        return x >= crop.left - CONTAINMENT_TOLERANCE &&
+            x <= crop.right + CONTAINMENT_TOLERANCE &&
+            y >= crop.top - CONTAINMENT_TOLERANCE &&
+            y <= crop.bottom + CONTAINMENT_TOLERANCE
+    }
+
+    /**
+     * This crop translated the shortest way that puts ([x], [y]) inside it, or null when it is
+     * not a number.
+     *
+     * Only ever moves, never resizes: the width and height come out exactly as they went in.
+     * The translation is clamped into the preview, so the result is always a sub-rectangle of
+     * what is on screen - which is the one property a recommended frame may never lose.
+     */
+    private fun NormRect.slidOver(x: Float, y: Float): NormRect? {
+        if (!left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite()) {
+            return null
+        }
+        if (width <= 0f || height <= 0f) return null
+        // The range of positions that keep the point inside this rect, then the range that
+        // keeps the rect inside the preview; the nearest point of the intersection wins.
+        val lowestLeft = max(0f, x - width)
+        val highestLeft = min(1f - width, x)
+        val lowestTop = max(0f, y - height)
+        val highestTop = min(1f - height, y)
+        if (lowestLeft > highestLeft || lowestTop > highestTop) return null
+        val newLeft = left.coerceIn(lowestLeft, highestLeft)
+        val newTop = top.coerceIn(lowestTop, highestTop)
+        return NormRect(newLeft, newTop, newLeft + width, newTop + height)
+    }
+
+    /**
+     * True when [crop] holds the WHOLE of [subject], within [CONTAINMENT_TOLERANCE].
+     *
+     * NOT the reachability invariant - see [reachable], which asks only that the subject's
+     * centre be inside the frame, because a subject larger than a good frame should be framed as
+     * a sub-region of itself rather than swallowed whole. This predicate is kept as a
+     * measurement: "does this frame contain the subject entirely" is a question the UI asks to
+     * decide whether to draw the frame around a subject or over a detail of one, and it is the
+     * strictest form of the containment claim, so a caller that needs the strict version can
+     * still ask for it.
      */
     fun containsSubject(crop: NormRect, subject: NormRect): Boolean =
         subject.left >= crop.left - CONTAINMENT_TOLERANCE &&
             subject.top >= crop.top - CONTAINMENT_TOLERANCE &&
             subject.right <= crop.right + CONTAINMENT_TOLERANCE &&
             subject.bottom <= crop.bottom + CONTAINMENT_TOLERANCE
-
-    /**
-     * The smallest box, inside the frame, that contains both this crop and [subject].
-     *
-     * Only ever grows, and only ever to a corner of one of the two rects, so the result is still
-     * anchored on the crop the candidate chose. Null when this rect is not a number, because a
-     * non-finite union is not a crop.
-     */
-    private fun NormRect.expandedToContain(subject: NormRect): NormRect? {
-        if (!left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite()) {
-            return null
-        }
-        val union = NormRect(
-            left = min(left, subject.left).coerceIn(0f, 1f),
-            top = min(top, subject.top).coerceIn(0f, 1f),
-            right = max(right, subject.right).coerceIn(0f, 1f),
-            bottom = max(bottom, subject.bottom).coerceIn(0f, 1f)
-        )
-        return union.takeIf { it.isValid() }
-    }
 
     /**
      * [scene] with a subject that runs off the frame edge pulled back into it, so
