@@ -244,7 +244,10 @@ internal object CoachSelfTestDrive {
      * and `CoachSelfTestDriveTest` pins both numbers so a change in either constant is caught rather
      * than silently making this check unable to reach the shutter.
      */
-    const val ALIGNED_FRAME_COUNT: Int = 12
+    // Long enough for the guidance to say one instruction, hold it through its persistence
+    // window, converge and then complete the dwell. 12 frames was less than the 250 ms
+    // instruction-hold alone, so the sequence could not align however it was driven.
+    const val ALIGNED_FRAME_COUNT: Int = 40
 
     /**
      * A deterministic frame with a subject-shaped bright rectangle in it.

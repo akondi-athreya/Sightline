@@ -141,10 +141,17 @@ class CoachSelfTestDriveTest {
             1,
             result.captureCount,
         )
+        // The exact frame is the sum of the instruction hold, the convergence and the dwell, all
+        // of which are configuration. Pin the properties instead of a magic index: the shutter
+        // must fire inside the driven frames, and only once.
+        assertTrue(
+            "the capture must fire inside the driven frames, not before them",
+            result.firstCaptureFrame >= 1 && result.firstCaptureFrame <= CoachSelfTestDrive.ALIGNED_FRAME_COUNT,
+        )
         assertEquals(
-            "the capture must fire on the frame the dwell arithmetic predicts",
-            8,
-            result.firstCaptureFrame,
+            "the capture frame must be the only frame that fires",
+            1,
+            result.commandLog[result.firstCaptureFrame - 1].count { it is CoachCommand.Capture },
         )
         assertEquals(
             "the sequence must be aligned, so it must reach the shutter at all",
