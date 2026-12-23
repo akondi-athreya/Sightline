@@ -23,7 +23,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * The Sightline icon set: fourteen glyphs, drawn as `Path`s on a `Canvas`.
+ * The Sightline icon set: seventeen glyphs, drawn as `Path`s on a `Canvas`.
  *
  * One rule governs all of them. Every icon is drawn in a 24 dp box with a 20 dp live area, a
  * single 1.75 dp stroke, round caps and joins, and no corner sharper than 2 dp. Flat: no
@@ -481,6 +481,129 @@ object SightlineIcons {
                 ),
                 tint = tint,
                 strokePx = m.stroke,
+            )
+        }
+    }
+
+    /**
+     * More: three filled dots on the 24 dp box, for the top bar's overflow.
+     *
+     * Filled rather than stroked, and that is the one exception this file makes to its stroke rule:
+     * three 1.75 dp stroked circles at 1.75 dp stroke render as dust at arm's length, so the dots are
+     * solid and sized to be seen (1.75 dp radius, i.e. the stroke's own weight used as a radius).
+     *
+     * WHY it lives here now: it used to be a private composable in `ViewfinderScreen`, which meant the
+     * top bar's own glyph was the one glyph in the app drawn outside the icon set - the exact drift
+     * this file exists to prevent.
+     */
+    @Composable
+    fun More(
+        tint: Color,
+        modifier: Modifier = Modifier,
+        contentDescription: String? = null,
+    ) {
+        IconCanvas(tint, modifier, contentDescription) { m ->
+            listOf(6f, 12f, 18f).forEach { x ->
+                drawCircle(
+                    color = tint,
+                    radius = m.len(1.75f),
+                    center = m.at(x, 12f),
+                )
+            }
+        }
+    }
+
+    /**
+     * Pose: a head and shoulders, for the (not yet available) pose guide in the control row.
+     *
+     * Stroked, not filled: a filled silhouette at 24 dp reads as a blob at arm's length, and this
+     * glyph sits beside the timer at the same weight as everything else.
+     */
+    @Composable
+    fun Pose(
+        tint: Color,
+        modifier: Modifier = Modifier,
+        contentDescription: String? = null,
+    ) {
+        IconCanvas(tint, modifier, contentDescription) { m ->
+            strokePath(
+                path = Path().apply {
+                    addOval(
+                        Rect(
+                            m.at(12f, 7f).x - m.len(3.5f),
+                            m.at(12f, 7f).y - m.len(3.5f),
+                            m.at(12f, 7f).x + m.len(3.5f),
+                            m.at(12f, 7f).y + m.len(3.5f),
+                        ),
+                    )
+                },
+                tint = tint,
+                strokePx = m.stroke,
+            )
+            strokePath(
+                path = Path().apply {
+                    moveTo(m.at(4.5f, 21f).x, m.at(4.5f, 21f).y)
+                    cubicTo(
+                        m.at(4.5f, 16.5f).x, m.at(4.5f, 16.5f).y,
+                        m.at(7.5f, 13.5f).x, m.at(7.5f, 13.5f).y,
+                        m.at(12f, 13.5f).x, m.at(12f, 13.5f).y,
+                    )
+                    cubicTo(
+                        m.at(16.5f, 13.5f).x, m.at(16.5f, 13.5f).y,
+                        m.at(19.5f, 16.5f).x, m.at(19.5f, 16.5f).y,
+                        m.at(19.5f, 21f).x, m.at(19.5f, 21f).y,
+                    )
+                },
+                tint = tint,
+                strokePx = m.stroke,
+            )
+        }
+    }
+
+    /**
+     * Chevron: the small "this changes something" mark beside the aspect and lens controls.
+     *
+     * ## WHY it is not drawn on the 24 dp box
+     *
+     * It is not a control. It is an ornament inside a control that already contains a 24 dp glyph and
+     * a text label, so drawing it at 24 dp would make the top bar 24 dp wider per chevron for a mark
+     * that means "there is more". It is therefore drawn on its own
+     * [SightlineTokens.ChevronWidthDp] box at the set's one stroke weight - the same weight, a
+     * smaller box - which is the rule the spec states as "never scale a 24 dp path up to 48 dp":
+     * here it is the reverse, and the stroke stays 1.75 dp either way.
+     */
+    @Composable
+    fun Chevron(
+        tint: Color,
+        modifier: Modifier = Modifier,
+        contentDescription: String? = null,
+    ) {
+        val width = SightlineTokens.ChevronWidthDp
+        val strokePx = with(LocalDensity.current) { SightlineTokens.IconStrokeDp.dp.toPx() }
+        val accessibility = if (contentDescription == null) {
+            Modifier.clearAndSetSemantics { }
+        } else {
+            Modifier.semantics { this.contentDescription = contentDescription }
+        }
+        Canvas(
+            modifier = modifier
+                .size(width.dp)
+                .then(accessibility),
+        ) {
+            val unit = size.minDimension / width
+            val path = Path().apply {
+                moveTo(2f * unit, 3.5f * unit)
+                lineTo(5f * unit, 6.5f * unit)
+                lineTo(8f * unit, 3.5f * unit)
+            }
+            drawPath(
+                path = path,
+                color = tint,
+                style = Stroke(
+                    width = strokePx,
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round,
+                ),
             )
         }
     }

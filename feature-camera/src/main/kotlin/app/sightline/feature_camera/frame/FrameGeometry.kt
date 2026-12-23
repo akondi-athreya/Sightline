@@ -523,6 +523,85 @@ fun horizonLine(rect: FrameRect, previewWidth: Float): Pair<Offset, Offset> {
  */
 fun horizonLength(rect: FrameRect): Float = abs(rect.width * HorizonLengthFraction)
 
+// ---- The drawn rect: arriving, and aligned ----------------------------------------------------
+
+/**
+ * The rectangle the overlay should actually paint, given the analysis's rect and the motion state.
+ *
+ * ## WHY this is here and not inside the drawing lambda
+ *
+ * It used to live in `ViewfinderOverlay`'s `DrawScope`, which meant the two rules it encodes could
+ * only be checked by looking at a phone: how far the alignment inset may eat into a small frame, and
+ * how the arrive animation scales the box about its own centre. Those are arithmetic, and arithmetic
+ * in a draw lambda is arithmetic nobody can test. Here it is compiled and asserted on a bare JVM, and
+ * the overlay is left with the drawing only.
+ *
+ * ## The two rules
+ *
+ * 1. **The alignment inset is drawn, never applied.** When the framing is aligned the frame is drawn
+ *    `SightlineTokens.FrameArmedInsetDp` smaller on every side, which reads as "the app is holding
+ *    still". It must never be subtracted from the rect the gestures and the analysis use - the user's
+ *    frame would jump under their fingers and the reported target would stop matching the picture.
+ * 2. **The inset is clamped to a quarter of the box.** A face at the far end of a room is only a few
+ *    dp wide; a fixed 4 dp inset on four sides would turn it inside out. The clamp is what keeps a
+ *    small frame drawable, and the null return below is the case where even a quarter is too much.
+ *
+ * The scale is about the frame's own centre, so a frame that arrives at 1.06x settles onto the scene
+ * it measured instead of sliding in from somewhere the subject never was.
+ *
+ * @param rect the resolved frame, in preview pixels.
+ * @param appear 0..1 progress of the arrive animation; 0 is invisible-and-enlarged, 1 is settled.
+ * @param insetPx how far the frame is drawn inwards (the alignment tightening), in pixels.
+ * @param startScale the scale the frame starts at, > 1 (see `SightlineTokens.FrameStartScale`).
+ * @return the rect to paint, or null when there is nothing drawable at this size - the caller draws
+ *   nothing rather than a degenerate box.
+ */
+fun drawnFrame(
+    rect: FrameRect,
+    appear: Float,
+    insetPx: Float,
+    startScale: Float,
+): FrameRect? {
+    if (rect.width <= 0f || rect.height <= 0f) return null
+
+    val progress = appear.coerceIn(0f, 1f)
+    val maxInset = minOf(rect.width / 4f, rect.height / 4f)
+    val inset = insetPx.coerceIn(0f, maxInset)
+
+    val left = rect.left + inset
+    val top = rect.top + inset
+    val right = rect.right - inset
+    val bottom = rect.bottom - inset
+    if (right <= left || bottom <= top) return null
+
+    // 1.06 at appear = 0, 1.00 at appear = 1: the frame drops into place, it never springs.
+    val scale = startScale - (startScale - 1f) * progress
+    val centreX = rect.centreX
+    val centreY = rect.centreY
+    fun x(value: Float): Float = centreX + (value - centreX) * scale
+    fun y(value: Float): Float = centreY + (value - centreY) * scale
+
+    return FrameRect(
+        left = x(left),
+        top = y(top),
+        right = x(right),
+        bottom = y(bottom),
+    )
+}
+
+/**
+ * The frame's opacity at [appear]: a linear fade, so the shape's edge is steady while it settles.
+ *
+ * Kept beside [drawnFrame] because the two are always used together: the frame fades and scales on the
+ * same curve, and splitting them would let one be changed without the other.
+ *
+ * @param appear 0..1 progress of the arrive animation.
+ * @param coreAlpha the alpha of the accent at rest (always 1 in practice, passed in so this stays
+ *   independent of the palette).
+ */
+fun drawnFrameAlpha(appear: Float, coreAlpha: Float): Float =
+    coreAlpha * appear.coerceIn(0f, 1f)
+
 // ---- The captions ----------------------------------------------------------------------------
 
 /**

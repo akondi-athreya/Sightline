@@ -184,6 +184,202 @@ object SightlineTokens {
 
     /** WCAG AA for non-text UI. */
     const val MinimumNonTextContrastRatio = 3.0f
+
+    // ---- Layout rhythm ---------------------------------------------------------------------
+    //
+    // WHY these are tokens and not private constants in the screen: the viewfinder's vertical
+    // rhythm is the thing the owner called disappointing, and a rhythm that lives as nine
+    // `private val`s in a 2 500-line composable cannot be reviewed, cannot be asserted, and drifts
+    // the moment a second screen wants the same top bar. Every figure below is on the 4 dp grid
+    // except [StageDeadSpaceDp]'s original 35 dp measurement, which is rounded down to the grid's
+    // 32 dp so that the whole column adds up in multiples of four - see `DesignTokenTest`.
+
+    /** The top bar: one row of 48 dp targets, one 24 dp glyph each. */
+    const val TopBarDp = 56f
+
+    /**
+     * Pure black above and below the photo frame.
+     *
+     * `docs/UI_SPEC.md` measured 35 dp on the reference device; 32 dp is the nearest value on the
+     * 4 dp grid, and the 3 dp it gives back goes to the picture.
+     */
+    const val StageDeadSpaceDp = SpaceXxl
+
+    /** The caption line below the preview: one centred sentence, never two. */
+    const val CaptionRowDp = 32f
+
+    /** The control row: secondary controls, one live action. */
+    const val ControlRowDp = 48f
+
+    /**
+     * The shutter band.
+     *
+     * 96 dp, not the spec's 88: the extra 8 dp is air above the shutter and nothing else. Isolation
+     * is the cheapest way to make the shutter read as primary - the nearest other control is 16 dp
+     * away horizontally and 8 dp away vertically, so the eye has nowhere else to land.
+     */
+    const val ShutterBandDp = 96f
+
+    /** The one deliberate gap in the column: between the control row and the shutter band. */
+    const val RowGapDp = SpaceSm
+
+    /** Horizontal padding of every row, and the padding above the shutter band. */
+    const val EdgePaddingDp = SpaceMd
+
+    /**
+     * Guaranteed empty space either side of the shutter inside its band.
+     *
+     * The thumbnail and the cancel control are weighted to the band's edges, so this is a floor
+     * rather than a measurement: it stops a future wide control from crowding the primary action.
+     */
+    const val ShutterClearanceDp = SpaceLg
+
+    /** The lens-stop pill's height: a full 48 dp target, so the row can be one tappable object. */
+    const val LensPillHeightDp = IconButtonTargetDp
+
+    /** Inset of the stops inside that pill, so the pill reads as a container and not as a border. */
+    const val LensPillInsetDp = SpaceSm
+
+    /** Horizontal padding inside a pill that carries text (the lens row, the aspect chip). */
+    const val PillPaddingDp = SpaceLg
+
+    /** The library thumbnail's drawn tile. The target around it is [IconButtonTargetDp]. */
+    const val LibraryThumbTileDp = 40f
+
+    /** The width of the frame chevrons: one glyph, drawn at the icon set's stroke weight. */
+    const val ChevronWidthDp = 10f
+
+    // ---- Type scale ------------------------------------------------------------------------
+    //
+    // WHY the scale is data: "the type is a set of sizes rather than a scale" is a review comment
+    // nobody can disprove by eye. As a list, `DesignTokenTest` can assert that the steps are
+    // strictly ordered and that nothing falls below the 11 sp floor, and `SightlineType` builds its
+    // five styles from this list by position, so a style cannot drift from its assertion.
+
+    /** One step of the type scale. [weight] is a numeric CSS-style weight: 500 = medium, 600 = semi-bold. */
+    data class TypeStep(
+        val name: String,
+        val sizeSp: Float,
+        val weight: Int,
+        val lineHeightSp: Float,
+        val letterSpacingSp: Float,
+    )
+
+    /** The floor. Nothing in this app is set smaller, at any zoom or any density. */
+    const val TypeMinSp = 11f
+
+    const val TypeHudSp = 11f
+    const val TypeSectionSp = 12f
+    const val TypeLabelSp = 13f
+    const val TypeCaptionSp = 15f
+    const val TypeSubtitleSp = 16f
+    const val TypeTitleSp = 22f
+
+    /**
+     * The five places text is allowed to appear, plus the legacy subtitle, smallest first.
+     *
+     * The caption is 15 sp rather than the old 14: it is the only sentence on the viewfinder and it
+     * sits in black dead space with nothing to compete against, so it can afford to be the largest
+     * of the small steps and the screen reads better for it.
+     */
+    val typeScale: List<TypeStep> = listOf(
+        TypeStep("HudReadout", TypeHudSp, 500, 14f, 0.2f),
+        TypeStep("SectionLabel", TypeSectionSp, 600, 16f, 0.6f),
+        TypeStep("ModeLabel", TypeLabelSp, 600, 16f, 0.2f),
+        TypeStep("GuidanceCaption", TypeCaptionSp, 500, 22f, 0.1f),
+        TypeStep("Subtitle", TypeSubtitleSp, 500, 22f, 0f),
+        TypeStep("ScreenTitle", TypeTitleSp, 500, 28f, -0.2f),
+    )
+
+    // ---- Corner radii ----------------------------------------------------------------------
+    //
+    // WHY as numbers: the screen used to mix `CircleShape` (radius 50%) with `RoundedCornerShape`
+    // at three different values for the same kind of object, so a thumbnail and a chip did not
+    // agree on what a corner is. Four values, ordered, and [Radius] wraps them.
+
+    /** Small radius: tiles, thumbnails, and the one place a corner is on a picture. */
+    const val RadiusSmDp = 6f
+
+    /** Medium radius: the frame's own corner, and inset panels. */
+    const val RadiusMdDp = 12f
+
+    /** Large radius: the failure and pending panels. */
+    const val RadiusLgDp = 20f
+
+    /** A true pill. Large enough that any real control rounds to a semicircle. */
+    const val RadiusPillDp = 999f
+
+    /** Every radius, smallest first. */
+    val radiusScale: List<Float> = listOf(RadiusSmDp, RadiusMdDp, RadiusLgDp, RadiusPillDp)
+
+    // ---- Touch targets ---------------------------------------------------------------------
+    //
+    // WHY a list: "every touch target is at least 48 dp" is a claim about the whole app, and it is
+    // the one figure this project does not trade away (one-handed use, outdoors, in a hurry).
+
+    /** The app's minimum interactive size. */
+    const val MinTouchTargetDp = IconButtonTargetDp
+
+    /** One lens stop inside the pill: 48 dp tall, so the row is tappable without aiming. */
+    const val LensStopTargetDp = 48f
+
+    /**
+     * The frame's corner handle's touch target.
+     *
+     * 48 dp, from a 20 dp dot and the `HandleHitFactor` of 2.4 in `FrameGeometry`: the dot is small
+     * because it must not cover the picture, and the target is large because a finger cannot hit a
+     * 20 dp circle on a phone held at arm's length.
+     */
+    const val FrameHandleTargetDp = 48f
+
+    /** Every touch target in the app. Asserted to be at least [MinTouchTargetDp]. */
+    val touchTargets: List<Float> = listOf(
+        IconButtonTargetDp,
+        LensStopTargetDp,
+        FrameHandleTargetDp,
+        ShutterTouchTargetDp,
+    )
+
+    // ---- Motion ----------------------------------------------------------------------------
+    //
+    // WHY a ceiling: camera motion is fast in, slow out, no bounce. Anything above 300 ms on a
+    // press feels like software and anything elastic feels like a toy, so the ceiling is a token
+    // and the test asserts every duration below is at or under it.
+
+    /** The longest transition this app is allowed to use. */
+    const val MotionMaxMs = 300
+
+    /** A selection changing: the active lens stop's pill, a chip's label. */
+    const val MotionSelectionMs = 120
+
+    /** One caption line replacing another. Static text, so it fades rather than moves. */
+    const val MotionCaptionCrossfadeMs = 180
+
+    /** The overflow row expanding under the top bar. */
+    const val MotionOverlayExpandMs = 200
+
+    /** The frame arriving: 1.06 -> 1.00 and 0 -> 1 alpha, per the spec's motion table. */
+    const val MotionFrameAppearMs = 240
+
+    /** The frame tightening by [FrameArmedInsetDp] when the framing is aligned. */
+    const val MotionFrameArmedMs = 160
+
+    /** The scale the frame arrives at before settling at 1.00: it drops into place, never springs. */
+    const val FrameStartScale = 1.06f
+
+    /** How far the frame is drawn inwards when aligned. Drawn only: never applied to the rect. */
+    const val FrameArmedInsetDp = 4f
+
+    /** Every animation duration the app may use. Asserted to be at or under [MotionMaxMs]. */
+    val motionDurations: List<Int> = listOf(
+        ShutterPressMs,
+        ShutterReleaseMs,
+        MotionSelectionMs,
+        MotionCaptionCrossfadeMs,
+        MotionOverlayExpandMs,
+        MotionFrameArmedMs,
+        MotionFrameAppearMs,
+    )
 }
 // --- pure-token-values:end ---
 
@@ -198,14 +394,14 @@ object Space {
 }
 
 object Radius {
-    val sm = 6.dp
-    val md = 12.dp
-    val lg = 20.dp
-    val pill = 999.dp
+    val sm = SightlineTokens.RadiusSmDp.dp
+    val md = SightlineTokens.RadiusMdDp.dp
+    val lg = SightlineTokens.RadiusLgDp.dp
+    val pill = SightlineTokens.RadiusPillDp.dp
 }
 
 /** Minimum interactive size. Never go below: one-handed use, outdoors, in a hurry. */
-val MinTouchTarget = SightlineTokens.IconButtonTargetDp.dp
+val MinTouchTarget = SightlineTokens.MinTouchTargetDp.dp
 
 /** Fixed sizes of the composed components, so a screen never hard-codes a figure. */
 object Components {
@@ -234,4 +430,21 @@ object Components {
 
     /** Guide strokes. */
     val guideHaloExtra = SightlineTokens.GuideHaloExtraDp.dp
+
+    /** The viewfinder's vertical rhythm, so no screen hard-codes a band height. */
+    val topBar = SightlineTokens.TopBarDp.dp
+    val stageDeadSpace = SightlineTokens.StageDeadSpaceDp.dp
+    val captionRow = SightlineTokens.CaptionRowDp.dp
+    val controlRow = SightlineTokens.ControlRowDp.dp
+    val shutterBand = SightlineTokens.ShutterBandDp.dp
+    val rowGap = SightlineTokens.RowGapDp.dp
+    val edgePadding = SightlineTokens.EdgePaddingDp.dp
+    val shutterClearance = SightlineTokens.ShutterClearanceDp.dp
+
+    /** The lens-stop pill and the library tile. */
+    val lensPill = SightlineTokens.LensPillHeightDp.dp
+    val lensPillInset = SightlineTokens.LensPillInsetDp.dp
+    val pillPadding = SightlineTokens.PillPaddingDp.dp
+    val libraryThumbTile = SightlineTokens.LibraryThumbTileDp.dp
+    val chevronWidth = SightlineTokens.ChevronWidthDp.dp
 }

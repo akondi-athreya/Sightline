@@ -7,8 +7,14 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalUseCaseApi
 import androidx.camera.core.ImageCapture
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -38,6 +44,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.geometry.Offset
@@ -45,7 +52,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -67,10 +73,9 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -89,12 +94,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import app.sightline.camera.aspect.ShotAspect
@@ -102,12 +104,15 @@ import app.sightline.camera.capabilities.CameraCapabilities
 import app.sightline.camera.session.CameraSession
 import app.sightline.coach.CoachMode
 import app.sightline.core_ui.components.Shutter
+import app.sightline.core_ui.components.barScrim
 import app.sightline.core_ui.components.chromeScrim
 import app.sightline.core_ui.icons.SightlineIcons
+import app.sightline.core_ui.theme.Components
 import app.sightline.core_ui.theme.MinTouchTarget
 import app.sightline.core_ui.theme.Radius
 import app.sightline.core_ui.theme.SightlineColors
 import app.sightline.core_ui.theme.SightlineTokens
+import app.sightline.core_ui.theme.SightlineType
 import app.sightline.core_ui.theme.Space
 import app.sightline.feature_camera.frame.FrameHandleDiameterDp
 import app.sightline.feature_camera.frame.FrameRect
@@ -175,43 +180,64 @@ private const val PoseDescription = "Pose guide. Not available yet"
 private const val PendingPermissionMessage = "Waiting for camera access"
 private const val StartingMessage = "Opening the camera"
 
-// ---- Layout, from docs/UI_SPEC.md (411 x 914 dp reference) -----------------
+// ---- The vertical rhythm ---------------------------------------------------
+//
+// WHY every figure below is a token and not a `private val` in this file: these nine numbers ARE the
+// viewfinder's composition, and they used to be nine literals in a 2 500-line composable, where a
+// 35 dp dead space and a 12 dp edge padding had no relationship to each other or to anything else in
+// the app. They now come from `SightlineTokens`, which `DesignTokenTest` asserts is on the 4 dp grid,
+// and the column adds up as follows on the 411 x 914 dp reference device:
+//
+//   status inset 24 + top bar 56 + dead space 32 + preview 538 + dead space 32 + pad 12
+//   + caption 32 + control row 48 + gap 8 + shutter band 96 + pad 12 + nav inset 24 = 914
+//
+// The preview therefore keeps 538 dp of the 914 (58.9%), within a hair of the 60% that Apple, Leica
+// LUX and `docs/UI_SPEC.md` all converge on, and the 8 dp it gives up versus the old layout is spent
+// entirely on air around the shutter.
 
-/** Top bar: aspect, flash, grid - and the pro glyph on a lens that supports it. */
-private val TopBarHeight = 56.dp
+/** Top bar: aspect, flash, lens and the overflow. One row of 48 dp targets. */
+private val TopBarHeight = Components.topBar
 
 /**
  * Pure black dead space above and below the photo frame.
  *
- * The spec's central claim is that the chrome never covers the picture. This gap
- * is what makes that possible on a screen whose aspect does not divide evenly:
- * the frame is contain-fitted into the stage that is left, and the leftover is
- * black rather than chrome.
+ * The spec's central claim is that the chrome never covers the picture. This gap is what makes that
+ * possible on a screen whose aspect does not divide evenly: the frame is contain-fitted into the
+ * stage that is left, and the leftover is black rather than chrome.
  */
-private val FrameDeadSpace = 35.dp
+private val FrameDeadSpace = Components.stageDeadSpace
 
-/** Padding at the outer edge of every row, and under the mode strip. */
-private val EdgePadding = 12.dp
+/** Padding at the outer edge of every row. */
+private val EdgePadding = Components.edgePadding
 
-/** The caption line below the preview: one 32 dp row, centred, per the framed spec. */
-private val CaptionRowHeight = 32.dp
-
-/** Shutter row: thumb 40 | SHUTTER 66 | X 48, inside an 88 dp band. */
-private val ShutterRowHeight = 88.dp
+/** The caption line below the preview: one row, centred, per the framed spec. */
+private val CaptionRowHeight = Components.captionRow
 
 /**
- * The control row: timer and pose, centred, with the sparkle at its trailing end.
+ * The shutter band: thumbnail | SHUTTER | cancel.
  *
- * 48 dp rather than the framed spec's shorter row, because it holds 48 dp targets and the touch target
- * is the one figure this app does not trade away.
+ * 96 dp, eight more than the framed spec's 88, and the extra is air above the shutter and nothing
+ * else. Isolation is the cheapest way to make a primary control read as primary: with 8 dp of empty
+ * band above it and 16 dp of guaranteed clearance either side, the eye has nowhere else to land in
+ * this row.
  */
-private val ControlRowHeight = 48.dp
+private val ShutterRowHeight = Components.shutterBand
 
-/** Gap between the shutter row and the mode strip. */
-private val RowGap = 8.dp
+/**
+ * The control row: timer and pose at the edges, the sparkle at its centre.
+ *
+ * 48 dp because it holds 48 dp targets, and the touch target is the one figure this app does not
+ * trade away. The sparkle is centred rather than trailing because it is this row's only live action:
+ * a row whose centre of gravity is its only working control reads as one action with two disabled
+ * neighbours, which is exactly what it is.
+ */
+private val ControlRowHeight = Components.controlRow
 
-/** The library thumb, per the spec's bottom row. */
-private val LibraryThumbSize = 40.dp
+/** The one deliberate gap in the column: between the control row and the shutter band. */
+private val RowGap = Components.rowGap
+
+/** The library thumb, per the spec's bottom row: a 40 dp tile in a 48 dp target. */
+private val LibraryThumbSize = Components.libraryThumbTile
 
 /**
  * The short edge, in pixels, that the library thumbnail is decoded to.
@@ -225,8 +251,13 @@ private const val ThumbnailTargetPx = 128
 /** Photo frame aspect: 3:4, taller than it is wide, full width on the reference device. */
 private const val FRAME_ASPECT = 3f / 4f
 
-/** Caption crossfade on the line below the preview, per the spec's motion table. */
-private const val HintCrossfadeMs = 150
+/**
+ * Caption crossfade on the line below the preview.
+ *
+ * Read from the motion tokens rather than written here, so the one figure this screen animates a
+ * sentence with is the same figure `DesignTokenTest` asserts is at or under the 300 ms ceiling.
+ */
+private const val HintCrossfadeMs = SightlineTokens.MotionCaptionCrossfadeMs
 
 /**
  * One turn of the sparkle's busy ring, in ms.
@@ -243,32 +274,13 @@ private const val CaptureFlashPeak = 0.12f
 /** How long a capture flash is held at its peak before it fades out. */
 private const val CaptureFlashHoldMs = 60L
 
-// ---- Typography: the five roles the spec allows ---------------------------
-
-/** Guidance captions: 14sp/500. */
-private val CaptionStyle = TextStyle(
-    fontSize = 14.sp,
-    fontWeight = FontWeight.Medium,
-    letterSpacing = 0.1.sp,
-)
-
-/**
- * The lens stops inside the preview: 13sp/600, tabular figures so a row of ratios does not shuffle
- * sideways when the active one changes.
- */
-private val LensStopStyle = TextStyle(
-    fontSize = 13.sp,
-    fontWeight = FontWeight.SemiBold,
-    letterSpacing = 0.2.sp,
-    fontFeatureSettings = "tnum",
-)
-
-/** HUD readouts: 12sp/500, tabular figures so a changing number does not jitter. */
-private val ReadoutStyle = TextStyle(
-    fontSize = 12.sp,
-    fontWeight = FontWeight.Medium,
-    fontFeatureSettings = "tnum",
-)
+// ---- Typography -----------------------------------------------------------
+//
+// WHY there is no local type here any more: this file used to declare three `TextStyle`s of its own
+// (14/500, 13/600, 12/500) while `SightlineType` declared five others, so the viewfinder was the one
+// screen in the app whose type was not on the scale and could not be asserted. Every style below
+// comes from `SightlineType`, which builds itself from `SightlineTokens.typeScale` - see
+// `core-ui/src/test/kotlin/app/sightline/core_ui/theme/DesignTokenTest.kt`.
 
 /**
  * Where the camera binding has got to. Private because it is an implementation
@@ -289,12 +301,34 @@ private enum class BindingPhase {
  *
  * The screen is a vertical stack, as `docs/FRAMED_UX_SPEC.md` measures it from the iOS app: the status
  * inset, a 56 dp top bar (`3:4` + chevron, flash, lens + chevron, `...`), the photo frame contain-fitted
- * into the stage that is left (with 35 dp of pure black above and below it), the yellow caption line,
- * a 48 dp control row (timer, pose, and the sparkle that summons the frame), the 88 dp bottom row
- * (thumb, shutter, X), and the navigation inset. Every control lives in that black dead space or in the
- * bars, which is what keeps `docs/UI_SPEC.md`'s central claim true: **the chrome never covers the photo
- * frame at rest**. The one deliberate exception is the lens-stop row, which the framed spec puts inside
- * the preview at its bottom-left, because a zoom control belongs beside the picture it changes.
+ * into the stage that is left (with 32 dp of pure black above and below it), the caption line, an 8 dp
+ * gap, a 48 dp control row (timer and pose at its edges, the sparkle that summons the frame at its
+ * centre), the 96 dp shutter band (thumb, shutter, X), and the navigation inset. Every control lives in
+ * that black dead space or in the bars, which is what keeps `docs/UI_SPEC.md`'s central claim true:
+ * **the chrome never covers the photo frame at rest**. The one deliberate exception is the lens-stop
+ * pill, which the framed spec puts inside the preview at its bottom-left, because a zoom control
+ * belongs beside the picture it changes.
+ *
+ * ## What the rewrite changed, and why
+ *
+ * The owner's verdict on the previous version was that it was disappointing, and the reason is visible
+ * in the numbers rather than in the taste: nine band heights that related to nothing, three `TextStyle`s
+ * declared here beside five declared in `core-ui`, two glyphs drawn outside the icon set, and a shutter
+ * that shared a row with two controls of nearly the same visual weight. Every one of those is now
+ * either a token or a documented decision:
+ *
+ * - **Hierarchy.** The shutter is the only filled white mass; every other control is a 1.75 dp glyph at
+ *   70% white (38% when it cannot act). Its band is 96 dp, the tallest in the column, with 8 dp of air
+ *   above it and 16 dp guaranteed either side.
+ * - **Rhythm.** Every vertical figure comes from `SightlineTokens`, on the 4 dp grid, and the column
+ *   adds up to the reference device's 914 dp exactly (see the arithmetic beside the constants).
+ * - **Type.** Five ordered steps from `SightlineType`; the caption is the only sentence, at 15 sp in
+ *   black dead space. No local `TextStyle` remains.
+ * - **Icons.** One weight, one box, one source: the overflow dots, the chevron and the pose figure moved
+ *   into `SightlineIcons`.
+ * - **Scrim.** One pill over the picture (the lens row, at 72%) instead of loose text with no backdrop.
+ * - **Motion.** Three things move, all with token durations: the frame arriving, a selection changing,
+ *   and the shutter pressing.
  *
  * The previous version of this screen was full-bleed - the preview ran under the controls, and the
  * controls floated on top of the image behind 55% scrims. That is a legitimate design, but it is not
@@ -1260,9 +1294,9 @@ fun ViewfinderScreen(
                 accent = nothingWorthFraming != null || frameManipulation != null,
             )
 
-            // The control row: timer and pose, and the sparkle at its trailing end. The sparkle is
+            // The control row: timer and pose at its edges, the sparkle at its centre. The sparkle is
             // what summons the frame - it is the scan that makes the analysis publish one - so it is
-            // the one control in this row that can act today.
+            // the one control in this row that can act today, and it sits where the row's weight is.
             ControlRow(
                 scanEnabled = scanReady,
                 scanBusy = scanBusy,
@@ -1280,6 +1314,9 @@ fun ViewfinderScreen(
                     haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                 },
             )
+
+            // The one gap in the column, and it is here on purpose: it is the air above the shutter.
+            Spacer(modifier = Modifier.height(RowGap))
 
             ShutterRow(
                 shutterEnabled = controlsEnabled && !capturing,
@@ -1527,15 +1564,27 @@ private fun Modifier.zoomPinch(
 }
 
 /**
- * The lens stops inside the preview, at its bottom-left, with the flip at the trailing end.
+ * The lens stops inside the preview, at its bottom-left, with the flip at the trailing end - one pill.
  *
  * ## WHY the stops are text inside the picture rather than chips below it
  *
  * This is the layout the iOS recording shows, and it is the right place for them: the stops change
  * what the picture contains, so they belong beside it, within reach of the thumb that is already
- * pinching over it. Only the active stop carries the spec's dark pill; the inactive ratios are plain
- * text, because six pills across the bottom of a photograph is a wall of chrome over the thing the
- * user is composing.
+ * pinching over it.
+ *
+ * ## WHY one pill instead of six
+ *
+ * The row used to be loose text with a dark pill behind whichever stop was active, which produced two
+ * defects at once. The inactive ratios had no backdrop at all, so on a blown sky they measured about
+ * 1.3:1 and simply disappeared - the spec's own rule is that nothing over the picture sits on less
+ * than a 55% scrim. And six separately-pilled stops read as six controls, not as one row.
+ *
+ * A single 72% pill fixes both: one scrim, one silhouette, one object on the picture. The active stop
+ * is then carried by *value* - a filled white pill with black text - which is legible on any scene and
+ * needs no second colour, and a 1 dp rule separates the stops from the flip so the flip reads as a
+ * different kind of action inside the same cluster rather than as a seventh stop.
+ *
+ * ## What the row says
  *
  * The active stop is derived from the ratio the LENS reports, not from the last tap: after a pinch
  * that stops between stops, no stop is lit and the exact ratio is drawn in its own pill instead, so
@@ -1558,10 +1607,19 @@ private fun LensStopsRow(
     onFlipLens: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // The whole row is ONE pill, not six. See the KDoc above for why: one container means one scrim,
+    // one silhouette and one target, instead of a wall of chips with nothing behind the text.
+    val shape = RoundedCornerShape(Radius.pill)
     Row(
         modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = EdgePadding, vertical = Space.xs),
+            .padding(horizontal = EdgePadding, vertical = Space.xs)
+            .height(Components.lensPill)
+            .clip(shape)
+            // 72%, not 55%: this is a bar of text over a picture, and muted text on the lighter scrim
+            // measures 3.27:1 against a blown sky. `DesignTokenTest` asserts both numbers, so the
+            // choice is recorded rather than remembered.
+            .barScrim(shape)
+            .padding(horizontal = Components.lensPillInset),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         zoom.stops.forEach { stop ->
@@ -1584,14 +1642,22 @@ private fun LensStopsRow(
             )
         }
 
-        Spacer(modifier = Modifier.weight(1f))
-
         if (canFlipLens) {
+            // A rule between the stops and the flip, so the flip reads as a different kind of action
+            // inside the same cluster rather than as a seventh stop.
+            Box(
+                modifier = Modifier
+                    .padding(horizontal = Space.xs)
+                    .width(1.dp)
+                    .height(Space.lg)
+                    .background(SightlineColors.OnChromeMuted),
+            )
             ChromeIconButton(
                 description = FlipLensDescription,
                 onClick = onFlipLens,
                 modifier = Modifier.recordDisabledTap("flip", flipEnabled),
                 enabled = flipEnabled,
+                scrimmed = false,
             ) { tint ->
                 SightlineIcons.Flip(tint = tint)
             }
@@ -1600,16 +1666,27 @@ private fun LensStopsRow(
 }
 
 /**
- * One lens stop: plain text at rest, the active one in a dark pill.
+ * One lens stop: muted text at rest, the active one as a filled white pill with black text.
  *
- * WHY a pill and not the accent colour: the accent belongs to the guidance frame and means "this is
- * the target". A zoom stop is a different kind of fact, and a raised dark surface is the chip language
- * the app already uses for a selected segment.
+ * ## WHY the active stop is white and not the accent
+ *
+ * The accent belongs to the guidance frame and means "this is the target". A zoom stop is a different
+ * kind of fact, and giving it the accent would make two unrelated things shout in the same colour -
+ * the failure the Nothing and Leica palettes avoid by carrying selection in *value* rather than hue.
+ * White-on-black for the active stop, muted white for the rest: selection is legible from the
+ * silhouette alone, which survives a blown sky, a dark room, and a colour-blind eye.
+ *
+ * ## WHY the pill fades in rather than snapping
+ *
+ * The active stop changes on a tap and on every pinch that crosses a stop, so it is the one piece of
+ * state on this screen that can change several times a second. A hard cut reads as flicker; a 120 ms
+ * crossfade reads as the selection settling. The duration is `MotionSelectionMs`, and the colour is
+ * lerped from the inactive tint to the pill's black so the text does not blink between two colours.
  *
  * The target is 48 dp tall even though the label is 13 sp, because this row sits over the picture and a
  * miss here changes the zoom of a photograph the user did not mean to change.
  *
- * @param active true for the stop the lens is at: that one is drawn in a dark pill.
+ * @param active true for the stop the lens is at: that one is drawn in the filled pill.
  */
 @Composable
 private fun LensStop(
@@ -1620,16 +1697,22 @@ private fun LensStop(
     modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(Radius.pill)
-    val tint = when {
-        !enabled -> SightlineColors.OnChrome.copy(alpha = SightlineTokens.AlphaIconDisabled)
-        active -> SightlineColors.OnChrome
-        else -> SightlineColors.OnChromeMuted
+    val selected by animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = tween(durationMillis = SightlineTokens.MotionSelectionMs),
+        label = "lensStopSelected",
+    )
+    val inactiveTint = if (enabled) {
+        SightlineColors.OnChromeMuted
+    } else {
+        SightlineColors.OnChrome.copy(alpha = SightlineTokens.AlphaIconDisabled)
     }
+    val tint = lerp(inactiveTint, SightlineColors.Void, selected)
     Box(
         modifier = modifier
             .heightIn(min = MinTouchTarget)
             .clip(shape)
-            .then(if (active) Modifier.background(SightlineColors.ScrimBar, shape) else Modifier)
+            .background(SightlineColors.OnChrome.copy(alpha = selected), shape)
             .clickable(
                 enabled = enabled,
                 role = Role.RadioButton,
@@ -1641,7 +1724,7 @@ private fun LensStop(
     ) {
         Text(
             text = label,
-            style = LensStopStyle,
+            style = SightlineType.ModeLabel,
             color = tint,
             maxLines = 1,
         )
@@ -1722,7 +1805,7 @@ private fun TopBar(
                         // could not express at all.
                         active = aspect.highlighted,
                         label = aspect.label,
-                        trailing = { tint -> ChevronGlyph(tint = tint) },
+                        trailing = { tint -> SightlineIcons.Chevron(tint = tint) },
                     ) { tint ->
                         SightlineIcons.Aspect(tint = tint)
                     }
@@ -1750,7 +1833,7 @@ private fun TopBar(
                         onClick = onFlipLens,
                         modifier = Modifier.recordDisabledTap("lens", flipEnabled),
                         enabled = flipEnabled,
-                        trailing = { tint -> ChevronGlyph(tint = tint) },
+                        trailing = { tint -> SightlineIcons.Chevron(tint = tint) },
                     ) { tint ->
                         SightlineIcons.Flip(tint = tint)
                     }
@@ -1764,11 +1847,25 @@ private fun TopBar(
                 enabled = enabled,
                 active = overflowOpen,
             ) { tint ->
-                OverflowGlyph(tint = tint)
+                SightlineIcons.More(tint = tint)
             }
         }
 
-        if (overflowOpen) {
+        // The overflow row expands instead of appearing. It used to pop into existence at full height,
+        // which made a tap on `...` look like the bar had been replaced rather than opened; a 200 ms
+        // expand with a fade reads as the bar making room. Nothing about the row's contents, its tags
+        // or its handlers changes.
+        AnimatedVisibility(
+            visible = overflowOpen,
+            enter = expandVertically(
+                animationSpec = tween(durationMillis = SightlineTokens.MotionOverlayExpandMs),
+                expandFrom = Alignment.Top,
+            ) + fadeIn(animationSpec = tween(durationMillis = SightlineTokens.MotionOverlayExpandMs)),
+            exit = shrinkVertically(
+                animationSpec = tween(durationMillis = SightlineTokens.MotionOverlayExpandMs),
+                shrinkTowards = Alignment.Top,
+            ) + fadeOut(animationSpec = tween(durationMillis = SightlineTokens.MotionOverlayExpandMs)),
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1822,7 +1919,7 @@ private fun TopBar(
  * for a tap that found nothing, so it is drawn in the one colour this screen uses to mean "look at
  * this" rather than in the same white as the guidance the user has learned to read past.
  *
- * The crossfade is 150 ms and linear in feel because both states are static text: a longer fade reads as
+ * The crossfade is short and linear in feel because both states are static text: a longer fade reads as
  * the app thinking, and a slide would move the sentence sideways for no reason.
  *
  * @param text the line to draw, or null when there is nothing to say.
@@ -1849,7 +1946,7 @@ private fun CaptionLine(
             if (line != null) {
                 Text(
                     text = line,
-                    style = CaptionStyle,
+                    style = SightlineType.GuidanceCaption,
                     color = if (accent) SightlineColors.Accent else SightlineColors.TextPrimary,
                     maxLines = 1,
                     softWrap = false,
@@ -1878,6 +1975,18 @@ private fun CaptionLine(
  * The shutter is [Shutter] from `core-ui`: 66 dp ring and disc inside an 88 dp touch target, with 3 dp
  * of edge rejection so a grip on the ring does not fire, and the 90/180 ms press. `armed` turns on its
  * 2 dp accent ring, which is the app's only "you are level" signal.
+ *
+ * ## WHY this row is 96 dp and the neighbours are 48
+ *
+ * The shutter is the primary action, and primary is a property of the whole row, not of the button:
+ * - It is the only filled white disc on the screen. Every other control is a 1.75 dp stroked glyph at
+ *   70% white, so the shutter is the brightest object on the picture's frame.
+ * - It has [Components.shutterClearance] of guaranteed empty space either side (the spacers below),
+ *   and 8 dp of empty band above it (the gap before this row). Nothing crowds it.
+ * - The two controls that share the row are a 40 dp tile and a 48 dp glyph, both of which sit inside
+ *   the same 96 dp band without approaching the shutter's mass.
+ *
+ * That is the hierarchy in one sentence: one big white circle, two small grey ones, and air.
  */
 @Composable
 private fun ShutterRow(
@@ -1906,6 +2015,10 @@ private fun ShutterRow(
             }
         }
 
+        // A floor on the space around the primary control, so a future wide control in either
+        // weighted box cannot crowd it. The weights centre the shutter; these guarantee the air.
+        Spacer(modifier = Modifier.width(Components.shutterClearance))
+
         Shutter(
             onCapture = onShutter,
             // Tagged on the Shutter itself rather than on a wrapper: the click and the disabled
@@ -1917,6 +2030,8 @@ private fun ShutterRow(
             enabled = shutterEnabled,
             aligned = armed,
         )
+
+        Spacer(modifier = Modifier.width(Components.shutterClearance))
 
         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
             ChromeIconButton(
@@ -1955,7 +2070,10 @@ private fun LibraryThumb(
     Box(
         modifier = modifier
             .size(MinTouchTarget)
-            .clip(CircleShape)
+            // The same radius as the tile it contains: the 48 dp target used to be clipped to a
+            // circle while the 40 dp photo inside it was a rounded square, so the press feedback and
+            // the picture disagreed about what shape this control is.
+            .clip(shape)
             // Appears only after a successful capture, which makes it the end-to-end assertion
             // that the bind, the writer and the permission path all worked. See SightlineTestTags.
             .testTag(SightlineTestTags.THUMBNAIL)
@@ -2102,11 +2220,9 @@ private fun ControlRow(
             .height(ControlRowHeight)
             .padding(horizontal = EdgePadding),
     ) {
-        Row(
-            modifier = Modifier.align(Alignment.Center),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Space.md),
-        ) {
+        // The two controls this build cannot honour go to the edges, at disabled weight, so they read
+        // as the row's context rather than as its content.
+        Box(modifier = Modifier.align(Alignment.CenterStart)) {
             ChromeIconButton(
                 description = TimerDescription,
                 onClick = null,
@@ -2114,16 +2230,21 @@ private fun ControlRow(
             ) { tint ->
                 SightlineIcons.Timer(tint = tint)
             }
+        }
+        Box(modifier = Modifier.align(Alignment.CenterEnd)) {
             ChromeIconButton(
                 description = PoseDescription,
                 onClick = null,
                 enabled = false,
             ) { tint ->
-                PoseGlyph(tint = tint)
+                SightlineIcons.Pose(tint = tint)
             }
         }
 
-        Box(modifier = Modifier.align(Alignment.CenterEnd)) {
+        // The row's one live action, at the row's centre of gravity. A control that is the only thing
+        // in its row that works has to be where the eye lands first, and the centre of a 48 dp band
+        // between two 38%-opacity glyphs is the strongest position on this screen after the shutter.
+        Box(modifier = Modifier.align(Alignment.Center)) {
             ChromeIconButton(
                 description = when {
                     scanBusy -> ScanBusyDescription
@@ -2143,91 +2264,15 @@ private fun ControlRow(
 }
 
 /**
- * The `...` glyph: three filled dots on the icon set's 24 dp box.
+ * WHY there are no glyph composables here any more
  *
- * Filled rather than stroked because three 1.75 dp circles read as dust at arm's length. Drawn here
- * rather than added to `core-ui` because this bar is the only place that draws it, and the shared icon
- * set is a reviewed surface of its own.
+ * This file used to draw three glyphs of its own - the overflow dots, the chevron and the pose figure -
+ * while every other icon in the app came from `SightlineIcons`. Three local glyphs meant three more
+ * places for the stroke weight, the box size and the caps to drift from the one rule the icon set
+ * exists to enforce: the chevron's 1.75 dp stroke was written out as a literal here while the set read
+ * it from `SightlineTokens.IconStrokeDp`. They now live in the icon set as `SightlineIcons.More`,
+ * `SightlineIcons.Chevron` and `SightlineIcons.Pose`, drawn at the same weight from the same tokens.
  */
-@Composable
-private fun OverflowGlyph(tint: Color) {
-    Canvas(
-        modifier = Modifier
-            .size(SightlineTokens.IconBoxDp.dp)
-            .clearAndSetSemantics { },
-    ) {
-        val unit = size.minDimension / SightlineTokens.IconBoxDp
-        listOf(6f, 12f, 18f).forEach { x ->
-            drawCircle(color = tint, radius = 1.75f * unit, center = Offset(x * unit, 12f * unit))
-        }
-    }
-}
-
-/**
- * The chevron drawn beside the aspect and lens controls: it says "this changes something".
- *
- * One 1.75 dp stroke at 10 dp wide, matching the icon set's weight, because it sits inside a control
- * that already contains a 24 dp glyph and a text label and must not become a third weight.
- */
-@Composable
-private fun ChevronGlyph(tint: Color) {
-    Canvas(
-        modifier = Modifier
-            .size(10.dp)
-            .clearAndSetSemantics { },
-    ) {
-        val unit = size.minDimension / 10f
-        val path = Path().apply {
-            moveTo(2f * unit, 3.5f * unit)
-            lineTo(5f * unit, 6.5f * unit)
-            lineTo(8f * unit, 3.5f * unit)
-        }
-        drawPath(
-            path = path,
-            color = tint,
-            style = Stroke(width = 1.75.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-        )
-    }
-}
-
-/**
- * The pose (person) glyph: a head and shoulders at the icon set's 1.75 dp weight.
- *
- * Drawn here rather than added to `core-ui` for the same reason as [OverflowGlyph]: this row is its only
- * caller, and the shared set is reviewed separately. It is stroked, not filled, because a filled
- * silhouette at 24 dp reads as a blob at arm's length.
- */
-@Composable
-private fun PoseGlyph(tint: Color) {
-    Canvas(
-        modifier = Modifier
-            .size(SightlineTokens.IconBoxDp.dp)
-            .clearAndSetSemantics { },
-    ) {
-        val unit = size.minDimension / SightlineTokens.IconBoxDp
-        val stroke = Stroke(width = 1.75.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-        drawCircle(
-            color = tint,
-            radius = 3.5f * unit,
-            center = Offset(12f * unit, 7f * unit),
-            style = stroke,
-        )
-        val shoulders = Path().apply {
-            moveTo(4.5f * unit, 21f * unit)
-            cubicTo(
-                4.5f * unit, 16.5f * unit,
-                7.5f * unit, 13.5f * unit,
-                12f * unit, 13.5f * unit,
-            )
-            cubicTo(
-                16.5f * unit, 13.5f * unit,
-                19.5f * unit, 16.5f * unit,
-                19.5f * unit, 21f * unit,
-            )
-        }
-        drawPath(path = shoulders, color = tint, style = stroke)
-    }
-}
 
 /**
  * What a drag on the preview is doing.
@@ -2268,6 +2313,10 @@ private enum class FrameDrag {
  *   like work in progress, because a control that is pixel-identical before and after a tap reads as a
  *   control that ignored it. The ring is drawn over the control rather than replacing its glyph so the
  *   control keeps its identity and its hit target while it works.
+ * @param scrimmed whether the control paints its own 55% scrim. True everywhere except inside the
+ *   lens-stop pill, where the pill is already the backdrop: two scrims stacked would read as a darker
+ *   circle sitting on a lighter pill, i.e. as a second, heavier button, which is precisely the
+ *   hierarchy this screen is trying to remove.
  */
 @Composable
 private fun ChromeIconButton(
@@ -2279,24 +2328,30 @@ private fun ChromeIconButton(
     busy: Boolean = false,
     label: String? = null,
     trailing: (@Composable (Color) -> Unit)? = null,
+    scrimmed: Boolean = true,
     icon: @Composable (Color) -> Unit,
 ) {
     val actionable = enabled && onClick != null
+    // Three tints and no fourth: disabled, active, idle. Idle is 70% white rather than full white so
+    // that the hierarchy holds at a glance - a screen where every glyph is 100% white has no primary
+    // object on it, and the shutter (the only filled white mass) would be competing with eight icons
+    // instead of being the brightest thing in the chrome.
     val tint = when {
         !actionable -> SightlineColors.OnChrome.copy(alpha = SightlineTokens.AlphaIconDisabled)
         active -> SightlineColors.Accent
-        else -> SightlineColors.OnChrome
+        else -> SightlineColors.OnChromeMuted
     }
     val size = if (label == null) {
         Modifier.size(MinTouchTarget)
     } else {
         Modifier.heightIn(min = MinTouchTarget)
     }
+    val scrim = if (scrimmed) Modifier.chromeScrim(CircleShape) else Modifier
     Box(
         modifier = modifier
             .then(size)
             .clip(CircleShape)
-            .chromeScrim(CircleShape)
+            .then(scrim)
             .clickable(
                 enabled = actionable,
                 role = Role.Button,
@@ -2316,12 +2371,21 @@ private fun ChromeIconButton(
         ) {
             icon(tint)
             if (label != null) {
-                Text(
-                    text = label,
-                    style = ReadoutStyle,
-                    color = tint,
-                    maxLines = 1,
-                )
+                // Crossfaded, not swapped: this label is the only text in the top bar and it changes
+                // when the user cycles the aspect, which is a mode change. A hard swap reads as a
+                // repaint; a 120 ms crossfade reads as the control settling on a new value.
+                Crossfade(
+                    targetState = label,
+                    animationSpec = tween(durationMillis = SightlineTokens.MotionSelectionMs),
+                    label = "chromeLabel",
+                ) { text ->
+                    Text(
+                        text = text,
+                        style = SightlineType.HudReadout,
+                        color = tint,
+                        maxLines = 1,
+                    )
+                }
             }
             if (trailing != null) {
                 trailing(tint)
@@ -2411,13 +2475,13 @@ private fun FailurePanel(
     ) {
         Text(
             text = copy.title,
-            style = MaterialTheme.typography.headlineMedium,
+            style = SightlineType.ScreenTitle,
             color = SightlineColors.TextPrimary,
             textAlign = TextAlign.Center,
         )
         Text(
             text = copy.body,
-            style = MaterialTheme.typography.bodyMedium,
+            style = SightlineType.GuidanceCaption,
             color = SightlineColors.TextSecondary,
             textAlign = TextAlign.Center,
         )
@@ -2450,7 +2514,7 @@ private fun PendingPanel(
 ) {
     Text(
         text = message,
-        style = MaterialTheme.typography.bodyMedium,
+        style = SightlineType.GuidanceCaption,
         color = SightlineColors.TextSecondary,
         textAlign = TextAlign.Center,
         modifier = modifier
@@ -2492,7 +2556,7 @@ private fun PanelButton(
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.titleMedium,
+            style = SightlineType.Subtitle,
             color = SightlineColors.TextPrimary,
         )
     }

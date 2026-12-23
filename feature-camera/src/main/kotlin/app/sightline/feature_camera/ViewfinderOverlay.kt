@@ -33,10 +33,13 @@ import androidx.compose.ui.unit.dp
 import app.sightline.core_ui.components.drawGuideLine
 import app.sightline.core_ui.components.drawGuideRoundRect
 import app.sightline.core_ui.theme.SightlineColors
+import app.sightline.core_ui.theme.SightlineTokens
 import app.sightline.feature_camera.frame.FrameCornerRadiusDp
 import app.sightline.feature_camera.frame.FrameHandleDiameterDp
 import app.sightline.feature_camera.frame.FrameRect
 import app.sightline.feature_camera.frame.FrameStrokeDp
+import app.sightline.feature_camera.frame.drawnFrame
+import app.sightline.feature_camera.frame.drawnFrameAlpha
 import app.sightline.feature_camera.frame.handleCentre
 import app.sightline.feature_camera.frame.horizonLine
 import kotlin.math.abs
@@ -60,14 +63,14 @@ private val LevelCentreMarkWidth = 2.dp
 private val LevelCentreMarkHeight = 10.dp
 
 /** The frame appears with a 240 ms scale-and-fade, per the spec's motion table. */
-private const val FrameAppearMs = 240
+private const val FrameAppearMs = SightlineTokens.MotionFrameAppearMs
 
 /** Alignment pulls the frame in by 4 dp, over 160 ms, per the spec's motion table. */
-private val FrameArmedInset = 4.dp
-private const val FrameArmedMs = 160
+private val FrameArmedInset = SightlineTokens.FrameArmedInsetDp.dp
+private const val FrameArmedMs = SightlineTokens.MotionFrameArmedMs
 
 /** The frame arrives at 1.06x and settles at 1.00x: it drops into place, never springs. */
-private const val FrameStartScale = 1.06f
+private const val FrameStartScale = SightlineTokens.FrameStartScale
 
 /** The spec's emphasized.decelerate: fast in, slow out, no overshoot. */
 private val EmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
@@ -180,6 +183,7 @@ private fun GuidanceFrame(
             rect = rect,
             appear = appear.value,
             insetPx = inset.toPx(),
+            startScale = FrameStartScale,
         )
     }
 }
@@ -199,35 +203,25 @@ private fun GuidanceFrame(
  *
  * @param appear 0..1, used for both the fade and the 1.06 -> 1.00 settle.
  * @param insetPx how far the frame is drawn inwards, before the clamp that keeps the box alive.
+ * @param startScale the scale the frame starts at before settling at 1.00.
  */
 private fun DrawScope.drawGuidanceFrame(
     rect: FrameRect,
     appear: Float,
     insetPx: Float,
+    startScale: Float,
 ) {
-    if (rect.width <= 0f || rect.height <= 0f) return
+    // All of the geometry - the clamp on the alignment inset, the scale about the frame's own centre,
+    // and the case where there is nothing drawable left - lives in `drawnFrame`, where it is compiled
+    // and tested. This function only paints what it returns.
+    val drawn = drawnFrame(
+        rect = rect,
+        appear = appear,
+        insetPx = insetPx,
+        startScale = startScale,
+    ) ?: return
 
-    val maxInset = minOf(rect.width / 4f, rect.height / 4f)
-    val inset = insetPx.coerceIn(0f, maxInset)
-
-    val left = rect.left + inset
-    val top = rect.top + inset
-    val right = rect.right - inset
-    val bottom = rect.bottom - inset
-    if (right <= left || bottom <= top) return
-
-    val scale = FrameStartScale - (FrameStartScale - 1f) * appear
-    fun x(value: Float): Float = rect.centreX + (value - rect.centreX) * scale
-    fun y(value: Float): Float = rect.centreY + (value - rect.centreY) * scale
-
-    val drawn = FrameRect(
-        left = x(left),
-        top = y(top),
-        right = x(right),
-        bottom = y(bottom),
-    )
-
-    val core = SightlineColors.Accent.copy(alpha = SightlineColors.Accent.alpha * appear)
+    val core = SightlineColors.Accent.copy(alpha = drawnFrameAlpha(appear, SightlineColors.Accent.alpha))
     val strokePx = FrameStrokeDp.dp.toPx()
     val radiusPx = FrameCornerRadiusDp.dp.toPx()
     val handleRadiusPx = (FrameHandleDiameterDp / 2f).dp.toPx()
