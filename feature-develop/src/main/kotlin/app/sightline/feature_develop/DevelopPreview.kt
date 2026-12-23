@@ -62,6 +62,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
+/** Where the shader sources live inside the APK. */
+private const val SHADER_ASSET_DIRECTORY: String = "shaders"
+
 private const val TAG = "DevelopPreview"
 
 /** What TalkBack says about the photograph while the edits are being rendered. */
