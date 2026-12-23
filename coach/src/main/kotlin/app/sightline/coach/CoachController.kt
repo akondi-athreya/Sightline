@@ -8,9 +8,6 @@ import app.sightline.coach.guidance.GuidanceState
 import app.sightline.coach.guidance.GuidanceVerb
 import app.sightline.coach.guidance.NormRect
 import app.sightline.coach.score.FrameScorer
-import app.sightline.coach.score.findAestheticFrame
-import app.sightline.coach.score.AestheticResult
-import app.sightline.coach.score.AestheticFinder
 import app.sightline.coach.score.NormRect as ScoreNormRect
 import app.sightline.coach.score.SceneFeatures
 import app.sightline.coach.track.TargetTracker
@@ -586,16 +583,11 @@ class CoachController(
         if (mode == CoachMode.CAPTURING) return null
 
         val features = scoreableScene() ?: return null
-        // AestheticFinder supersedes FrameScorer: it guarantees a real photographic
-        // rectangle that never spans two opposite edges, and it answers "nothing worth
-        // framing" explicitly instead of returning a strip. FrameScorer stays for the
-        // tests that pin its own contract; this is the live path.
-        val found = findAestheticFrame(features, features.subjectBounds)
-        val best = (found as? AestheticResult.Found)?.best ?: return null
-        // The finder's rect is the one score-owned box in this class; it is
+        val scored = FrameScorer.best(features) ?: return null
+        // The scorer's rect is the one score-owned box in this class; it is
         // converted to the guidance-owned rect here, at the boundary, and every
         // line after this one is in guidance space.
-        val crop = scoreToGuidance(best.rect)
+        val crop = scoreToGuidance(scored.winnerCrop)
         if (!crop.isValid()) return null
 
         val screen = mapToScreen(crop) ?: return null
