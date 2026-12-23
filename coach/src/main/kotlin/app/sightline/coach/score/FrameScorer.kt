@@ -223,13 +223,34 @@ object FrameScorer {
      * @return the same candidate with a reachable crop, or null when it cannot be made one.
      */
     fun reachable(scene: SceneFeatures, candidate: Candidate): Candidate? {
+        // Rule 1, the frame's shape: a rectangle of the aspect it declares, inset from the
+        // preview edges so it touches no two opposite edges. Checked before and after the
+        // slide, so a band can neither be let through nor be produced by moving a good crop.
+        if (!isProperFrame(scene, candidate)) return null
         val subject = scene.usableSubject ?: return candidate
         val crop = candidate.crop
         if (containsPoint(crop, subject.cx, subject.cy)) return candidate
         val slid = crop.slidOver(subject.cx, subject.cy) ?: return null
-        if (!CandidateGenerator.accepts(slid)) return null
+        if (!isProperFrame(scene, candidate.copy(crop = slid))) return null
         return candidate.copy(crop = slid)
     }
+
+    /**
+     * True when [candidate] is a proper frame for [scene]: a declared aspect, inset from the
+     * frame's edges. Rule 1 of the two rules in [reachable].
+     *
+     * WHY this is a separate, public predicate rather than an inline size check: the shape rule
+     * and the reachability rule answer different questions - "is this a photograph's framing"
+     * versus "can the subject be in it" - and the product needs to be able to say no to each
+     * independently. A frame that fails the shape rule is not a frame at any size; a frame that
+     * fails reachability is a real frame the subject happens not to be in. Both end in null, for
+     * different and separately testable reasons.
+     *
+     * @param scene the framed scene, i.e. the output of [framedScene].
+     * @param candidate the crop to judge.
+     */
+    fun isProperFrame(scene: SceneFeatures, candidate: Candidate): Boolean =
+        CandidateGenerator.isProperFrame(candidate.crop, candidate.aspect, scene.safeFrameAspect)
 
     /**
      * True when ([x], [y]) lies inside [crop], within [CONTAINMENT_TOLERANCE].

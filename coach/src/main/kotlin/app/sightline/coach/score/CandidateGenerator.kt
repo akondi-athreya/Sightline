@@ -87,6 +87,57 @@ object CandidateGenerator {
      */
     const val MIN_AREA_FRACTION = 0.18f
 
+    /**
+     * How much of each axis a frame must leave unused, on each side, before it counts as a
+     * frame rather than a band.
+     *
+     * WHY a margin exists at all, and why 6%: the size of a recommended frame is the analysis's
+     * output, and the thing the user is asked to do with it is aim - put the frame in the middle
+     * of the viewfinder and the subject in the frame. A crop that reaches both opposite edges
+     * of the preview in either axis is not a frame at all: it is a band, it has no centre worth
+     * aiming at, and the pan it implies is the whole viewfinder sliding rather than a picture
+     * being composed. That is the 0.9.6 defect (see `FrameShapeTest`), and it is a property of
+     * the crop's SHAPE, not of its score, so no composition term can catch it.
+     *
+     * 6% per side is 12% of the axis: on a 1080x1440 preview that is 65 px of clearance at the
+     * narrowest, about the width of the frame's own corner radius, which is the point at which
+     * a crop stops reading as "the whole picture" and starts reading as "a picture inside the
+     * picture". It is also the smallest margin that survives the guidance solver's own 7% dead
+     * band: a frame inset by 6% per side can still be panned to the centre of the viewfinder
+     * and be *told* it has arrived.
+     *
+     * ## How the margin is enforced
+     *
+     * As a SPAN cap, not as a per-edge inset: a candidate's width and height may each be at
+     * most [MAX_SPAN], so at least [EDGE_MARGIN] of the axis is left outside the frame at each
+     * end and the crop cannot reach two opposite edges from any position. A per-edge inset
+     * would be the wrong rule, because a subject that itself hugs the preview edge (the classic
+     * bad starting frame - see `FrameScorerTest.edgeHuggingSubjectIsNotLeftTouchingTheFrameEdge`)
+     * can only be contained by a frame that follows it to that edge, and cutting the subject to
+     * buy margin trades a band for a worse defect. The span cap keeps the frame off both
+     * opposite edges while letting it follow the subject along the axis the subject is on.
+     */
+    const val EDGE_MARGIN = 0.06f
+
+    /**
+     * Largest share of one axis a frame may span: `1 - 2 * EDGE_MARGIN`.
+     *
+     * The generator never produces a crop wider or taller than this, so no candidate can touch
+     * two opposite edges of the frame, and [accepts] rejects any rect that does - including one
+     * slid into place later by the scorer.
+     */
+    const val MAX_SPAN: Float = 1f - 2f * EDGE_MARGIN
+
+    /**
+     * How far a crop's achieved aspect may sit from its declared one, as a fraction.
+     *
+     * WHY 1%: the four shipped aspects are 1.6% to 78% apart from each other, so a 1% band
+     * cannot make one aspect look like another; it only absorbs the float error of computing a
+     * width, a height and a clamp from the same normalised aspect. A crop that is outside 1% of
+     * every declared aspect is not a frame the product ships, whatever it scores.
+     */
+    const val ASPECT_TOLERANCE = 0.01f
+
     /** Two rects closer than this on every edge are the same photograph. */
     private const val DUPLICATE_TOLERANCE = 1e-3f
 
@@ -125,6 +176,7 @@ object CandidateGenerator {
                     CropStrategy.MAXIMAL -> placedAt(na, 0.5f, 0.5f)
                 } ?: continue
                 if (!accepts(crop)) continue
+                if (!isProperFrame(crop, aspect, frameAspect)) continue
                 if (forThisAspect.any { sameCrop(it, crop) }) continue
                 forThisAspect.add(crop)
                 out.add(Candidate(crop, aspect, strategy, out.size))
@@ -144,30 +196,99 @@ object CandidateGenerator {
         return aspect.ratio / frameAspect
     }
 
-    /** True when the crop is inside the frame and large enough to be worth offering. */
+    /**
+     * True when the crop is inside the frame, large enough to be worth offering, and shaped
+     * like a frame rather than a band.
+     *
+     * The shape test is [MAX_SPAN]: a crop spanning more than `1 - 2 * EDGE_MARGIN` of either
+     * axis touches (or nearly touches) two opposite edges of the preview, which is the band the
+     * 0.9.6 trace shipped. Because it is enforced here, on the single gate every candidate and
+     * every slid candidate passes through, there is no route into the scorer - or out of it -
+     * that can produce one.
+     */
     fun accepts(crop: NormRect): Boolean {
         if (!crop.isValid()) return false
         if (crop.width < MIN_SIDE || crop.height < MIN_SIDE) return false
+        if (!leavesEdgeMargin(crop)) return false
         return crop.area >= MIN_AREA_FRACTION
     }
 
     /**
-     * The largest crop of normalised aspect [na] whose centre is as close as possible to
-     * ([cx], [cy]).
+     * True when [crop] leaves [EDGE_MARGIN] unused at each end of both axes.
      *
-     * The crop is always the largest that fits the frame - the generator never zooms in to
+     * The literal statement of the product rule, and the reason it is a SPAN test rather than a
+     * "does this rect touch both edges" test: a rect of span `1 - 2 * EDGE_MARGIN` cannot reach
+     * both opposite edges from any position, so the rule holds for every placement the scorer
+     * can slide a crop into, not only the one the generator chose. Stated the other way round -
+     * "a frame may not touch two opposite edges" - the same test would let a crop sit flush
+     * against one edge, and a frame flush against the top of the preview has no headroom above
+     * the subject, which is the same compositional failure one edge earlier.
+     */
+    fun leavesEdgeMargin(crop: NormRect): Boolean =
+        crop.width <= MAX_SPAN + NormRect.EDGE_TOLERANCE &&
+            crop.height <= MAX_SPAN + NormRect.EDGE_TOLERANCE
+
+    /**
+     * True when [crop] is a proper frame: an accepted crop whose achieved pixel aspect matches
+     * [aspect] within [ASPECT_TOLERANCE].
+     *
+     * This is the whole shape contract in one call, so the generator ("did I build what I
+     * meant") and the scorer ("is this still a frame after I slid it") judge a crop by exactly
+     * the same rule. The achieved aspect is measured from the rect's own normalised width and
+     * height against [frameAspect], never from the aspect that was requested - a crop is
+     * whatever its corners say it is.
+     *
+     * @param crop the rect to judge.
+     * @param aspect the aspect the crop claims to be.
+     * @param frameAspect the preview's width / height.
+     */
+    fun isProperFrame(crop: NormRect, aspect: CropAspect, frameAspect: Float): Boolean {
+        if (!accepts(crop)) return false
+        val na = normalisedAspectFor(aspect, frameAspect)
+        if (na <= 0f || !na.isFinite()) return false
+        val achieved = crop.width / crop.height
+        if (!achieved.isFinite() || achieved <= 0f) return false
+        return abs(achieved - na) <= na * ASPECT_TOLERANCE
+    }
+
+    /**
+     * The largest crop of normalised aspect [na] whose centre is as close as possible to
+     * ([cx], [cy]), sized under the [MAX_SPAN] cap and kept inside the frame.
+     *
+     * The crop is always the largest that fits under the cap - the generator never zooms in to
      * chase a centre, because a smaller crop is a worse photograph for every other term. When
-     * the requested centre is too close to an edge to be reachable, the crop slides back
-     * inside the frame instead, which keeps the subject as centred as the frame allows.
+     * the requested centre is too close to an edge to be reachable, the crop slides back inside
+     * the frame instead, which keeps the subject as centred as the frame allows. It may end up
+     * flush with one edge (see [EDGE_MARGIN] for why that is allowed and not a band), never with
+     * two opposite ones, because the cap makes the span strictly less than the frame.
+     *
+     * WHY the size is capped at [MAX_SPAN] in BOTH axes and not at the frame: the old version
+     * capped the width at the frame and derived the height from it, so on a landscape preview
+     * every portrait aspect came out exactly `1.0` tall - a full-height band, at the frame's top
+     * edge, with `top` clamped to 0 by the placement below. That is the traced defect
+     * (`rect=0.13,0.00,0.88,1.00`). Capping the span in both axes is what makes the crop a
+     * rectangle of its declared aspect that reaches no two opposite edges.
      */
     private fun placedAt(na: Float, cx: Float, cy: Float): NormRect? {
-        val maxWidth = if (na <= 1f) na else 1f
-        val maxHeight = if (na <= 1f) 1f else 1f / na
-        if (maxWidth <= MIN_SIDE || maxHeight <= MIN_SIDE) return null
-        val left = clamp(cx - maxWidth * 0.5f, 0f, 1f - maxWidth)
-        val top = clamp(cy - maxHeight * 0.5f, 0f, 1f - maxHeight)
-        return NormRect(left, top, left + maxWidth, top + maxHeight)
+        val width = largestSpanningWidth(na)
+        if (width <= MIN_SIDE) return null
+        val height = width / na
+        if (height <= MIN_SIDE) return null
+        val left = clamp(cx - width * 0.5f, 0f, 1f - width)
+        val top = clamp(cy - height * 0.5f, 0f, 1f - height)
+        return NormRect(left, top, left + width, top + height)
     }
+
+    /**
+     * Widest normalised width a crop of aspect [na] may take while staying inside
+     * [MAX_SPAN] on both axes.
+     *
+     * `h = w / na` must also be at most [MAX_SPAN], so `w <= MAX_SPAN * na`; and `w` itself
+     * must be at most [MAX_SPAN]. One axis is always the binding one, which is exactly what
+     * makes the result a proper rectangle instead of a strip.
+     */
+    private fun largestSpanningWidth(na: Float): Float =
+        min(MAX_SPAN, MAX_SPAN * na)
 
     /**
      * The largest crop of normalised aspect [na] that places the point ([sx], [sy]) exactly on
@@ -184,6 +305,10 @@ object CandidateGenerator {
      * the crop's centre must be at `sx + w * (0.5 - ix)`; requiring that centre to be at least
      * `w / 2` from both frame edges reduces to `w <= sx / ix` and `w <= (1 - sx) / (1 - ix)`.
      * The same pair applies to the vertical axis, and `h = w / na` ties them together.
+     *
+     * The crop is then capped at [MAX_SPAN] like every other candidate, so a thirds crop can no
+     * more span the frame than a centred one can. The subject stays exactly on the intersection
+     * (the position is never clamped away from it); what the cap removes is size, not the claim.
      */
     private fun thirdsCrop(na: Float, sx: Float, sy: Float): NormRect? {
         if (!sx.isFinite() || !sy.isFinite()) return null
@@ -197,8 +322,7 @@ object CandidateGenerator {
                 { entry -> entry.index }
             )
         )
-        val maxWidth = if (na <= 1f) na else 1f
-        val maxHeight = if (na <= 1f) 1f else 1f / na
+        val maxWidth = largestSpanningWidth(na)
         for (entry in order) {
             val ix = entry.value.first
             val iy = entry.value.second
@@ -208,7 +332,7 @@ object CandidateGenerator {
             val width = min(widthByX, min(maxWidth, heightByY * na))
             if (width <= MIN_SIDE) continue
             val height = width / na
-            if (height > maxHeight + 1e-4f) continue
+            if (height > MAX_SPAN + NormRect.EDGE_TOLERANCE) continue
             val left = clamp(sx - ix * width, 0f, 1f - width)
             val top = clamp(sy - iy * height, 0f, 1f - height)
             val crop = NormRect(left, top, left + width, top + height)
