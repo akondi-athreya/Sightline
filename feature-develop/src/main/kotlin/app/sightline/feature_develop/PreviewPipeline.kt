@@ -24,6 +24,8 @@ import app.sightline.edit.recipe.TextureEffect
 import app.sightline.edit.recipe.VignetteEffect
 import app.sightline.feature_develop.gl.PassUniforms
 import app.sightline.feature_develop.gl.RecipeUniforms
+import app.sightline.feature_develop.panels.EffectAmount
+import app.sightline.render.graph.StandardPipeline
 import app.sightline.render.graph.UniformValue
 import java.util.Locale
 
@@ -516,6 +518,213 @@ object PreviewPipeline {
         }
         return clampPreviewScale(previewHeight.toFloat() / sourceHeight.toFloat())
     }
+
+    /**
+     * The geometry a set of preview uniforms was computed for.
+     *
+     * WHY THIS IS A VALUE AND NOT TWO ARGUMENTS passed around separately: the defect this type exists
+     * to fix was exactly a pair of numbers that were read from "whatever source exists right now",
+     * which before the first source arrives is nothing - so the uniforms were mapped for a 1x1 image at
+     * scale 1.0 and every pixel-denominated effect (grain cell size, halation and glow radii, smear
+     * length) was computed for a picture that does not exist. A value that can only be built from real
+     * dimensions cannot be built from nothing, and [UniformApplication] refuses to hold uniforms that
+     * were mapped without one.
+     *
+     * @param previewWidth the width of the bitmap the host actually uploaded, in pixels.
+     * @param previewHeight its height. This is the size of every render target the graph allocates.
+     * @param sourceWidth the width of the photograph the preview was decoded from.
+     * @param sourceHeight its height. See [previewScaleFor] for why the height ratio is the scale.
+     */
+    data class PreviewGeometry(
+        val previewWidth: Int,
+        val previewHeight: Int,
+        val sourceWidth: Int,
+        val sourceHeight: Int,
+    ) {
+
+        /** Preview height as a fraction of the source height. See [RecipeUniforms] on pixel units. */
+        val scale: Float = previewScaleFor(
+            sourceWidth = sourceWidth,
+            sourceHeight = sourceHeight,
+            previewWidth = previewWidth,
+            previewHeight = previewHeight,
+        )
+
+        /** The `uImageSize` this geometry hands every pass that reads one. */
+        val imageSize: UniformValue.Float2 = UniformValue.Float2(
+            previewWidth.toFloat(),
+            previewHeight.toFloat(),
+        )
+
+        /** One line for a trace report: what the uniforms were mapped for, and from what. */
+        fun describe(): String = "preview=" + previewWidth + "x" + previewHeight +
+            " scale=" + String.format(Locale.ROOT, "%.3f", scale) +
+            " source=" + sourceWidth + "x" + sourceHeight
+    }
+
+    /**
+     * The recipe whose uniforms are currently on the shaders, and the geometry they were mapped for.
+     *
+     * ## The ordering defect this class exists to make impossible
+     *
+     * `RenderHost` used to apply the recipe in `startNewContext` - before any source had been
+     * installed - and then skip the write on every later frame because the recipe had not changed.
+     * The uniforms were therefore mapped with `previewScale = 1.0` and `imageSize = (1, 1)` and stayed
+     * that way until the user moved a control: every pixel-denominated effect was computed for a 1x1
+     * image, which is not a subtle difference in grain, it is no grain. And because `submitRecipe`
+     * early-returns on an identical recipe, no caller could force the rewrite.
+     *
+     * The fix is an invalidation, and it belongs where the source arrives: [sourceInstalled] forgets
+     * which recipe is applied, so the next frame re-maps it against the geometry that now exists. The
+     * state lives here, in a file with no GL call and no Android type in it, so the ordering can be
+     * executed by a plain JVM test rather than only observed on a phone.
+     *
+     * Not thread-safe by construction, and deliberately so: exactly one thread owns it, the render
+     * thread, in the same way it owns the programs the uniforms are written into.
+     */
+    class UniformApplication {
+
+        /** The geometry the applied uniforms were mapped for, or null before the first source. */
+        var geometry: PreviewGeometry? = null
+            private set
+
+        /** The recipe currently written into the programs, or null when they hold nothing of ours. */
+        var appliedRecipe: EditRecipe? = null
+            private set
+
+        /**
+         * Records the source the uniforms must be mapped for, and invalidates what is applied.
+         *
+         * WHY INVALIDATION AND NOT A DIRECT RE-APPLY: this is called from the middle of
+         * `installSource`, where the render targets are being resized and the texture uploaded; the
+         * uniforms cannot be written until the graph is ready to draw. Dropping [appliedRecipe] means
+         * the draw that follows this call is the one that writes them, against the geometry just
+         * recorded - one write, in the frame that needs it, in the order the frame actually runs.
+         */
+        fun sourceInstalled(geometry: PreviewGeometry) {
+            this.geometry = geometry
+            appliedRecipe = null
+        }
+
+        /**
+         * Forgets what is applied without forgetting the geometry.
+         *
+         * This is the context-loss path: the programs are new and every uniform in them is zero, so
+         * nothing is applied even though the recipe and the source are both still known. The geometry
+         * survives because the bitmap did - it is heap memory, not a GL object.
+         */
+        fun forget() {
+            appliedRecipe = null
+        }
+
+        /**
+         * The uniforms to write for [recipe], or null when the programs already hold them.
+         *
+         * Returns non-null exactly when something the uniforms depend on has changed: the recipe, or
+         * the geometry ([sourceInstalled] and [forget] both clear [appliedRecipe]). Equality is by
+         * value, so a stream of identical submissions costs nothing, and the returned list is what
+         * the caller writes to the programs in one pass.
+         */
+        fun dueFor(recipe: EditRecipe): List<PassUniforms>? {
+            if (recipe == appliedRecipe) {
+                return null
+            }
+            val active = geometry
+            val uniforms = toUniforms(
+                recipe = recipe,
+                previewScale = active?.scale ?: 1f,
+                imageSize = active?.imageSize ?: RecipeUniforms.NEUTRAL_IMAGE_SIZE,
+            )
+            appliedRecipe = recipe
+            return uniforms
+        }
+    }
+
+    // ------------------------------------------------------- what is on screen, and what it moves ----
+
+    /**
+     * One effect slider the Effects panel still draws, paired with the uniform it moves.
+     *
+     * WHY THE PAIRING LIVES IN THIS FILE: the bug this list answers was a control that moved and
+     * changed no pixel, and the only way to make that impossible to reintroduce is for the panel and
+     * the test to read *the same list*. The panel draws exactly these entries; `PreviewSourceOrderTest`
+     * walks the same entries and asserts that each one moves a uniform its pass declares. A control
+     * that is not here cannot be drawn, and a control that is here cannot be dead.
+     *
+     * The three effects the recipe still models but this list omits - leak, scratches and dust - have
+     * no uniform of their own that reaches a pixel: leak drives the `overlay` pass, which samples an
+     * artwork texture, and scratches and dust have no pass at all ([RecipeUniforms] drops them for
+     * exactly that reason). With nothing filling that texture, their sliders moved and the picture
+     * did not.
+     *
+     * @param label the word shown beside the slider.
+     * @param amount the [EffectAmount] entry that reads and writes the field, so the coalescing key
+     *   and the recipe path stay in one place.
+     * @param passName the pass whose shader reads [uniformName].
+     * @param uniformName the uniform this control moves, as the pass declares it.
+     */
+    enum class EffectControl(
+        val label: String,
+        val amount: EffectAmount,
+        val passName: String,
+        val uniformName: String,
+    ) {
+        /** How much grain is mixed over the image. */
+        GRAIN(
+            "Grain",
+            EffectAmount.GRAIN_AMOUNT,
+            StandardPipeline.NAME_GRAIN,
+            StandardPipeline.UniformNames.AMOUNT,
+        ),
+
+        /** Grain cell size, in image pixels before the preview scale is applied. */
+        GRAIN_SIZE(
+            "Grain size",
+            EffectAmount.GRAIN_SIZE,
+            StandardPipeline.NAME_GRAIN,
+            StandardPipeline.UniformNames.GRAIN_SIZE,
+        ),
+
+        /** Red-orange bloom around highlights. */
+        HALATION(
+            "Halation",
+            EffectAmount.HALATION_AMOUNT,
+            StandardPipeline.NAME_HALATION,
+            StandardPipeline.UniformNames.AMOUNT,
+        ),
+
+        /** Diffused bloom over highlights. */
+        GLOW(
+            "Glow",
+            EffectAmount.GLOW_AMOUNT,
+            StandardPipeline.NAME_GLOW,
+            StandardPipeline.UniformNames.AMOUNT,
+        ),
+
+        /** Corner darkening. */
+        VIGNETTE(
+            "Vignette",
+            EffectAmount.VIGNETTE_AMOUNT,
+            StandardPipeline.NAME_VIGNETTE,
+            StandardPipeline.UniformNames.AMOUNT,
+        ),
+    }
+
+    /**
+     * The passes whose only extra input is a placeholder texture that nothing fills from the recipe.
+     *
+     * WHY THIS IS NAMED AT ALL: `StandardPassFactory` binds an identity curve ramp, an identity LUT
+     * atlas and a transparent overlay so those three passes are well-defined, and a pass with an
+     * identity input renders its own input back. A slider that moves one of their uniforms is
+     * therefore a slider that cannot change a pixel - the failure this screen was reported for - so no
+     * control may be attached to these passes until a real texture is uploaded for them. Naming them
+     * here turns that rule into a test instead of a comment.
+     */
+    val PLACEHOLDER_TEXTURE_PASSES: List<String> = listOf(
+        StandardPipeline.NAME_CURVES,
+        StandardPipeline.NAME_LUT,
+        StandardPipeline.NAME_OVERLAY,
+    )
 
     /**
      * Whether the preview should render through GL rather than show the decoded bitmap.

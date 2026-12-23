@@ -7,10 +7,13 @@ import android.os.Looper
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -45,6 +48,8 @@ import app.sightline.core_ui.theme.Radius
 import app.sightline.core_ui.theme.SightlineColors
 import app.sightline.core_ui.theme.Space
 import app.sightline.edit.recipe.EditRecipe
+import app.sightline.feature_develop.hsl.HslEditor
+import app.sightline.feature_develop.panels.ChangeFactory
 import app.sightline.trace.Trace
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -425,13 +430,10 @@ fun DevelopScreen(
             )
 
             if (controlsEnabled) {
-                SliderPanel(
+                DevelopControls(
                     tool = ui.tool,
                     state = state,
-                    light = ui.recipe.light,
-                    effects = ui.recipe.effects,
-                    look = ui.recipe.look,
-                    frame = ui.recipe.frame,
+                    recipe = ui.recipe,
                     // Every panel writes through this one door, so no panel needs to know that undo,
                     // redo and drag coalescing exist - `apply` already handles all three.
                     onApply = { change -> state.apply(change) },
@@ -504,6 +506,163 @@ private fun ControlsUnavailable(
             maxLines = 2,
         )
     }
+}
+
+/** The range every effect slider spans: these are quantities, so 0 is off and 1 is full. */
+private val EffectAmountRange = 0f..1f
+
+/**
+ * Why the tone curve is not on the Color panel.
+ *
+ * The curve pass samples a 256 x 1 ramp texture, and the pass factory binds an identity ramp because
+ * nothing in this build fills it from the recipe. A curve drawn against an identity ramp renders the
+ * input back, so the editor would be drawing a line that cannot change the photo.
+ */
+private const val CurveUnavailableNote =
+    "Tone curve is off in this build: it reads an identity ramp, so a curve would not change the photo."
+
+/**
+ * Why the light leak, scratches and dust are not on the Effects panel.
+ *
+ * Leak drives the overlay pass, which samples an artwork texture that this build leaves transparent;
+ * scratches and dust have no pass at all. All three would move a number and no pixel.
+ */
+private const val EffectsUnavailableNote =
+    "Light leak, scratches and dust are off in this build: they read artwork nothing fills."
+
+/**
+ * Why the Looks panel holds no controls.
+ *
+ * The LUT pass samples an identity atlas, so a look - and the strength slider beside it - would render
+ * the input back unchanged.
+ */
+private const val LooksUnavailableNote =
+    "Looks are off in this build: the look pass reads an identity table, so a look would not change " +
+        "the photo."
+
+/**
+ * The controls for the selected tool - and only the ones that can change a pixel.
+ *
+ * WHY THIS WRAPPER EXISTS: three of the recipe's controls - the tone curve, the look and the light
+ * leak - moved a uniform that no shader can act on. `StandardPassFactory` binds an identity curve
+ * ramp, an identity LUT atlas and a transparent overlay, because nothing in the app fills those
+ * textures from the recipe yet, so a curve, a look and a leak are by construction sliders that cannot
+ * change a pixel. Wiring them needs a texture upload this module does not own, so they are removed
+ * from the screen rather than left live - a control that moves and changes nothing is the defect this
+ * editor was reported for with exposure, and three more of them is not an improvement.
+ *
+ * The tool strip still offers all five tools, and each one now holds only honest controls: Color
+ * holds the HSL mixer, Effects holds the five effects that reach a real uniform
+ * ([PreviewPipeline.EffectControl]), and Looks says in one line that this build cannot render a look.
+ * Light and Frame are handed unchanged to [SliderPanel], which already draws them.
+ *
+ * @param tool the selected tool.
+ * @param state the develop state holder, which the HSL editor writes through directly.
+ * @param recipe the current recipe. Panels read their values from it and hold no copy.
+ * @param onApply called with a change for every edit a panel makes. Must be `DevelopState.apply`.
+ * @param onGestureStart called once when a drag begins, before the first change.
+ * @param onGestureEnd called once when the drag finishes.
+ * @param modifier applied to the scrolling column.
+ */
+@Composable
+private fun DevelopControls(
+    tool: Tool,
+    state: DevelopState,
+    recipe: EditRecipe,
+    onApply: (RecipeChange) -> Unit,
+    onGestureStart: () -> Unit,
+    onGestureEnd: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    when (tool) {
+        Tool.LIGHT, Tool.FRAME -> SliderPanel(
+            tool = tool,
+            state = state,
+            light = recipe.light,
+            effects = recipe.effects,
+            look = recipe.look,
+            frame = recipe.frame,
+            onApply = onApply,
+            onGestureStart = onGestureStart,
+            onGestureEnd = onGestureEnd,
+            modifier = modifier,
+        )
+
+        Tool.COLOR -> ControlsColumn(modifier = modifier) {
+            PanelHeading(text = "HSL mixer")
+            HslEditor(state = state)
+            Spacer(modifier = Modifier.height(Space.md))
+            UnavailableControlNote(text = CurveUnavailableNote)
+        }
+
+        Tool.EFFECTS -> ControlsColumn(modifier = modifier) {
+            PanelHeading(text = "Film effects")
+            // The list is [PreviewPipeline.EffectControl]: the same entries the test walks to prove
+            // that every slider on screen moves a uniform its shader declares.
+            PreviewPipeline.EffectControl.entries.forEach { control ->
+                PanelSlider(
+                    label = control.label,
+                    value = control.amount.read(recipe.effects),
+                    range = EffectAmountRange,
+                    onValueChange = { value ->
+                        onApply(ChangeFactory.effect(control.amount, value))
+                    },
+                    onGestureStart = onGestureStart,
+                    onGestureEnd = onGestureEnd,
+                )
+            }
+            Spacer(modifier = Modifier.height(Space.md))
+            UnavailableControlNote(text = EffectsUnavailableNote)
+        }
+
+        Tool.LOOKS -> ControlsColumn(modifier = modifier) {
+            PanelHeading(text = "Looks")
+            UnavailableControlNote(text = LooksUnavailableNote)
+        }
+    }
+}
+
+/**
+ * The scrolling container every panel of this screen uses.
+ *
+ * WHY IT IS REPEATED FROM [SliderPanel] RATHER THAN REUSED: the two are the same four modifiers, but
+ * the panel this screen builds must not depend on the one it delegates to, or removing a control from
+ * a delegated panel would mean editing a file that also serves three others.
+ */
+@Composable
+private fun ControlsColumn(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(SightlineColors.Surface)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = Space.lg, vertical = Space.sm),
+        content = content,
+    )
+}
+
+/**
+ * The one line that says why a control is not on screen.
+ *
+ * WHY IT IS SHOWN AT ALL: silently removing a control leaves a user who came looking for it with no
+ * answer, and an answer is cheap. It is a label, not a warning: nothing is broken on this device, the
+ * build simply has no artwork for that pass.
+ */
+@Composable
+private fun UnavailableControlNote(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = SightlineColors.TextSecondary,
+        maxLines = 3,
+        modifier = modifier,
+    )
 }
 
 /**

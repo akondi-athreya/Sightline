@@ -6,13 +6,14 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.util.Log
 import app.sightline.edit.recipe.EditRecipe
+import app.sightline.feature_develop.PreviewPipeline
 import app.sightline.render.graph.FullscreenQuad
 import app.sightline.render.graph.GlError
 import app.sightline.render.graph.GlProgram
 import app.sightline.render.graph.RenderGraph
 import app.sightline.render.graph.RenderTarget
 import app.sightline.render.graph.ShaderPass
-import app.sightline.render.graph.UniformValue
+import app.sightline.trace.Trace
 import java.util.concurrent.atomic.AtomicReference
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
@@ -74,9 +75,10 @@ import javax.microedition.khronos.opengles.GL10
  *  1. Every program is rebuilt from source ([ShaderPassFactory.createPasses]).
  *  2. The source bitmap is re-uploaded into a fresh texture ([installSource]). The bitmap is plain
  *     heap memory and survived the loss; the texture did not.
- *  3. The last recipe is re-applied ([applyRecipe]). Uniform values are program state and died with
- *     the programs, so a rebuilt program is at all-zero uniforms - and an unset `uContrast` is 0,
- *     which is not "no contrast" but "everything is white". This step is not optional.
+ *  3. The last recipe is re-mapped and re-applied on the next draw ([writeUniforms]). Uniform values
+ *     are program state and died with the programs, so a rebuilt program is at all-zero uniforms -
+ *     and an unset `uContrast` is 0, which is not "no contrast" but "everything is white". This step
+ *     is not optional.
  *  4. A frame is drawn.
  *
  * Both the last recipe and the source are held *outside* the GL objects precisely so this can work:
@@ -220,12 +222,16 @@ class RenderHost(
     private var passesByName: Map<String, ShaderPass> = emptyMap()
 
     /**
-     * The recipe whose uniforms are currently set on the programs.
+     * The recipe the programs currently hold, and the geometry it was mapped for.
      *
-     * Compared by value, not identity: two equal recipes need no re-upload, and skipping that is what
-     * makes a stream of identical submissions free.
+     * WHY THIS IS AN OBJECT AND NOT A FIELD: "which recipe is applied" is only half the state. A
+     * recipe is mapped to uniforms *for a source size and preview scale*, so the same recipe applied
+     * before the source arrives is a different set of numbers from the same recipe applied after it -
+     * and comparing recipes alone cannot tell those two apart. [PreviewPipeline.UniformApplication]
+     * holds both, invalidates itself when the source is installed, and is pure enough to be tested on
+     * a JVM; this host only writes the list it hands back.
      */
-    private var appliedRecipe: EditRecipe? = null
+    private val uniformApplication = PreviewPipeline.UniformApplication()
 
     private var surfaceWidth: Int = 0
     private var surfaceHeight: Int = 0
@@ -303,7 +309,7 @@ class RenderHost(
         presentProgram = null
         presentQuad = null
         passesByName = emptyMap()
-        appliedRecipe = null
+        uniformApplication.forget()
     }
 
     // --------------------------------------------------------------------- GLSurfaceView.Renderer --
@@ -376,10 +382,16 @@ class RenderHost(
         // A recipe always exists, even before the user touches anything: the neutral one. Rendering
         // with no uniforms set at all would not be neutral - an unset uContrast is 0, not 1 - it would
         // be a white frame.
+        //
+        // THE UNIFORMS ARE MAPPED HERE, NOT WHERE THE RECIPE ARRIVES. This is the frame that knows
+        // which source the graph is holding, so this is the frame whose `uImageSize` and preview scale
+        // are the truth. [PreviewPipeline.UniformApplication] decides whether anything is due: a new
+        // recipe, a newly installed source, or a fresh context all make it due, and an unchanged
+        // recipe over an unchanged source does not.
         val recipe = lastRecipe.get() ?: NEUTRAL_RECIPE
-        if (recipe != appliedRecipe) {
-            applyRecipe(recipe)
-            appliedRecipe = recipe
+        val due = uniformApplication.dueFor(recipe)
+        if (due != null) {
+            writeUniforms(due)
         }
 
         val result = activeGraph.render(source)
@@ -416,22 +428,19 @@ class RenderHost(
     // ---------------------------------------------------------------------------- recipe uniforms --
 
     /**
-     * Writes the recipe's uniforms into each pass's program.
+     * Writes an already-mapped uniform list into each pass's program.
      *
      * Uniforms are program state and persist until the program is relinked or the context dies, so
-     * this runs when the recipe changes - not per frame. That is the whole reason the passes are built
+     * this runs when the list is due - not per frame. That is the whole reason the passes are built
      * with sampler bindings only: `GlShaderPass.render` re-applies its own map on every draw, so
      * anything baked into a pass would win over this, every frame, forever.
+     *
+     * The mapping itself is [PreviewPipeline.toUniforms], reached through
+     * [PreviewPipeline.UniformApplication.dueFor]: this function is only the GL half, and it takes
+     * numbers it did not compute so that the numbers can be checked without a context.
      */
-    private fun applyRecipe(recipe: EditRecipe) {
-        val source = lastSource
-        val scale = source?.previewScale ?: 1f
-        val imageSize = if (source == null) {
-            RecipeUniforms.NEUTRAL_IMAGE_SIZE
-        } else {
-            UniformValue.Float2(source.previewWidth.toFloat(), source.previewHeight.toFloat())
-        }
-        for (passUniforms in RecipeUniforms.uniformsFor(recipe, scale, imageSize)) {
+    private fun writeUniforms(uniforms: List<PassUniforms>) {
+        for (passUniforms in uniforms) {
             val pass = passesByName[passUniforms.passName] ?: continue
             pass.program.use()
             for (entry in passUniforms.values) {
@@ -461,11 +470,12 @@ class RenderHost(
         if (source != null) {
             installSource(source)
         }
-        val recipe = lastRecipe.get()
-        if (recipe != null) {
-            applyRecipe(recipe)
-            appliedRecipe = recipe
-        }
+        // The recipe is deliberately NOT applied here. The programs are new and hold zeros, so
+        // [uniformApplication] has been forgotten by [abandonGlResources] and the next draw re-maps
+        // the recipe against whatever source is installed by then. Applying it here is exactly the
+        // ordering defect this pass fixed: at this moment the source may not exist yet, and a recipe
+        // mapped without one freezes `uImageSize` at (1, 1) and the preview scale at 1.0 until the
+        // user happens to move a control.
         needsRedraw = true
     }
 
@@ -483,7 +493,7 @@ class RenderHost(
         presentProgram = null
         presentQuad = null
         passesByName = emptyMap()
-        appliedRecipe = null
+        uniformApplication.forget()
     }
 
     /** Builds every GL object for the current context. GL thread, context current. */
@@ -553,14 +563,48 @@ class RenderHost(
      * `glTexSubImage2D` cannot resize a texture and a decoded preview is only ever approximately the
      * size you asked for (`inSampleSize` halves). Sizing the graph from the bitmap means the two can
      * never disagree, and the present pass scales whatever comes out to the viewport.
+     *
+     * ## The ordering guarantee this method owns
+     *
+     * The uniforms are mapped for a preview scale and an image size, and both come from the source -
+     * so the moment the source changes, the recipe that is already on the programs is describing the
+     * wrong picture. [PreviewPipeline.UniformApplication.sourceInstalled] is therefore called here,
+     * before anything is drawn, and it invalidates the applied recipe; the draw that follows re-maps
+     * it. Without this, a recipe applied before the first source (which `startNewContext` used to do)
+     * pins `uImageSize` at (1, 1) and the scale at 1.0 forever, and every pixel-denominated effect - 
+     * grain cells, halation and glow radii, smear length - is computed for a 1x1 image.
+     *
+     * The geometry is recorded even when the graph does not exist yet: a source posted before the
+     * context was built must still be the source the first frame is mapped for, and [lastSource] is
+     * what `startNewContext` re-installs when the context does arrive.
      */
     private fun installSource(image: SourceImage) {
-        val activeGraph = graph ?: return
         val bitmap = image.bitmap
         if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
             log("RenderHost: ignoring a source bitmap that is recycled or empty", null)
             return
         }
+
+        val geometry = PreviewPipeline.PreviewGeometry(
+            previewWidth = bitmap.width,
+            previewHeight = bitmap.height,
+            sourceWidth = image.fullWidth,
+            sourceHeight = image.fullHeight,
+        )
+        val wasApplied = uniformApplication.appliedRecipe != null
+        lastSource = image
+        uniformApplication.sourceInstalled(geometry)
+        needsRedraw = true
+        // The ordering guarantee, as a fact a session report can check: the uniforms are now mapped
+        // for THIS size, and a recipe that was applied for the previous one has been dropped so the
+        // next draw re-maps it.
+        Trace.info(
+            PreviewPipeline.TRACE_AREA,
+            "gl.uniforms.rebased",
+            geometry.describe() + ", recipe_remapped=" + wasApplied,
+        )
+
+        val activeGraph = graph ?: return
 
         val current = sourceTarget
         val sizeMatches = current != null &&
@@ -579,9 +623,6 @@ class RenderHost(
         if (activeGraph.currentWidth != bitmap.width || activeGraph.currentHeight != bitmap.height) {
             activeGraph.create(bitmap.width, bitmap.height)
         }
-
-        lastSource = image
-        needsRedraw = true
     }
 
     // ------------------------------------------------------------------------- context loss probes --
