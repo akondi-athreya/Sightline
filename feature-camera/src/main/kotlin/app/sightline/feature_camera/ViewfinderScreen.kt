@@ -8,7 +8,12 @@ import androidx.camera.core.ExperimentalUseCaseApi
 import androidx.camera.core.ImageCapture
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -21,6 +26,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -35,6 +41,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -57,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
@@ -128,6 +136,14 @@ private const val TAG = "ViewfinderScreen"
 
 private const val FlipLensDescription = "Switch camera"
 private const val ScanDescription = "Scan the scene for a frame"
+
+/**
+ * The sparkle's accessible name while a scan is running.
+ *
+ * WHY a separate string: the busy ring is a visual signal only, so without this a TalkBack user has the
+ * same experience this change exists to fix - a control that reports nothing while it works.
+ */
+private const val ScanBusyDescription = "Scanning the scene"
 private const val ScanUnavailableDescription = "Scan. This camera cannot analyse frames"
 private const val GridDescription = "Framing grid"
 private const val LibraryDescription = "Open your last photo"
@@ -211,6 +227,14 @@ private const val FRAME_ASPECT = 3f / 4f
 
 /** Caption crossfade on the line below the preview, per the spec's motion table. */
 private const val HintCrossfadeMs = 150
+
+/**
+ * One turn of the sparkle's busy ring, in ms.
+ *
+ * WHY 900 ms: slow enough to read as work rather than as a spinner competing with the picture, and fast
+ * enough that a 300 ms scan visibly moves the ring instead of looking like a static arc.
+ */
+private const val ScanBusySpinMs = 900
 
 /** Capture flash: a 12% peak over 180 ms. Never enough to blind. */
 private const val CaptureFlashMs = 180
@@ -688,6 +712,16 @@ fun ViewfinderScreen(
     // complete. The sparkle AND the strip's Scan read this one value, because they are one action:
     // gating only the sparkle left a tappable word beside a dimmed button.
     val scanReady = scanEnabled(controlsEnabled = controlsEnabled, analysisAvailable = analysisAvailable)
+
+    // A scan is queued or being applied, so the sparkle has to show that it is working. A scan scores
+    // the next frame and may retry up to three times, which is hundreds of milliseconds of a control
+    // that would otherwise look exactly as it did before the tap.
+    val scanBusy = drawn.scanOutcome is ScanOutcome.Scanning
+
+    // The answer to the last scan when it found nothing, or null when the line is the coach's to speak.
+    // Read from the one published outcome rather than from a flag, so the caption and the busy sparkle
+    // cannot describe two different taps.
+    val nothingWorthFraming = scanOutcomeCaption(drawn.scanOutcome)
 
     // ---- Zoom -----------------------------------------------------------
     //
@@ -1211,19 +1245,19 @@ fun ViewfinderScreen(
             // The spec's 12 dp padding between the photo frame's dead space and the caption line.
             Spacer(modifier = Modifier.height(EdgePadding))
 
-            // The caption line: the coach's instruction, or the frame's caption while the coach has
-            // nothing to say. It is the only text the viewfinder draws, and it sits in the black dead
-            // space below the preview - never over the picture.
+            // The caption line: the answer to a scan that found nothing, else the coach's instruction,
+            // else the frame's caption while the coach has nothing to say. It is the only text the
+            // viewfinder draws, and it sits in the black dead space below the preview - never over the
+            // picture.
             CaptionLine(
-                text = instructionLine(
+                text = nothingWorthFraming ?: instructionLine(
                     coachInstruction = drawn.instruction,
                     manipulation = frameManipulation,
                 ),
-                // The frame's own captions are accent, because they belong to the yellow frame. The
-                // coach's instruction stays white: the UI spec makes the accent an identity colour
-                // that may not carry text, and the coach's sentence is the one the user reads while
-                // looking at the photograph rather than at the frame.
-                accent = frameManipulation != null,
+                // Accent for the frame's own captions, and for "nothing worth framing here": that
+                // sentence is the frame's verdict on this view, and it is the one thing on the screen
+                // the user has to notice for the tap they just made to have been worth making.
+                accent = nothingWorthFraming != null || frameManipulation != null,
             )
 
             // The control row: timer and pose, and the sparkle at its trailing end. The sparkle is
@@ -1231,6 +1265,7 @@ fun ViewfinderScreen(
             // the one control in this row that can act today.
             ControlRow(
                 scanEnabled = scanReady,
+                scanBusy = scanBusy,
                 frameVisible = guidanceShowing,
                 onScan = {
                     // A tap on the sparkle always means "scan". Leaving guidance is the tap on the
@@ -1772,23 +1807,26 @@ private fun TopBar(
  *
  * ## What it says, and who wins
  *
- * The coach's instruction if it has one, otherwise the frame's own caption while the user is
- * manipulating it - see `instructionLine`, where that arbitration is written down and tested. The line
- * is single-line and ellipsises rather than wrapping, because two lines of text under a 3:4 preview
- * would push the shutter row down at the exact moment the coach started talking.
+ * The answer to a scan that found nothing ("nothing worth framing here"), else the coach's instruction,
+ * else the frame's own caption while the user is manipulating it - see `instructionLine`, where that
+ * arbitration is written down and tested. The line is single-line and ellipsises rather than wrapping,
+ * because two lines of text under a 3:4 preview would push the shutter row down at the exact moment the
+ * coach started talking.
  *
- * ## Why the frame's caption is accent and the coach's is white
+ * ## Why the frame's caption and the nothing-worthy message are accent
  *
  * The frame's captions belong to the yellow frame and are drawn in its colour, which is the framed
- * spec's instruction. The coach's instruction stays white because `docs/UI_SPEC.md` makes the accent an
- * identity colour that may not carry text - and this line, unlike the frame's, is read while the user
- * is looking at the photograph rather than at a mark on it.
+ * spec's instruction. The coach's guidance stays white because `docs/UI_SPEC.md` makes the accent an
+ * identity colour - and the accent is reserved for sentences that are the app's own verdict rather than
+ * advice the user may ignore. "Nothing worth framing here" is such a verdict: it is the only feedback
+ * for a tap that found nothing, so it is drawn in the one colour this screen uses to mean "look at
+ * this" rather than in the same white as the guidance the user has learned to read past.
  *
  * The crossfade is 150 ms and linear in feel because both states are static text: a longer fade reads as
  * the app thinking, and a slide would move the sentence sideways for no reason.
  *
  * @param text the line to draw, or null when there is nothing to say.
- * @param accent true while the line is the frame's own caption.
+ * @param accent true while the line is the frame's own caption or the nothing-worthy message.
  */
 @Composable
 private fun CaptionLine(
@@ -2036,12 +2074,24 @@ private fun sampleSizeFor(shortEdge: Int, target: Int = ThumbnailTargetPx): Int 
  * it are drawn dimmed with a description that says why, which is the rule [ScanUnavailableDescription]
  * already follows for a device that cannot analyse frames.
  *
+ * ## Why the sparkle spins while it works
+ *
+ * A scan does not resolve on the tap. It queues a request that the analysis thread drains on its next
+ * frame, scores a scene that has not been measured yet, and retries up to three times if there is
+ * nothing scoreable in it - so the honest duration of a tap is a few hundred milliseconds, and
+ * sometimes a whole second. A control that looks identical throughout that window is indistinguishable
+ * from one that never received the tap, which is precisely the complaint this change answers. The ring
+ * is drawn around the glyph rather than replacing it, so the control keeps its identity while it works,
+ * and it is accent-coloured because the accent is this app's one "something is happening" colour.
+ *
  * @param scanEnabled false when no analysis frames are arriving, so no scan can complete.
+ * @param scanBusy true while a scan is queued or in flight; the sparkle draws a turning ring.
  * @param frameVisible true while a frame is on screen; the sparkle reports it as active.
  */
 @Composable
 private fun ControlRow(
     scanEnabled: Boolean,
+    scanBusy: Boolean,
     frameVisible: Boolean,
     onScan: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2075,11 +2125,16 @@ private fun ControlRow(
 
         Box(modifier = Modifier.align(Alignment.CenterEnd)) {
             ChromeIconButton(
-                description = if (scanEnabled) ScanDescription else ScanUnavailableDescription,
+                description = when {
+                    scanBusy -> ScanBusyDescription
+                    scanEnabled -> ScanDescription
+                    else -> ScanUnavailableDescription
+                },
                 onClick = onScan,
                 modifier = Modifier.recordDisabledTap("scan", scanEnabled),
                 enabled = scanEnabled,
                 active = frameVisible,
+                busy = scanBusy,
             ) { tint ->
                 SightlineIcons.Scan(tint = tint)
             }
@@ -2208,6 +2263,11 @@ private enum class FrameDrag {
  * @param trailing an optional glyph drawn after the label, in the same tint. WHY it exists: the framed
  *   spec's bar shows a chevron beside the aspect and the lens, and the chevron is what says the control
  *   changes something rather than reporting something.
+ * @param busy true while the control's action is in flight. WHY it exists: an action that takes hundreds
+ *   of milliseconds - a scan waits for the next analysis frame and may retry three times - has to look
+ *   like work in progress, because a control that is pixel-identical before and after a tap reads as a
+ *   control that ignored it. The ring is drawn over the control rather than replacing its glyph so the
+ *   control keeps its identity and its hit target while it works.
  */
 @Composable
 private fun ChromeIconButton(
@@ -2216,6 +2276,7 @@ private fun ChromeIconButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     active: Boolean = false,
+    busy: Boolean = false,
     label: String? = null,
     trailing: (@Composable (Color) -> Unit)? = null,
     icon: @Composable (Color) -> Unit,
@@ -2266,6 +2327,56 @@ private fun ChromeIconButton(
                 trailing(tint)
             }
         }
+        // Drawn last so it sits over the glyph, and only while busy so no control carries a spinner it
+        // is not using.
+        if (busy) {
+            ScanBusyRing()
+        }
+    }
+}
+
+/**
+ * The turning ring that says a scan is running, drawn around a control's glyph.
+ *
+ * One 90-degree arc on a 2 dp stroke at the control's own radius: enough motion to read as work at arm's
+ * length, small enough that it never competes with the picture behind it. Accent-coloured because the
+ * accent is this app's only "something is happening" colour, and stroked rather than filled so the glyph
+ * underneath stays legible.
+ *
+ * WHY a `BoxScope` extension: it fills the control it is placed in, which is the only way the ring's
+ * radius follows the 48 dp touch target instead of being a second, guessed constant.
+ */
+@Composable
+private fun BoxScope.ScanBusyRing() {
+    val transition = rememberInfiniteTransition(label = "scanBusy")
+    val angle: Float by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = ScanBusySpinMs, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "scanBusyAngle",
+    )
+    Canvas(
+        modifier = Modifier
+            .matchParentSize()
+            .rotate(angle)
+            .clearAndSetSemantics { },
+    ) {
+        val strokePx = 2.dp.toPx()
+        // Inset by half the stroke so the arc's outer edge lands on the control's edge rather than a
+        // pixel outside it, which the parent's circle clip would shave into a flat spot.
+        val inset = strokePx / 2f
+        drawArc(
+            color = SightlineColors.Accent,
+            startAngle = -90f,
+            sweepAngle = 90f,
+            useCenter = false,
+            topLeft = Offset(inset, inset),
+            size = Size(size.width - strokePx, size.height - strokePx),
+            style = Stroke(width = strokePx, cap = StrokeCap.Round),
+        )
     }
 }
 

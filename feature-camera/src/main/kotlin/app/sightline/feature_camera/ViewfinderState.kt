@@ -549,6 +549,168 @@ fun lensFlipOutcome(switched: Boolean, activeLensFacingIsFront: Boolean): LensFl
 
 
 /**
+ * What the last look at the live frame produced, as one value.
+ *
+ * WHY this is its own type and not a nullable target: "no frame" used to be expressible in exactly one
+ * way - `targetRect == null` - and that value is also what an idle screen, a paused camera and a
+ * projection failure look like. So a scan that found nothing was indistinguishable from a tap that
+ * never registered, and the user was left looking at an unchanged screen, tapping again and again.
+ * Naming the outcome makes "nothing worth framing" a state the caption can say out loud, and it makes
+ * every path that ends without a frame land on a value rather than on silence (see the class KDoc on
+ * `CoachViewModel`, where each such path is closed).
+ *
+ * The set is deliberately small and total: a scan is either not running ([Idle]), running
+ * ([Scanning]), over with a frame ([Found]) or over with nothing ([NothingWorthFraming]). There is no
+ * "unknown" member, because an unknown outcome is precisely the defect this type exists to remove.
+ */
+sealed interface ScanOutcome {
+
+    /** No scan has been asked for, or the last one was cancelled by leaving guidance. */
+    object Idle : ScanOutcome
+
+    /**
+     * A scan is queued or in flight.
+     *
+     * The sparkle reads this to draw itself busy. A scan scores the scene of a frame that has not
+     * arrived yet, may be retried up to three times, and can wait for the preview's geometry, so it
+     * takes hundreds of milliseconds; a control that looks identical before and during the work reads
+     * as a control that ignored the tap.
+     */
+    object Scanning : ScanOutcome
+
+    /** A frame was found: the coach holds a target and the overlay is bracketing it. */
+    object Found : ScanOutcome
+
+    /**
+     * The scan completed and there was nothing aesthetic to frame.
+     *
+     * @property reason why, in words a developer can read in a trace and a test can assert on. Never
+     *   blank: an empty reason would make this value a silent failure with extra steps.
+     */
+    data class NothingWorthFraming(val reason: String) : ScanOutcome
+}
+
+/**
+ * The sentence the caption line shows when a scan found nothing.
+ *
+ * The product owner's requirement is a plain, short message on the caption line - not a dialog, not a
+ * toast, not a modal - followed by one clause telling the user what to do next, because "nothing here"
+ * on its own leaves them holding a phone pointed at a wall with no idea whether to wait.
+ *
+ * "another angle" rather than "another direction" because the sentence has to fit ONE line at 14sp
+ * (see [captionFitsOneLine]); the longer wording pushes it past the width of a 360 dp phone and would
+ * ellipsise the very clause that tells the user what to do.
+ */
+const val NOTHING_WORTH_FRAMING_COPY = "Nothing worth framing here. Try another angle."
+
+/**
+ * Why a scan ended with nothing, when the scene itself never became scoreable.
+ *
+ * Three attempts, each on a fresh frame, is the whole budget (see `CoachViewModel.MAX_SCAN_ATTEMPTS`).
+ */
+const val NOTHING_REASON_NO_SCENE = "Three attempts found nothing scoreable in this view."
+
+/** Why a scan ended with nothing, when it never received a usable preview geometry. */
+const val NOTHING_REASON_NO_GEOMETRY =
+    "The preview never reported its size, so no frame could be measured."
+
+/** Why a scan ended with nothing, when the queued tap went stale before a frame arrived. */
+const val NOTHING_REASON_STALE =
+    "The scan waited too long for the next frame and was discarded."
+
+/** Why a scan ended with nothing, when the camera is not delivering analysis frames at all. */
+const val NOTHING_REASON_NO_FRAMES =
+    "The camera is not delivering frames, so there is nothing to look at."
+
+/**
+ * The caption line's text for [outcome], or null when the line says nothing.
+ *
+ * WHY a function of the outcome rather than a flag on the state: the caption and the sparkle's busy
+ * ring must not be able to disagree about whether a scan is running, and both read this one value.
+ */
+fun scanOutcomeCaption(outcome: ScanOutcome): String? = when (outcome) {
+    is ScanOutcome.NothingWorthFraming -> NOTHING_WORTH_FRAMING_COPY
+    ScanOutcome.Idle, ScanOutcome.Scanning, ScanOutcome.Found -> null
+}
+
+/**
+ * The scan outcome implied by the facts the bridge holds.
+ *
+ * Pure, so the four cases are asserted on a plain JVM instead of by tapping a phone. The order of the
+ * branches is the specification:
+ *
+ * 1. A scan in flight wins over everything: while it runs, the sparkle is busy whatever is still on
+ *    screen from the previous target.
+ * 2. A target, or any mode other than [CoachMode.OFF], means a frame was found. The mode is checked
+ *    as well as the rect because a target that failed to project still means the coach found
+ *    something - drawing "nothing worth framing" over a target the coach is holding would be a new
+ *    lie in place of the old silence.
+ * 3. A recorded empty reason means the last scan finished with nothing.
+ * 4. Otherwise nothing has been asked for yet.
+ *
+ * @param mode what the coach is doing.
+ * @param targetRect the drawable target, or null when the overlay has nothing to bracket.
+ * @param scanInFlight true while a scan is queued or being applied.
+ * @param emptyReason why the last scan found nothing, or null when it found something or has not run.
+ */
+fun scanOutcomeOf(
+    mode: CoachMode,
+    targetRect: DetectRect?,
+    scanInFlight: Boolean,
+    emptyReason: String?,
+): ScanOutcome = when {
+    scanInFlight -> ScanOutcome.Scanning
+    targetRect != null || mode != CoachMode.OFF -> ScanOutcome.Found
+    emptyReason != null -> ScanOutcome.NothingWorthFraming(emptyReason)
+    else -> ScanOutcome.Idle
+}
+
+/**
+ * What one failed scan attempt leaves behind.
+ *
+ * WHY this is separate from [scanOutcomeOf]: the retry budget is the bridge's, and the interesting rule
+ * is that exhausting it is NOT a return to [ScanOutcome.Idle]. A scan that retried three times and gave
+ * up has to end on [ScanOutcome.NothingWorthFraming], because the user's tap did register and the
+ * screen has to say so - the old behaviour of quietly going idle is the exact defect this change is
+ * about.
+ *
+ * @param attemptsUsed how many attempts have now failed, the one just made included.
+ * @param maxAttempts the bridge's budget, `CoachViewModel.MAX_SCAN_ATTEMPTS`.
+ */
+fun scanOutcomeAfterFailedAttempt(attemptsUsed: Int, maxAttempts: Int): ScanOutcome =
+    if (attemptsUsed < maxAttempts) {
+        ScanOutcome.Scanning
+    } else {
+        ScanOutcome.NothingWorthFraming(NOTHING_REASON_NO_SCENE)
+    }
+
+/** The caption's type size, in sp. Kept here so the fit check and the style cannot drift apart. */
+const val CAPTION_TEXT_SP = 14f
+
+/**
+ * Mean glyph advance as a fraction of the type size, for the caption's sentence.
+ *
+ * WHY an estimate rather than a measured string width: measuring needs Compose and a `TextMeasurer`, and
+ * this file must stay compilable on a bare JVM (see the file KDoc). 0.5 em is the usual mean advance of
+ * lower-case Latin text in a grotesque at this weight, and it over-estimates a sentence of spaces and a
+ * full stop, so a sentence that passes here fits in reality.
+ */
+const val CAPTION_MEAN_GLYPH_EM = 0.5f
+
+/** The caption's rendered width in dp, estimated from its length; see [CAPTION_MEAN_GLYPH_EM]. */
+fun captionWidthDp(text: String): Float = text.length * CAPTION_TEXT_SP * CAPTION_MEAN_GLYPH_EM
+
+/**
+ * Whether [text] fits the caption line's single line at [availableWidthDp].
+ *
+ * The line is drawn with `maxLines = 1` and an ellipsis, so a sentence that does not fit loses its
+ * ending - which for the nothing-worthy copy is the half that tells the user what to do.
+ */
+fun captionFitsOneLine(text: String, availableWidthDp: Float): Boolean =
+    captionWidthDp(text) <= availableWidthDp
+
+
+/**
  * Everything the viewfinder draws about the coach, in one value.
  *
  * WHY a single state object rather than four separate ones: the bracket, the
@@ -585,6 +747,10 @@ fun lensFlipOutcome(switched: Boolean, activeLensFacingIsFront: Boolean): LensFl
  *   between a stop and the next bind), in which case no scan can ever complete
  *   and the sparkle must be drawn disabled with an explanation rather than doing
  *   nothing at all.
+ * @property scanOutcome what the last look at the frame produced, including the
+ *   case that used to have no value at all: nothing worth framing. The caption
+ *   line and the sparkle's busy ring both read it, so "I tapped and the screen
+ *   did not change" is no longer a state this app can be in.
  */
 data class CoachUiState(
     val mode: CoachMode,
@@ -594,6 +760,10 @@ data class CoachUiState(
     val zoomRatio: Float,
     val canCapture: Boolean,
     val analysisAvailable: Boolean,
+    // Defaulted so every existing construction of this type - the tests included - keeps compiling and
+    // keeps its meaning: a state built without an outcome is a state in which no scan has been asked
+    // for, which is exactly [ScanOutcome.Idle].
+    val scanOutcome: ScanOutcome = ScanOutcome.Idle,
 ) {
 
     /**
@@ -624,6 +794,7 @@ data class CoachUiState(
             zoomRatio = 1f,
             canCapture = false,
             analysisAvailable = false,
+            scanOutcome = ScanOutcome.Idle,
         )
     }
 }

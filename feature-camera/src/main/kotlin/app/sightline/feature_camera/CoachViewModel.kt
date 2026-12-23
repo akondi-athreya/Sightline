@@ -116,7 +116,21 @@ class CentreSubjectDetector(
  * `scan()` reports failure with null - "there is nothing scoreable yet" - and
  * this class re-queues the same tap for the next frame instead of swallowing it.
  * A scene with genuinely nothing in it still ends after [MAX_SCAN_ATTEMPTS]
- * attempts, so a blank wall is a no-op rather than an infinite loop.
+ * attempts - and it ends on [ScanOutcome.NothingWorthFraming] with a reason, so
+ * the caption can say "nothing worth framing here" instead of the screen simply
+ * not changing.
+ *
+ * ## No scan ends in silence
+ *
+ * Every path out of a scan lands on a value the screen can draw: [ScanOutcome.Scanning]
+ * while the work is in flight, [ScanOutcome.Found] when it produces a frame, and
+ * [ScanOutcome.NothingWorthFraming] with a non-blank reason for each of the four ways it can end
+ * without one - the scene never scored ([NOTHING_REASON_NO_SCENE]), the preview never reported its
+ * geometry ([NOTHING_REASON_NO_GEOMETRY]), the queued tap went stale ([NOTHING_REASON_STALE]), and
+ * the camera stopped delivering frames ([NOTHING_REASON_NO_FRAMES]). Three of those four used to
+ * `return` with the UI state untouched, which is the reported defect: the user tapped, nothing
+ * happened, and the app knew why and said nothing. [finishScanWithNothing] is the single funnel, so a
+ * fifth way cannot be added without going through it.
  *
  * ## Where the yellow bracket comes from, and where it can vanish
  *
@@ -209,6 +223,29 @@ class CoachViewModel(
     /** Same latch, for a scan that never received a usable preview geometry. */
     @Volatile
     private var geometryWaitLogged: Boolean = false
+
+    /**
+     * True from the instant a scan is accepted until it either produces a frame or gives up.
+     *
+     * WHY this is a field rather than a value derived from the controller: "is a scan running" is not a
+     * fact about the coach. The coach only knows about the frame it was last fed, so between the tap and
+     * the next analysis frame it says nothing at all - which is exactly the window in which the user is
+     * looking at an unchanged screen wondering whether the tap registered. Volatile because it is
+     * written on the UI thread ([scan], [exitGuidance]) and read on the analysis thread ([publish]).
+     */
+    @Volatile
+    private var scanInFlight: Boolean = false
+
+    /**
+     * Why the last scan ended with nothing to frame, or null when it found something or has not run.
+     *
+     * Kept beside [scanInFlight] rather than inside the coach because the reasons include ones the coach
+     * never sees - a tap refused with no analysis frames, a tap that went stale in the queue, a preview
+     * that never reported its geometry - and every one of them has to end up on screen as
+     * [ScanOutcome.NothingWorthFraming] with a reason, never as silence.
+     */
+    @Volatile
+    private var scanNothingReason: String? = null
 
     private val _state = MutableStateFlow(CoachUiState.Idle)
 
@@ -347,13 +384,17 @@ class CoachViewModel(
      * The user tapped the sparkle, or the Scan mode label.
      *
      * Queued rather than executed here because the controller belongs to the
-     * analysis thread. A scan that finds nothing leaves the state untouched, so
-     * tapping the sparkle at a blank wall is a no-op rather than an error.
+     * analysis thread. A scan that finds nothing ends on
+     * [ScanOutcome.NothingWorthFraming] with a reason and puts "nothing worth
+     * framing here" on the caption line, rather than being a no-op: a tap that
+     * changes nothing on screen is indistinguishable from a tap that was never
+     * delivered.
      *
      * Refused outright when the bound camera is not delivering analysis frames:
      * with no frames the queue never drains, so a queued scan would be a promise
      * the session cannot keep. The sparkle is drawn disabled in that case (see
-     * [CoachUiState.canScan]); this is the same fact enforced at the boundary.
+     * [CoachUiState.canScan]); this is the same fact enforced at the boundary,
+     * and the refusal is now visible rather than a log line the user never sees.
      */
     fun scan() {
         if (closed) return
@@ -367,9 +408,20 @@ class CoachViewModel(
                 "scan.refused",
                 "no analysis frames; the queue would never drain",
             )
+            // WHY the state is written from the UI thread here, when every other write happens on the
+            // analysis thread: with no analysis frames there is no publisher to race against - the
+            // state is frozen - so this is the only way a refused tap can become visible at all.
+            scanInFlight = false
+            scanNothingReason = NOTHING_REASON_NO_FRAMES
+            publishScanOutcomeFromUiThread()
             return
         }
         Trace.info(Trace.AREA_COACH, "scan.requested")
+        // A new tap is a new question, so the previous "nothing here" answer comes off the screen before
+        // the work starts - the caption can never contradict the busy sparkle beside it. Both flags are
+        // set before the request is queued, so the first publish after the tap already reads Scanning.
+        scanNothingReason = null
+        scanInFlight = true
         // A new target is a new decision, so the coach gets its zoom back. Cleared here rather than
         // on exit or on capture because the user's ratio stays theirs until they ask the app to
         // look again - and cleared only once the scan is actually accepted, so a refused tap
@@ -425,6 +477,11 @@ class CoachViewModel(
      */
     fun exitGuidance() {
         Trace.info(Trace.AREA_COACH, "guidance.exit")
+        // Leaving guidance also cancels any scan still queued for this tap: the user asked for the frame
+        // to go away, so the outcome returns to Idle rather than leaving a "nothing here" message they
+        // never asked for on the caption line.
+        scanInFlight = false
+        scanNothingReason = null
         requests.add(CoachRequest.Exit(queuedAtMs = SystemClock.elapsedRealtime()))
     }
 
@@ -704,12 +761,21 @@ class CoachViewModel(
                     if (now - request.queuedAtMs <= MAX_SCAN_AGE_MS) {
                         val pending = scans ?: ArrayList<CoachRequest.Scan>(2).also { scans = it }
                         pending.add(request)
+                    } else {
+                        // The tap outlived the scene it was asked about. This was one of the two ways a
+                        // scan used to vanish without trace; it now ends as a visible outcome with a
+                        // reason instead of leaving the user tapping a sparkle that seems dead.
+                        finishScanWithNothing(NOTHING_REASON_STALE)
                     }
                 }
 
                 is CoachRequest.Exit -> {
                     controller.reset()
                     instructionText = null
+                    // Leaving guidance cancels the pending scan with it: Idle is the honest outcome for
+                    // a look the user called off, not "nothing worth framing".
+                    scanInFlight = false
+                    scanNothingReason = null
                     // A scan queued BEFORE the exit is the user changing their mind:
                     // drop it rather than re-opening a box they just cancelled. A scan
                     // queued after it is the double tap this two-pass drain exists for.
@@ -775,29 +841,46 @@ class CoachViewModel(
                             "; setPreviewGeometry() is not being called from layout",
                     )
                 }
+                // The tap is over whatever the log said, so it ends on a value the caption can show.
+                // Falling through to `continue` without this was a silent failure: the scan stopped
+                // existing and the screen said nothing at all.
+                finishScanWithNothing(NOTHING_REASON_NO_GEOMETRY)
                 continue
             }
             val shown = controller.scan()
             if (shown == null) {
-                if (scan.attempts < MAX_SCAN_ATTEMPTS) {
+                // The retry rule is a pure function so it is asserted on a JVM rather than by tapping a
+                // phone: another attempt leaves the outcome Scanning, the last one ends it on
+                // NothingWorthFraming. Going quiet instead of ending on a value is the defect here.
+                val outcome = scanOutcomeAfterFailedAttempt(
+                    attemptsUsed = scan.attempts + 1,
+                    maxAttempts = MAX_SCAN_ATTEMPTS,
+                )
+                if (outcome is ScanOutcome.NothingWorthFraming) {
+                    // The tap was accepted and the scene never became scoreable: a wall, a lens
+                    // cap, or a detector that found nothing. This is the line that answers "why
+                    // does the sparkle do nothing on my phone" - and the state that answers it on
+                    // the phone itself.
+                    Trace.warn(
+                        Trace.AREA_COACH,
+                        "scan.failed",
+                        "no scoreable scene after " + MAX_SCAN_ATTEMPTS + " attempts",
+                    )
+                    finishScanWithNothing(outcome.reason)
+                } else {
                     requests.add(
                         CoachRequest.Scan(
                             queuedAtMs = SystemClock.elapsedRealtime(),
                             attempts = scan.attempts + 1,
                         ),
                     )
-                } else {
-                    // The tap was accepted and the scene never became scoreable: a wall, a lens
-                    // cap, or a detector that found nothing. This is the line that answers "why
-                    // does the sparkle do nothing on my phone".
-                    Trace.warn(
-                        Trace.AREA_COACH,
-                        "scan.failed",
-                        "no scoreable scene after " + MAX_SCAN_ATTEMPTS + " attempts",
-                    )
                 }
                 continue
             }
+            // A frame was found: the sparkle stops being busy and the caption drops any "nothing here"
+            // line from the previous tap in the same publish that draws the new bracket.
+            scanInFlight = false
+            scanNothingReason = null
             instructionText = null
             captureEmittedForTarget = false
             lastLoggedTarget = null
@@ -807,6 +890,42 @@ class CoachViewModel(
                 "rect=" + describeRect(shown.rect) + " mode=" + controller.mode.name,
             )
         }
+    }
+
+    /**
+     * Ends the scan on screen: not busy any more, and "nothing worth framing here" if it found nothing.
+     *
+     * WHY every give-up funnels through one function: the four ways a scan can end without a frame - the
+     * scene never scored, the preview never reported its geometry, the tap went stale in the queue, the
+     * camera stopped delivering frames - each had its own `return` and three of them left the UI state
+     * exactly as it was. One function means a fifth way cannot be added without landing here.
+     *
+     * @param reason why, in words - never blank, because a blank reason is a silent failure with extra
+     *   steps.
+     */
+    private fun finishScanWithNothing(reason: String) {
+        scanInFlight = false
+        scanNothingReason = reason
+        Trace.warn(Trace.AREA_COACH, "scan.nothing", "reason=" + reason)
+    }
+
+    /**
+     * Re-derives the published outcome on the UI thread.
+     *
+     * Only for [scan]'s refusal, where no analysis frame will ever publish: with no frames the state is
+     * frozen, so there is nothing to race and this is the only way the refusal can reach the caption.
+     * Every other write happens inside [publish] on the analysis thread.
+     */
+    private fun publishScanOutcomeFromUiThread() {
+        val current = _state.value
+        _state.value = current.copy(
+            scanOutcome = scanOutcomeOf(
+                mode = current.mode,
+                targetRect = current.targetRect,
+                scanInFlight = scanInFlight,
+                emptyReason = scanNothingReason,
+            ),
+        )
     }
 
     /**
@@ -1009,6 +1128,14 @@ class CoachViewModel(
             // photo the coach will refuse to take.
             canCapture = snapshot.canCapture,
             analysisAvailable = session.analysisAvailable.value,
+            // Derived here, from the same instant as the bracket and the caption, so the busy sparkle
+            // and the "nothing worth framing" line cannot describe two different taps.
+            scanOutcome = scanOutcomeOf(
+                mode = snapshot.mode,
+                targetRect = target,
+                scanInFlight = scanInFlight,
+                emptyReason = scanNothingReason,
+            ),
         )
     }
 
