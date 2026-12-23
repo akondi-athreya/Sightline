@@ -112,6 +112,12 @@ data class ScoredFrame(
  * and the user would see the frame jump between taps. "Closer to the subject" is the right
  * first key because when two crops are equally good compositionally, the one that keeps more
  * of the subject's surroundings is the safer shot.
+ *
+ * This object is no longer the live path for choosing the frame - [CoachController.scan] takes
+ * its target from [findAestheticFrame], and the only thing the controller still asks of this
+ * class is [framedScene], which is a subject-presence predicate rather than a choice of frame -
+ * so the tests below pin this class's own contract and must not be read as pinning what the app
+ * photographs.
  */
 object FrameScorer {
 

@@ -7,9 +7,12 @@ import app.sightline.coach.guidance.GuidanceSolver
 import app.sightline.coach.guidance.GuidanceState
 import app.sightline.coach.guidance.GuidanceVerb
 import app.sightline.coach.guidance.NormRect
+import app.sightline.coach.score.AestheticFinder
+import app.sightline.coach.score.AestheticResult
 import app.sightline.coach.score.FrameScorer
 import app.sightline.coach.score.NormRect as ScoreNormRect
 import app.sightline.coach.score.SceneFeatures
+import app.sightline.coach.score.findAestheticFrame
 import app.sightline.coach.track.TargetTracker
 import app.sightline.coach.track.TrackRect
 import java.util.Locale
@@ -19,16 +22,17 @@ import java.util.Locale
  * the product's actual behaviour.
  *
  * Every piece this needs already exists and is tested on its own -
- * [FrameScorer] picks the aesthetic frame, [FrameMapper] maps it to the screen,
+ * [AestheticFinder] picks the aesthetic frame (through [findAestheticFrame]),
+ * [FrameMapper] maps it to the screen,
  * [TargetTracker] keeps the subject pinned, [GuidanceSolver] decides the one
  * instruction, and the zoom and shutter are platform calls. None of them were
  * connected. This class is the wiring, and it owns the six rules that only
  * exist at the level of the whole loop:
  *
- * 1. **Scan once, then guide.** [scan] scores the current scene and picks the
- *    target; from then on every frame is a guidance frame. The scene scored is
- *    the newest one that HAS a subject, within [SCOREABLE_SCENE_MAX_AGE_MS] -
- *    see [scoreableScene].
+ * 1. **Scan once, then guide.** [scan] finds the aesthetic frame in the
+ *    current scene and makes it the target; from then on every frame is a
+ *    guidance frame. The scene searched is the newest one that HAS a subject,
+ *    within [SCOREABLE_SCENE_MAX_AGE_MS] - see [scoreableScene].
  * 2. **One instruction at a time, and only when it changes.** The solver emits
  *    a verb every frame; the controller forwards it to the UI only on a change,
  *    because re-setting the same caption 30 times a second recomposes the view
@@ -108,9 +112,10 @@ import java.util.Locale
  * fill the frame, and does not have to fit inside it.
  *
  * The half of that condition this class owns is the reachability of the frame:
- * [scan] takes its target from [FrameScorer.best], which never returns a crop the
- * detected subject cannot reach - it grows a crop that misses the subject and
- * refuses the scene when there is nothing to grow around. A frame that is not over
+ * [scan] takes its target from [findAestheticFrame], which only ever returns a
+ * frame that CONTAINS its anchor - the subject's centre, or the nearest point of
+ * a subject cut by the picture edge that a legal frame can reach - and refuses
+ * the scene outright when there is nothing to anchor on. A frame that is not over
  * the scene it describes is a frame the user could walk to the centre and still
  * have photographed nothing, so it must not be offered at all.
  *
@@ -298,10 +303,10 @@ import java.util.Locale
  *   a tilted horizon. That is a missing feature, not a silent wrong answer - a
  *   fabricated roll reading would instead tilt the advice the wrong way, which
  *   is worse than silence.
- * - **[SceneFeatures.saliencyCentroid] is always null**, so [FrameScorer] has
- *   only the detector's subject box to work with and will refuse to invent a
+ * - **[SceneFeatures.saliencyCentroid] is always null**, so [AestheticFinder] has
+ *   only the detector's subject box to anchor on and will refuse to invent a
  *   frame for a scene the detector missed.
- * - **[SceneFeatures.faceBounds] is always empty**, so the scorer's headroom
+ * - **[SceneFeatures.faceBounds] is always empty**, so the finder's headroom
  *   term falls back to the top of the subject box rather than the top of the
  *   head.
  *
@@ -557,21 +562,39 @@ class CoachController(
         zoomCommandsIssued >= MAX_ZOOM_COMMANDS_PER_TARGET
 
     /**
-     * The user tapped the sparkle: score the current scene and pick the target.
+     * The user tapped the sparkle: find the aesthetic frame in the current
+     * scene and make it the target.
      *
-     * Scores the last frame the analyser delivered with [FrameScorer.best],
-     * takes the winning crop as the target box, and maps it from sensor space
-     * into screen space with [FrameMapper] so the presenter can draw it.
+     * Finds the frame in the last scene the analyser delivered with
+     * [findAestheticFrame], takes that frame as the target box, and maps it from
+     * sensor space into screen space with [FrameMapper] so the presenter can
+     * draw it.
      *
-     * @return the [CoachCommand.ShowTarget] to draw, or null when there is
-     *   nothing to frame (no subject and no saliency), no frame has arrived yet,
-     *   a capture is in flight, or the winning crop cannot be mapped. On null
-     *   the controller's state is untouched, so a scan that finds nothing does
-     *   not leave the app in WATCHING with no box to show. The null is a
-     *   REPORTED failure, not a swallowed one: the presenter is expected to
-     *   retry the same tap on the next frame, because the scene may simply not
-     *   have been measured yet (a scan that shares its frame with a geometry
-     *   rebuild or an exit has no features to score).
+     * WHY the finder and not [FrameScorer]: the product owner's contract
+     * (`docs/AESTHETIC_FRAME_SPEC.md`) is a frame at a real photographic aspect
+     * that keeps a margin from every picture edge and is anchored on the thing
+     * being composed. [FrameScorer]'s candidate generator only ever emitted the
+     * LARGEST crop of each aspect that fitted, which on a real scene is a band
+     * flush to two opposite edges - an answer with no place for the user to pan
+     * the box onto, so the guidance never settled. [AestheticFinder] states that
+     * rule as a hard constraint on the candidate set rather than as one term
+     * among seven, which is the only way it cannot be outvoted.
+     *
+     * The scene's own [SceneFeatures.subjectBounds] is passed as the anchor, so
+     * the frame is anchored on the subject the detector reported for THIS frame;
+     * the finder clips a subject that overhangs the picture to its visible part
+     * rather than refusing the scene.
+     *
+     * @return the [CoachCommand.ShowTarget] to draw, or null when the finder
+     *   answers [AestheticResult.NothingWorthFraming] - which is the "nothing
+     *   worth framing here" case the caption line reports - when no frame has
+     *   arrived yet, a capture is in flight, or the chosen frame cannot be
+     *   mapped. On null the controller's state is untouched, so a scan that
+     *   finds nothing does not leave the app in WATCHING with no box to show.
+     *   The null is a REPORTED failure, not a swallowed one: the presenter is
+     *   expected to retry the same tap on the next frame, because the scene may
+     *   simply not have been measured yet (a scan that shares its frame with a
+     *   geometry rebuild or an exit has no features to score).
      */
     fun scan(): CoachCommand.ShowTarget? {
         // A scan while the shutter is open would move the target under a capture
@@ -583,11 +606,18 @@ class CoachController(
         if (mode == CoachMode.CAPTURING) return null
 
         val features = scoreableScene() ?: return null
-        val scored = FrameScorer.best(features) ?: return null
-        // The scorer's rect is the one score-owned box in this class; it is
+        // The frame-finding decision, in one call. A scene the finder will not
+        // draw a frame on has no honest target, so the scan reports nothing
+        // rather than inventing a box around nothing: that is what lets the
+        // presenter say "nothing worth framing here".
+        val frame = when (val result = findAestheticFrame(features, features.subjectBounds)) {
+            is AestheticResult.Found -> result.best.rect
+            AestheticResult.NothingWorthFraming -> return null
+        }
+        // The finder's rect is the one score-owned box in this class; it is
         // converted to the guidance-owned rect here, at the boundary, and every
         // line after this one is in guidance space.
-        val crop = scoreToGuidance(scored.winnerCrop)
+        val crop = scoreToGuidance(frame)
         if (!crop.isValid()) return null
 
         val screen = mapToScreen(crop) ?: return null

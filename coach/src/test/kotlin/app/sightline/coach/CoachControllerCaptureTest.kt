@@ -1,5 +1,6 @@
 package app.sightline.coach
 
+import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.guidance.GuidanceVerb
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -221,6 +222,15 @@ class CoachControllerCaptureTest {
      * so the coach was still saying MOVE_UP when the test asked for ALIGNED, and neither
      * phase was reachable.
      *
+     * WHY THE SUBJECT IS OFF-CENTRE: phase 1 needs a scene the coach is stably unhappy
+     * with, or "the verb has not changed" is not a state the scene ever holds. A subject
+     * in the middle of the frame gets a frame whose centre is inside the solver's dead
+     * band, so the caption moves on to ALIGNED within the first few frames and the second
+     * instruction counted below would be a genuine change, not a re-send. A subject left
+     * of centre puts the frame far enough off the viewfinder centre that MOVE_RIGHT is
+     * the honest, unchanging advice - and the frame is still reached by panning, which is
+     * what phase 2 needs.
+     *
      * BUG IT WOULD CATCH: two separate regressions.
      * (a) A re-scan that does not reset the solver - the alignment latch would be
      * inherited from the previous composition, and the first caption after the tap would
@@ -231,7 +241,7 @@ class CoachControllerCaptureTest {
     @Test
     fun aRescanShowsTheCaptionAgainEvenWhenTheVerbIsUnchanged() {
         val controller = CoachController(CoachConfig(enableAutoCapture = false))
-        val scanScene = centredBox(SUBJECT_HEIGHT)
+        val scanScene = OFF_CENTRE_SCENE
         controller.onFrame(frameAt(0L), scanScene)
         val target = scannedTarget(controller)
 
@@ -290,6 +300,15 @@ class CoachControllerCaptureTest {
     private companion object {
         /** Height of the synthetic subject: far enough away to need framing. */
         const val SUBJECT_HEIGHT = 0.2f
+
+        /**
+         * A subject left of the frame's centre, so the recommended frame is left of the
+         * viewfinder's centre by more than the solver's dead band.
+         *
+         * See the KDoc on [aRescanShowsTheCaptionAgainEvenWhenTheVerbIsUnchanged] for why
+         * phase 1 needs a scene the coach is stably unhappy with.
+         */
+        val OFF_CENTRE_SCENE: DetectRect = DetectRect(0.10f, 0.30f, 0.30f, 0.55f)
 
         /** One frame interval at 30 fps. */
         const val FRAME_MS = 33L

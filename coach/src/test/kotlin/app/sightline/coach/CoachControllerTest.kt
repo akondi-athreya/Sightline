@@ -2,9 +2,11 @@ package app.sightline.coach
 
 import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.guidance.GuidanceVerb
+import app.sightline.coach.score.AestheticResult
 import app.sightline.coach.score.FrameScorer
 import app.sightline.coach.score.NormRect
 import app.sightline.coach.score.SceneFeatures
+import app.sightline.coach.score.findAestheticFrame
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -34,8 +36,11 @@ import org.junit.Test
  * - The detection is passed in alongside the frame, exactly as the analyser will
  *   pass it, because the coach-owned [CoachFrame] carries pixels and metadata
  *   only - it has no `features` field to read a subject out of.
- * - The "aligned" detection is the scanned target box itself, so a subject
- *   exactly inside the target is by construction perfectly framed.
+ * - The "aligned" detection is the pose [walkedToCentre] builds from the target
+ *   the controller actually committed, not a rect the test assumes: the target
+ *   is whatever finder is wired, and under the anchor rule a subject equal to
+ *   its own anchor holds the recommended frame exactly where the scan put it,
+ *   which is not the viewfinder centre.
  * - Commands are counted with `filter { it is ... }`, never by index, so a test
  *   does not break when an unrelated command is added.
  */
@@ -48,11 +53,11 @@ class CoachControllerTest {
     @Test
     fun fullJourney_scansThenGuidesThenAlignsThenCapturesExactlyOnce() {
         val controller = CoachController()
-        val target = targetRect()
+        val anchor = subjectDetection()
         var ts = 0L
 
         // Analysis runs before the user taps the sparkle: nothing is shown.
-        assertTrue(controller.onFrame(frame(ts), subjectDetection()).isEmpty())
+        assertTrue(controller.onFrame(frame(ts), anchor).isEmpty())
         assertEquals(CoachMode.OFF, controller.mode)
 
         // 1. Scan: the yellow box appears, in screen coordinates.
@@ -60,13 +65,22 @@ class CoachControllerTest {
         assertTrue(scanned.rect.isValid())
         assertEquals(CoachMode.WATCHING, controller.mode)
         assertEquals(CoachMode.WATCHING, controller.snapshot().mode)
-        assertNotNull(controller.snapshot().targetFrame)
+        val target = requireNotNull(controller.snapshot().targetFrame) {
+            "a successful scan must commit a frame-space target"
+        }
 
         // 2. Guide: the subject is to the right of the box, so the caption asks
-        //    the user to pan.
-        val offTarget = asDetectRect(offsetBy(target, 0.10f, 0f))
+        //    the user to pan. The first frame after the scan is the anchor - the
+        //    scene the frame was chosen from - and its own caption counts as the
+        //    first instruction of the walk, because the frame it describes is
+        //    already off the viewfinder centre.
         val allCommands = ArrayList<CoachCommand>()
         val guidingCommands = ArrayList<CoachCommand>()
+        ts += FRAME_MS
+        val anchorBatch = controller.onFrame(frame(ts), anchor)
+        guidingCommands.addAll(anchorBatch)
+        allCommands.addAll(anchorBatch)
+        val offTarget = asDetectRect(offsetBy(rectOf(target), 0.10f, 0f))
         repeat(4) {
             ts += FRAME_MS
             val batch = controller.onFrame(frame(ts), offTarget)
@@ -77,9 +91,9 @@ class CoachControllerTest {
         assertTrue("a guidance instruction must be emitted", instructions.isNotEmpty())
         assertEquals(CoachMode.GUIDING, controller.mode)
 
-        // 3. Align: the subject settles exactly inside the box, and the app
-        //    zooms nothing (it is already the right size), arms, and fires.
-        val alignedDetection = asDetectRect(target)
+        // 3. Align: the user pans until the recommended frame's centre is the
+        //    viewfinder's centre, and the app zooms once, arms, and fires.
+        val alignedDetection = walkedToCentre(target, anchor)
         var sawArmed = false
         repeat(60) {
             ts += FRAME_MS
@@ -106,15 +120,16 @@ class CoachControllerTest {
     @Test
     fun captureEmittedExactlyOnce_evenWhenAlignmentHoldsForOneHundredFrames() {
         val controller = CoachController()
-        val target = targetRect()
+        val anchor = subjectDetection()
         var ts = 0L
-        controller.onFrame(frame(ts), subjectDetection())
-        controller.scan()
+        controller.onFrame(frame(ts), anchor)
+        val target = scannedTarget(controller)
+        controller.anchorOnScanScene(anchor, ts + 1L)
 
         // The presenter finishes each capture as soon as it is emitted, which is
         // the case the mode latch alone does NOT cover: the controller returns to
         // WATCHING and keeps receiving perfectly aligned frames.
-        val alignedDetection = asDetectRect(target)
+        val alignedDetection = walkedToCentre(target, anchor)
         var captureCount = 0
         repeat(100) {
             ts += FRAME_MS
@@ -132,12 +147,13 @@ class CoachControllerTest {
     @Test
     fun autoCaptureDisabled_neverCapturesEvenWhenAlignedForever() {
         val controller = CoachController(CoachConfig(enableAutoCapture = false))
-        val target = targetRect()
+        val anchor = subjectDetection()
         var ts = 0L
-        controller.onFrame(frame(ts), subjectDetection())
-        controller.scan()
+        controller.onFrame(frame(ts), anchor)
+        val target = scannedTarget(controller)
+        controller.anchorOnScanScene(anchor, ts + 1L)
 
-        val alignedDetection = asDetectRect(target)
+        val alignedDetection = walkedToCentre(target, anchor)
         var captures = 0
         var armed = false
         repeat(120) {
@@ -436,12 +452,13 @@ class CoachControllerTest {
     @Test
     fun duplicateTimestamp_doesNotAdvanceTheDwell() {
         val controller = CoachController()
-        val target = targetRect()
+        val anchor = subjectDetection()
         var ts = 0L
-        controller.onFrame(frame(ts), subjectDetection())
-        controller.scan()
+        controller.onFrame(frame(ts), anchor)
+        val target = scannedTarget(controller)
+        controller.anchorOnScanScene(anchor, ts + 1L)
 
-        val alignedDetection = asDetectRect(target)
+        val alignedDetection = walkedToCentre(target, anchor)
         // Each "frame" is delivered twice; the dwell must advance once per
         // distinct timestamp, so the capture takes twice as many deliveries.
         var captureCount = 0
@@ -479,10 +496,11 @@ class CoachControllerTest {
         var ts = 0L
         val scene = zoomSceneSubject()
         controller.onFrame(frame(ts), scene)
-        requireNotNull(controller.scan()) { "scan must pick a target" }
+        val target = scannedTarget(controller)
         // The anchor: the scene the frame was chosen from, one frame after the scan. The
-        // frame is a crop of it, and that crop is left of and below the viewfinder centre,
-        // so the coach's first instruction is about bringing it in.
+        // frame is a crop of it, so the coach's first instruction is about bringing it in -
+        // which axis it names is the finder's decision, so the caption is read back below
+        // instead of being assumed.
         ts = 1L
         val firstVerbs = ArrayList<GuidanceVerb>()
         firstVerbs.addAll(
@@ -501,17 +519,29 @@ class CoachControllerTest {
             )
         }
         assertEquals("the same verb must not be re-emitted every frame", 1, firstVerbs.size)
-        assertEquals(GuidanceVerb.MOVE_LEFT, firstVerbs.first())
+        val pan = firstVerbs.first()
+        assertTrue(
+            "the frame sits off the viewfinder centre, so the first caption must ask for a pan",
+            pan.isPan(),
+        )
 
-        // The user pans the other way, so the frame crosses the viewfinder centre: exactly
-        // one new caption, and it is a different verb. The loop is longer than the first one
-        // because the solver has to smooth the box across the pan AND hold the new verb for
-        // its 250 ms persistence window before it is allowed to change.
+        // The user pans the other way, so the frame crosses the viewfinder centre and comes
+        // out the other side: exactly one new caption, and it is the opposite instruction.
+        // The loop is longer than the first one because the solver has to smooth the box
+        // across the pan AND hold the new verb for its 250 ms persistence window before it
+        // is allowed to change.
+        //
+        // The pose is derived from the committed target rather than assumed: mirroring the
+        // subject through the pose that centres the frame puts the frame at the mirror image
+        // of where it was, so every offset reverses sign and whichever axis the solver was
+        // asking about reverses with it.
+        val dx = 2f * (0.5f - target.cx)
+        val dy = 2f * (0.5f - target.cy)
         val otherSide = DetectRect(
-            left = scene.left - 0.20f,
-            top = scene.top,
-            right = scene.right - 0.20f,
-            bottom = scene.bottom,
+            left = scene.left + dx,
+            top = scene.top + dy,
+            right = scene.right + dx,
+            bottom = scene.bottom + dy,
         )
         val secondVerbs = ArrayList<GuidanceVerb>()
         repeat(30) {
@@ -523,7 +553,11 @@ class CoachControllerTest {
             )
         }
         assertEquals("the changed verb must be emitted exactly once", 1, secondVerbs.size)
-        assertEquals(GuidanceVerb.MOVE_RIGHT, secondVerbs.first())
+        assertEquals(
+            "the advice must reverse once the frame is past the centre",
+            oppositeOf(pan),
+            secondVerbs.first(),
+        )
     }
 
     @Test
@@ -548,12 +582,13 @@ class CoachControllerTest {
     @Test
     fun capturing_neverJumpsToArmedWithoutAFrame() {
         val controller = CoachController()
-        val target = targetRect()
+        val anchor = subjectDetection()
         var ts = 0L
-        controller.onFrame(frame(ts), subjectDetection())
-        controller.scan()
+        controller.onFrame(frame(ts), anchor)
+        val target = scannedTarget(controller)
+        controller.anchorOnScanScene(anchor, ts + 1L)
 
-        val alignedDetection = asDetectRect(target)
+        val alignedDetection = walkedToCentre(target, anchor)
         repeat(60) {
             ts += FRAME_MS
             controller.onFrame(frame(ts), alignedDetection)
@@ -689,8 +724,6 @@ class CoachControllerTest {
      */
     @Test
     fun showTarget_isInScreenCoordinates() {
-        val frameRect = asDetectRect(targetRect())
-
         // Identity surface: sensor and view share an aspect, nothing is rotated and
         // the lens is not mirrored.
         val identity = CoachController(
@@ -704,6 +737,12 @@ class CoachControllerTest {
         )
         identity.onFrame(frame(0L), subjectDetection())
         val identityRect = requireNotNull(identity.scan()).rect
+        // The frame-space rect the scan committed, read back from the snapshot rather
+        // than rebuilt from whichever scorer the test remembers: that is the box the
+        // mapping was applied to.
+        val frameRect = requireNotNull(identity.snapshot().targetFrame) {
+            "a successful scan must commit a frame-space target"
+        }
         assertSameRect("an identity surface must not move the box", frameRect, identityRect)
 
         // The portrait phone: 4:3 sensor, 3:4 view, rotated 90 degrees.
@@ -718,15 +757,18 @@ class CoachControllerTest {
         )
         portrait.onFrame(frame(0L), subjectDetection())
         val shown = requireNotNull(portrait.scan()).rect
+        val portraitFrame = requireNotNull(portrait.snapshot().targetFrame) {
+            "a successful scan must commit a frame-space target"
+        }
 
         assertTrue("the mapped box must still be drawable", shown.isValid())
         assertNotEquals(
             "the bracket must be mapped, not echoed back in frame space",
-            frameRect,
+            portraitFrame,
             shown,
         )
-        assertEquals("a 90 degree rotation swaps the box's axes", frameRect.height, shown.width, EDGE_TOLERANCE)
-        assertEquals("a 90 degree rotation swaps the box's axes", frameRect.width, shown.height, EDGE_TOLERANCE)
+        assertEquals("a 90 degree rotation swaps the box's axes", portraitFrame.height, shown.width, EDGE_TOLERANCE)
+        assertEquals("a 90 degree rotation swaps the box's axes", portraitFrame.width, shown.height, EDGE_TOLERANCE)
     }
 
     /**
@@ -750,13 +792,14 @@ class CoachControllerTest {
     @Test
     fun scanDuringACaptureIsRefused() {
         val controller = CoachController()
-        val target = targetRect()
+        val anchor = subjectDetection()
         var ts = 0L
-        controller.onFrame(frame(ts), subjectDetection())
-        controller.scan()
+        controller.onFrame(frame(ts), anchor)
+        val target = scannedTarget(controller)
+        controller.anchorOnScanScene(anchor, ts + 1L)
 
         // Align and let the dwell elapse, so a capture is genuinely in flight.
-        val alignedDetection = asDetectRect(target)
+        val alignedDetection = walkedToCentre(target, anchor)
         repeat(60) {
             ts += FRAME_MS
             controller.onFrame(frame(ts), alignedDetection)
@@ -772,10 +815,9 @@ class CoachControllerTest {
     @Test
     fun speckDetection_belowTheNoiseFloorIsNotASubject() {
         val controller = CoachController()
-        val target = targetRect()
         var ts = 0L
         controller.onFrame(frame(ts), subjectDetection())
-        controller.scan()
+        val target = scannedTarget(controller)
 
         // Far below CoachConfig.minSubjectAreaFraction: a detector artefact.
         val speck = DetectRect(0.50f, 0.50f, 0.51f, 0.51f)
@@ -787,7 +829,7 @@ class CoachControllerTest {
 
         assertTrue("a speck must not start a coaching session", commands.isEmpty())
         assertEquals(CoachMode.WATCHING, controller.mode)
-        assertEquals(target, controller.snapshot().targetFrame?.let { rectOf(it) })
+        assertEquals("a speck must not retarget the scan", target, controller.snapshot().targetFrame)
     }
 
     // ------------------------------------------------------------------
@@ -846,17 +888,24 @@ class CoachControllerTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun scannedTarget_isTheScorersCropBridgedFieldForField() {
-        // The scorer publishes a score-owned NormRect and the solver consumes a
+    fun scannedTarget_isTheFindersCropBridgedFieldForField() {
+        // The finder publishes a score-owned NormRect and the solver consumes a
         // guidance-owned one; CoachController.scoreToGuidance is the only place
         // they meet. Reading the target back out of the snapshot proves the
         // conversion is a pure field-for-field copy: if it reordered, scaled or
         // rounded an edge, one of these four assertions would fail.
+        //
+        // The expectation is the finder's own answer for the scene, because the finder
+        // is what chooses the target now; asserting [FrameScorer]'s crop here would pin
+        // a class the controller no longer consults.
         val controller = CoachController()
         controller.onFrame(frame(0L), subjectDetection())
         requireNotNull(controller.scan())
 
-        val scored = requireNotNull(FrameScorer.best(scene())).winnerCrop
+        val found = findAestheticFrame(scene(), scene().subjectBounds)
+        val scored = requireNotNull((found as? AestheticResult.Found)?.best?.rect) {
+            "the finder must find a frame in this scene"
+        }
         val bridged = requireNotNull(controller.snapshot().targetFrame)
 
         assertEquals(scored.left, bridged.left, CONVERSION_TOLERANCE)
@@ -908,9 +957,12 @@ class CoachControllerTest {
     )
 
     /**
-     * The box the scorer picks for [scene], i.e. the box the user is asked to
-     * fill. Read back from the scorer rather than hard-coded so the test cannot
-     * drift from the scoring rules.
+     * A box of the shape [FrameScorer] used to pick for [scene].
+     *
+     * It is NO LONGER the box the controller scans - the finder chooses that, and a test
+     * that wants it reads [CoachSnapshot.targetFrame] through [scannedTarget]. Only the
+     * tests that need an arbitrary, aspect-plausible rect to push a subject around still
+     * use this, so it must not be read as an expectation about the target.
      */
     private fun targetRect(): NormRect = requireNotNull(FrameScorer.best(scene())).winnerCrop
 
@@ -926,6 +978,30 @@ class CoachControllerTest {
         assertEquals("$message (right)", expected.right, actual.right, tolerance)
         assertEquals("$message (bottom)", expected.bottom, actual.bottom, tolerance)
     }
+
+    /**
+     * The instruction that asks for the opposite move, or [verb] itself when it asks for
+     * none.
+     *
+     * WHY this exists: which axis the coach names depends on where the finder put the
+     * frame, and hard-coding one direction is how a test ends up pinning the fixture
+     * instead of the rule. What the product promises is that panning past the centre
+     * REVERSES the advice, and that is what the tests assert.
+     */
+    private fun oppositeOf(verb: GuidanceVerb): GuidanceVerb = when (verb) {
+        GuidanceVerb.MOVE_LEFT -> GuidanceVerb.MOVE_RIGHT
+        GuidanceVerb.MOVE_RIGHT -> GuidanceVerb.MOVE_LEFT
+        GuidanceVerb.MOVE_UP -> GuidanceVerb.MOVE_DOWN
+        GuidanceVerb.MOVE_DOWN -> GuidanceVerb.MOVE_UP
+        else -> verb
+    }
+
+    /** True for the four instructions that ask the user to move the phone. */
+    private fun GuidanceVerb.isPan(): Boolean =
+        this == GuidanceVerb.MOVE_LEFT ||
+            this == GuidanceVerb.MOVE_RIGHT ||
+            this == GuidanceVerb.MOVE_UP ||
+            this == GuidanceVerb.MOVE_DOWN
 
     private fun asDetectRect(rect: NormRect): DetectRect =
         DetectRect(rect.left, rect.top, rect.right, rect.bottom)

@@ -61,10 +61,18 @@ import org.junit.Test
  *
  * They run again, unchanged in substance, because the redesigned contract makes the fixture
  * valid on its own terms: the recommended frame is a crop of the live view and alignment is
- * the frame's centre reaching the viewfinder's centre. The crop the scorer picks for a centred
- * 0.4-tall subject IS centred, so a mid-grey frame is an aligned frame, and the scene below -
- * three blown-out frames then nine clean ones - is exactly the oscillating alignment these
- * tests are about. The subject's size is no longer part of any rule they exercise.
+ * the frame's centre reaching the viewfinder's centre. The scene below - three blown-out
+ * frames then nine clean ones - is exactly the oscillating alignment these tests are about.
+ * The subject's size is no longer part of any rule they exercise.
+ *
+ * WHAT THE FIXTURE HAD TO LEARN: the pose that puts the frame at the viewfinder's centre is
+ * the finder's answer, not the test's. The old fixture fed one fixed box forever, which was
+ * aligned only because the old scorer's crop for it happened to be centred; the finder places
+ * the frame on the composition instead, so a subject that never moves holds the frame wherever
+ * the scan put it. [Coach.scan] therefore reads the committed target and walks the frame to the
+ * centre with [walkedToCentre], and every frame after that is fed at that pose. The scene's
+ * oscillation is still carried entirely by the exposure channel, so the frame budgets below
+ * are unchanged.
  *
  * WHY THEY ARE WORTH RUNNING: the near-miss tolerance, the bounded attempt and the give-up
  * hand-over are the difference between a coach that takes the photo and one that quietly
@@ -301,6 +309,7 @@ class CoachEscapeTest {
         coach.controller.onCaptureFailed()
 
         assertEquals("a failed capture must resume guidance", CoachMode.GUIDING, coach.controller.mode)
+        coach.reanchor()
         assertTrue(
             "a failed capture must not spend the latch - nothing was photographed",
             coach.controller.snapshot().canCapture,
@@ -395,15 +404,53 @@ class CoachEscapeTest {
         private var armedRun: Int = 0
         private var frameIndex: Int = 0
 
-        /** Feeds the frame the scan will score, then scans. */
+        /**
+         * The pose that puts the recommended frame at the viewfinder's centre.
+         *
+         * Null until [scan] has committed a target: it is derived from the target the
+         * controller chose, so this driver follows whichever finder is wired rather than
+         * assuming a box.
+         */
+        private var aligned: DetectRect? = null
+
+        /** True until the anchor frame after a scan has been fed. */
+        private var anchorPending: Boolean = false
+
+        /**
+         * Feeds the frame the scan will score, scans, then seats the anchor.
+         *
+         * The frame after a scan is the scene the target was chosen from - the solver's
+         * anchor - and every frame after that is fed at [aligned], the pose the coach is
+         * asking the user to reach.
+         */
         fun scan(): Boolean {
             controller.onFrame(frame(unaligned = false), TARGET)
-            return controller.scan() != null
+            val shown = controller.scan() ?: return false
+            val target = requireNotNull(controller.snapshot().targetFrame) {
+                "a successful scan must commit a frame-space target"
+            }
+            aligned = walkedToCentre(target, TARGET)
+            anchorPending = true
+            return shown.rect.isValid()
         }
 
-        /** Feeds one scene frame and records what the controller asked for. */
+        /**
+         * Feeds one scene frame and records what the controller asked for.
+         *
+         * The first frame after a scan is fed at the SCAN scene rather than at [aligned]:
+         * that is the pose the solver takes its anchor from, and the recommended frame's
+         * position is measured relative to it. Feeding the walked pose first would make
+         * the walked pose the anchor, and the frame would then sit wherever the scan put
+         * it - unreachable by construction.
+         */
         fun feed(unaligned: Boolean) {
-            val commands = controller.onFrame(frame(unaligned), TARGET)
+            val subject = if (anchorPending) {
+                anchorPending = false
+                TARGET
+            } else {
+                aligned ?: TARGET
+            }
+            val commands = controller.onFrame(frame(unaligned), subject)
             for (command in commands) {
                 when (command) {
                     is CoachCommand.Capture -> captures++
@@ -422,6 +469,20 @@ class CoachEscapeTest {
             } else {
                 armedRun = 0
             }
+        }
+
+        /**
+         * Re-establishes the anchor after the controller has reset the solver.
+         *
+         * [CoachController.onCaptureFailed] resets the solver on purpose - "re-earning both
+         * from the frames after the failure is what makes the retry a measurement rather
+         * than a memory" - and a reset solver takes its anchor from the next frame it sees.
+         * So the retry needs the scan scene once, exactly as a fresh scan does; without it
+         * the walked pose would BE the anchor and the frame would be measured as sitting
+         * where the scan put it, which is not a pose the fixture ever holds.
+         */
+        fun reanchor() {
+            controller.onFrame(frame(unaligned = false), TARGET)
         }
 
         fun driveToArmed() {

@@ -326,11 +326,17 @@ class RealSessionReplayTest {
         assertEquals("one shot means one lens move, however long it is held", 1, zooms)
         assertEquals("and one photo", 1, captures)
 
-        // The user taps the sparkle again, on a scene that needs more magnification:
-        // they have stepped back, so the region worth framing is smaller. Without a
-        // refreshed budget this second frame could never be realised.
+        // The user taps the sparkle again, on a scene that needs MORE magnification than
+        // the lens is already giving: they have stepped back, so the region worth framing
+        // is smaller, and its frame needs a longer focal length than the first shot's.
+        //
+        // WHY the box is this small: the finder sizes the frame from the analysis, not from
+        // the subject, so a subject that is merely somewhere else can produce a frame the
+        // lens has already reached - and then no zoom is the CORRECT answer, not a stale
+        // budget. The second scene has to be genuinely smaller than the first for this test
+        // to be about the budget at all.
         controller.onCaptureFinished()
-        val smaller = DetectRect(0.300f, 0.350f, 0.500f, 0.650f)
+        val smaller = DetectRect(0.350f, 0.400f, 0.450f, 0.550f)
         timestamp += FRAME_MS
         controller.onFrame(frameAt(timestamp), smaller)
         requireNotNull(controller.scan()) { "the second tap must produce a target" }

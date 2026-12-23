@@ -384,8 +384,10 @@ class GuidanceStabilityTest {
      * ALIGNED harder to reach - or slower, or flappy enough to reset the dwell - would
      * break the shutter without breaking any solver test.
      *
-     * The frame starts a quarter of a preview from the pose the coach is asking for and
-     * is walked there at a hand's pace, then held. One ALIGNED run, one capture.
+     * The frame starts a quarter of a preview from the pose the coach is asking for - on
+     * both axes, because where the frame sits is the finder's decision and it is not
+     * obliged to be off-centre on one axis only - and is walked there at a hand's pace,
+     * then held. One ALIGNED run, one capture.
      */
     @Test
     fun walkingTheFrameToTheCentreReachesAlignedAndFiresExactlyOneCapture() {
@@ -410,18 +412,26 @@ class GuidanceStabilityTest {
         // recommended frame's position is measured against.
         deliver(subject)
 
-        // Off-centre by a quarter of a preview, then walked in over WALK_FRAMES.
+        // Off-centre by a quarter of a preview on both axes, then walked in over
+        // WALK_FRAMES.
         repeat(WALK_FRAMES) { index ->
             val remaining = 1f - (index + 1).toFloat() / WALK_FRAMES
-            // The subject starts RIGHT of the pose that centres the frame, so the frame
-            // sits right of the viewfinder centre and the coach asks for MOVE_LEFT; the
-            // walk is a single monotone pan in, which is the motion the product asks for.
-            deliver(shifted(walked, dx = 0.20f * remaining))
+            // The subject starts right of and below the pose that centres the frame, so
+            // the frame sits off the viewfinder centre; the walk is a single monotone pan
+            // in, which is the motion the product asks for.
+            deliver(shifted(walked, dx = 0.20f * remaining, dy = 0.20f * remaining))
         }
-        assertEquals(
+        // Which axis the coach names first is the finder's answer - it depends on where
+        // the frame was placed - so what is pinned here is that it asks for a pan, and
+        // below that the pan is never reversed. Hard-coding one direction would pin the
+        // fixture instead of the rule.
+        val pan = verbs.first()
+        assertTrue(
             "the walk must start by asking for the pan: $verbs",
-            GuidanceVerb.MOVE_LEFT,
-            verbs.first(),
+            pan == GuidanceVerb.MOVE_LEFT ||
+                pan == GuidanceVerb.MOVE_RIGHT ||
+                pan == GuidanceVerb.MOVE_UP ||
+                pan == GuidanceVerb.MOVE_DOWN,
         )
 
         repeat(HOLD_FRAMES) { deliver(walked) }
@@ -433,7 +443,7 @@ class GuidanceStabilityTest {
         assertEquals(
             "the composition is reached by panning one way, so it is never reversed: $verbs",
             0,
-            verbs.count { it == GuidanceVerb.MOVE_RIGHT },
+            verbs.count { isOpposite(pan, it) },
         )
         assertEquals("one composition, one photograph", 1, captures)
         assertEquals(
@@ -556,12 +566,15 @@ class GuidanceStabilityTest {
             bottom = cy + BOX_HEIGHT / 2f,
         )
 
-        /** [rect] translated by [dx], which is how a pan shows up in the detector's box. */
-        fun shifted(rect: DetectRect, dx: Float): DetectRect = DetectRect(
+        /**
+         * [rect] translated by [dx]/[dy], which is how a pan or a tilt shows up in the
+         * detector's box.
+         */
+        fun shifted(rect: DetectRect, dx: Float, dy: Float = 0f): DetectRect = DetectRect(
             left = rect.left + dx,
-            top = rect.top,
+            top = rect.top + dy,
             right = rect.right + dx,
-            bottom = rect.bottom,
+            bottom = rect.bottom + dy,
         )
 
         fun sine(seconds: Double, period: Double): Float =
