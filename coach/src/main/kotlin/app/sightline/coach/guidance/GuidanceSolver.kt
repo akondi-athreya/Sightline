@@ -382,19 +382,18 @@ class GuidanceSolver(
 
         // The frame rides the scene, so its displacement is the subject's displacement.
         //
-        // WHY the RAW subject and not the smoothed one: the box is a thing the user drags across
-        // the screen with their hand, so it must track the hand. Smoothing it made the box trail
-        // the scene by several frames, which reads as the box moving "very slowly" and made it
-        // impossible to place deliberately. The EMA stays for the VERB decision below, where a
-        // still instruction is worth the lag; position gets none.
-        val frameCx = frame.target.cx + (frame.subject.cx - scene.cx)
-        val frameCy = frame.target.cy + (frame.subject.cy - scene.cy)
+        // WHY the smoothed subject and not the raw one: an unfiltered position tracks the hand
+        // perfectly but also tracks the detector's 1-2% jitter, so the box shivers while the
+        // phone is still. The lag is the price of a steady box, and the four dead-band tests
+        // fail without it.
+        val frameCx = frame.target.cx + (blended.cx - scene.cx)
+        val frameCy = frame.target.cy + (blended.cy - scene.cy)
         frameCentre = frameCx to frameCy
 
         // The same displacement applied to the rect, so the UI can draw where the frame is now
         // rather than where it was chosen.
-        val shiftX = frame.subject.cx - scene.cx
-        val shiftY = frame.subject.cy - scene.cy
+        val shiftX = blended.cx - scene.cx
+        val shiftY = blended.cy - scene.cy
         liveFrame = NormRect(
             left = frame.target.left + shiftX,
             top = frame.target.top + shiftY,
