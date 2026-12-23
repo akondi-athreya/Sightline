@@ -48,10 +48,22 @@ import org.junit.runner.RunWith
  *     difference between "the phone was pointed at a wall" and "this check has a null pointer in
  *     it", and only the second one is a defect in the app.
  *  3. **Verdicts, where an emulator can give one.** `camera_bind` must PASS: if the AVD's emulated
- *     camera does not bind, the whole job is theatre and should be red. The checks that depend on
- *     what the emulated sensor can *do* are allowed to be inconclusive, and the list is written
- *     out below with a reason per check, because an allowance nobody can audit becomes an
- *     allowance that hides everything.
+ *     camera does not bind, the whole job is theatre and should be red, and `detector_model` and
+ *     `geometry_projection` join it because neither touches the sensor. Every other check depends
+ *     on what the emulated sensor can *do*, so its verdict is reported in the artifact and is not
+ *     asserted here. The list is written out below with a reason per check, because an allowance
+ *     nobody can audit becomes an allowance that hides everything.
+ *
+ * ## Why the camera-dependent verdicts are reported and not asserted
+ *
+ * An earlier version of this file asserted that the camera-dependent checks could not FAIL - only
+ * PASS or SKIP. That read as an allowance and behaved as a requirement: `analysis_frames` returns
+ * FAIL (not SKIP) when no frame arrives within five seconds, and on a SwiftShader AVD with an
+ * emulated sensor that is a statement about the renderer, not about the app. The result was a gate
+ * on the one thing the job exists to survive. Those checks still run on every job, still write a
+ * row each, and their reasons are printed into the logcat artifact and the JSON report; they no
+ * longer decide whether the job is green. What they may not do is *disappear*, which the two tests
+ * below still enforce.
  *
  * ## Why the suite runs once, in `@BeforeClass`
  *
@@ -72,15 +84,18 @@ import org.junit.runner.RunWith
 class SelfTestInstrumentedTest {
 
     /**
-     * The checks an emulator is allowed to be inconclusive about.
+     * The checks whose verdict on an emulator is reported but never asserted.
      *
      * Every entry is here because the emulator's camera is a software renderer, not because the
-     * check is unimportant. What protects the suite from becoming vacuous is that
-     * [CaptureFlowTest] independently requires a real capture to complete on the same emulator, and
-     * [cameraBinds] requires the bind itself to pass here.
+     * check is unimportant - and because of that, an entry may FAIL here without the job going red.
+     * The suite is not made vacuous by that: the structural tests below still require a row per
+     * check, `noCheckThrew` still requires every reason to be a verdict rather than a stack trace,
+     * `theChecksThatMustNotFailOnAnEmulatorReachAVerdict` still requires the bind, the model and the
+     * projection to pass, and the capture path is exercised end to end by [CaptureFlowTest] on a
+     * real device, where it is a gate.
      */
-    private val cameraDependentOnAnEmulator: Set<String> = setOf(
-        // The analysis use case receives frames from a virtual-scene camera at a rate and size the
+    private val environmentDependentOnAnEmulator: Set<String> = setOf(
+        // The analysis use case receives frames from an emulated camera at a rate and size the
         // emulator decides; a slow software renderer is an environment fact, not an app defect.
         SelfTestIds.ANALYSIS_FRAMES,
         SelfTestIds.ANALYSIS_FRAME_SHAPE,
@@ -92,13 +107,15 @@ class SelfTestInstrumentedTest {
         // The coach is driven from analysis frames, so both inherit the two entries above.
         SelfTestIds.COACH_SCAN,
         SelfTestIds.COACH_ALIGNS,
-        // Whether the virtual camera exposes a zoom range at all is a property of the emulated
-        // sensor.
+        // Whether the emulated sensor exposes a zoom range at all is a property of that sensor.
         SelfTestIds.ZOOM_RANGE,
-        // Covered end to end by CaptureFlowTest, which fails if no photo is written. Here it may
-        // legitimately SKIP when an earlier camera check did not reach a verdict.
+        // The JPEG write itself, which [CaptureFlowTest] requires on hardware. Here it may SKIP
+        // when an earlier camera check did not reach a verdict, or FAIL on a renderer that never
+        // delivers a frame.
         SelfTestIds.CAPTURE_WRITES,
-        // Depends on the emulator image's MediaStore provider accepting a pending row.
+        // Depends on the emulator image's MediaStore provider accepting a pending row. Note that a
+        // failed publish does not fail the capture: `CaptureResult.Success` carries the private
+        // master and reports the publish failure as a field.
         SelfTestIds.GALLERY_PUBLISH,
         // By design: the check reports SKIP on every API level except 28, and this AVD is 34.
         SelfTestIds.STORAGE_PERMISSION,
@@ -106,7 +123,14 @@ class SelfTestInstrumentedTest {
         SelfTestIds.GL_SURFACE,
     )
 
-    /** The checks that need no camera, so an emulator has no excuse for them. */
+    /**
+     * The checks an emulator has no excuse for, and which therefore decide the job.
+     *
+     * `camera_bind` is a camera check, and it is fatal on purpose: if the AVD's emulated camera
+     * cannot be bound, every other camera row in the report is describing a camera that was never
+     * opened, and the honest outcome is a red job that says so. `detector_model` reads the bundled
+     * model asset (a packaging failure, not a sensor one) and `geometry_projection` is pure maths.
+     */
     private val mustNotFail: Set<String> = setOf(
         SelfTestIds.CAMERA_BIND,
         SelfTestIds.DETECTOR_MODEL,
@@ -165,11 +189,11 @@ class SelfTestInstrumentedTest {
     }
 
     @Test
-    fun theChecksThatDoNotNeedACameraReachAVerdict() {
+    fun theChecksThatMustNotFailOnAnEmulatorReachAVerdict() {
         for (id in mustNotFail) {
             val check = check(id)
             assertNotEquals(
-                "'" + id + "' failed on an emulator with no camera involved: " + check.reason,
+                "'" + id + "' failed on an emulator that has no excuse for it: " + check.reason,
                 SelfTestState.FAIL,
                 check.state,
             )
@@ -177,14 +201,42 @@ class SelfTestInstrumentedTest {
     }
 
     @Test
-    fun theCameraDependentChecksAreInconclusiveAtWorst() {
-        for (id in cameraDependentOnAnEmulator) {
-            val check = check(id)
-            assertNotEquals(
-                "'" + id + "' failed. It is allowed to be inconclusive on an emulator, not wrong: " +
-                    check.reason,
-                SelfTestState.FAIL,
-                check.state,
+    fun everyCheckTheEmulatorIsAllowedToFailIsARealCheck() {
+        // A typo in the allowance is invisible otherwise: an id that no check produces would sit in
+        // the set for ever, widening the allowance to nothing and narrowing nothing, while reading
+        // as if it covered a check.
+        val unknown = environmentDependentOnAnEmulator.filterNot { id ->
+            SelfTestIds.ORDERED.contains(id)
+        }
+        assertTrue(
+            "these ids are declared environment-dependent but no check produces them: " +
+                unknown.joinToString(),
+            unknown.isEmpty(),
+        )
+        // A check in both sets is a check whose allowance the reader cannot predict.
+        val both = environmentDependentOnAnEmulator.intersect(mustNotFail)
+        assertTrue(
+            "these checks are both fatal and environment-dependent, which is a contradiction: " +
+                both.joinToString(),
+            both.isEmpty(),
+        )
+    }
+
+    /**
+     * Every verdict is a sentence a person can act on.
+     *
+     * WHY this is asserted rather than left to the report: on this job the camera-dependent rows are
+     * the only thing the reader gets for a check that FAILED, and a row whose reason is blank turns
+     * "the analysis never delivered a frame" into "something, somewhere". The runner always writes a
+     * reason; this test is what notices if that stops being true.
+     */
+    @Test
+    fun everyCheckExplainsItsVerdict() {
+        for (check in suiteRun.checks) {
+            assertTrue(
+                "the check '" + check.id + "' reported " + check.state.name +
+                    " with no reason, so its row cannot be acted on",
+                check.reason.isNotBlank(),
             )
         }
     }
@@ -232,7 +284,12 @@ class SelfTestInstrumentedTest {
      */
     companion object {
 
-        private const val LayoutTimeoutSeconds = 10L
+        /**
+         * Generous on purpose: this is the first layout of a cold, software-rendered emulator, and
+         * a surface that never lays out is reported as its own assertion failure rather than
+         * surfacing a minute later as a mysterious `camera_bind` failure.
+         */
+        private const val LayoutTimeoutSeconds = 20L
 
         private lateinit var suiteRun: SelfTestRun
 

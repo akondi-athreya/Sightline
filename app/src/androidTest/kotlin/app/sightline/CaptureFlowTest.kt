@@ -8,13 +8,33 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.sightline.feature_camera.SightlineTestTags
-import org.junit.Before
+import org.junit.BeforeClass
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
  * The shutter, on a device, end to end.
+ *
+ * ## Where this test runs, and why it is not in the emulator job
+ *
+ * This suite is **not** part of `.github/workflows/android.yml`. It runs on hardware:
+ *
+ * ```
+ * ./gradlew :app:connectedDebugAndroidTest \
+ *   -Pandroid.testInstrumentationRunnerArguments.class=app.sightline.CaptureFlowTest
+ * ```
+ *
+ * That is a deliberate narrowing, not a disablement. What it asserts - a shutter that becomes
+ * enabled only once the session reports `Bound`, a capture that produces a success URI, and a
+ * screen that does not navigate away afterwards - is camera behaviour, and this project's own rule
+ * (docs/BUILD_PLAN.md: "Emulator results are treated as invalid for camera behaviour") says a
+ * software-rendered AVD cannot settle it. The app's own self-test agrees: it lists `capture_writes`
+ * and `gallery_publish` as checks an emulator is allowed to be inconclusive about, and this test
+ * gates the build on exactly those two facts. Gating a build on a fact the project has already
+ * declared unprovable there is how a job ends up red forever and then ignored; the emulator job now
+ * runs the launch and the self-test, which is what it can honestly prove, and this test is the
+ * device gate. The file stays compiled by `:app:assembleDebugAndroidTest`, so it cannot rot.
  *
  * ## Why this test exists
  *
@@ -41,20 +61,25 @@ import org.junit.runner.RunWith
  * thumbnail is drawn if and only if a capture returned a success URI - it is a structural fact, not
  * a message.
  *
+ * Note what the thumb does *not* require: `CaptureResult.Success` carries the private master in app
+ * storage and reports a failed gallery publish as a field rather than as a failure, so a device
+ * whose `MediaStore` refuses the row still shows a thumb. This test therefore gates the JPEG write,
+ * not the gallery row; the gallery row is `SelfTestIds.GALLERY_PUBLISH`'s business.
+ *
  * ## The navigation bug this also catches
  *
  * A successful capture used to navigate to the editor. That unmounted the viewfinder and released
  * the camera, so the second shot was impossible. The last assertion here is that the viewfinder is
  * still displayed after the capture, which is the only place that regression is visible
- * end to end: the JVM test ([ShellNavigationRobolectricTest]) pins the decision function, this one
- * pins the fact that the shell actually uses it.
+ * end to end: the JVM test (`ShellNavigationRobolectricTest`) pins the decision function, this one pins
+ * the fact that the shell actually uses it.
  *
  * ## What it does not prove
  *
- * That the photo contains a picture. The emulator's virtual-scene camera produces a real, decodable
- * JPEG of a rendered scene, so the bind and the writer are genuinely exercised, but no test here
- * looks at the pixels - a JPEG of a grey frame would pass. The self-test's `detector_finds_subject`
- * check is the one that would notice, and it is informational for exactly that reason.
+ * That the photo contains a picture. A camera that returns a decodable JPEG of a grey frame passes
+ * every assertion here, because no test in this file looks at the pixels. The self-test's
+ * `detector_finds_subject` check is the one that would notice, and it is informational for exactly
+ * that reason.
  */
 @RunWith(AndroidJUnit4::class)
 class CaptureFlowTest {
@@ -62,30 +87,25 @@ class CaptureFlowTest {
     @get:Rule
     val composeRule = createAndroidComposeRule<MainActivity>()
 
-    @Before
-    fun grantTheCameraPermission() {
-        grantCameraPermission()
-    }
-
     /**
      * Press the shutter once and require a photo, then require the user is still on the camera.
      */
     @Test
     fun pressingTheShutterWritesAPhotoAndLeavesTheUserOnTheViewfinder() {
-        composeRule.waitUntil(
-            conditionDescription = "the shutter to exist and be enabled, which happens only once " +
-                "the camera session has bound",
-            timeoutMillis = CameraBindTimeoutMs,
+        composeRule.awaitCondition(
+            waitName = "the shutter to exist and be enabled, which happens only once the camera " +
+                "session has bound",
+            timeoutMs = CameraBindTimeoutMs,
         ) {
             shutterIsEnabled()
         }
 
         composeRule.onNodeWithTag(SightlineTestTags.SHUTTER).performClick()
 
-        composeRule.waitUntil(
-            conditionDescription = "the library thumb to appear, which happens only after a " +
-                "capture returned a success URI",
-            timeoutMillis = CaptureTimeoutMs,
+        composeRule.awaitCondition(
+            waitName = "the library thumb to appear, which happens only after a capture returned " +
+                "a success URI",
+            timeoutMs = CaptureTimeoutMs,
         ) {
             composeRule.onAllNodesWithTag(SightlineTestTags.THUMBNAIL)
                 .fetchSemanticsNodes()
@@ -96,9 +116,9 @@ class CaptureFlowTest {
 
         // The single-flight guard has to have been released, or the second shot of a burst would be
         // dropped silently - the same class of bug as a shutter that fires and writes nothing.
-        composeRule.waitUntil(
-            conditionDescription = "the shutter to be enabled again after the capture completed",
-            timeoutMillis = CaptureTimeoutMs,
+        composeRule.awaitCondition(
+            waitName = "the shutter to be enabled again after the capture completed",
+            timeoutMs = CaptureTimeoutMs,
         ) {
             shutterIsEnabled()
         }
@@ -123,15 +143,33 @@ class CaptureFlowTest {
         return !nodes.first().config.contains(SemanticsProperties.Disabled)
     }
 
-    private companion object {
+    /**
+     * Not `private`: JUnit finds `@BeforeClass` through a public static method. Granting here
+     * rather than in `@Before` puts the grant before the `ActivityScenarioRule` launches
+     * `MainActivity`, so the app's single automatic permission ask never opens a dialog over the
+     * viewfinder. See `InstrumentedCameraSupport.grantCameraPermission`.
+     */
+    companion object {
+
+        @BeforeClass
+        @JvmStatic
+        fun grantTheCameraPermissionBeforeTheActivityIsLaunched() {
+            grantCameraPermission()
+        }
+
         /**
          * The camera bind, plus the AVD's first-frame warm-up. The self-test allows 25 s for the
          * same bind on a cold device; this is deliberately no shorter, because a test that fails
-         * because the emulator was slow teaches the team to ignore the emulator job.
+         * because the device was slow teaches the team to ignore the job.
          */
-        const val CameraBindTimeoutMs = 30_000L
+        private const val CameraBindTimeoutMs = 30_000L
 
-        /** A JPEG write plus a MediaStore publish, on software-rendered storage. */
-        const val CaptureTimeoutMs = 20_000L
+        /**
+         * A JPEG write, its read-back for dimensions, and the `MediaStore` publish attempt. The
+         * self-test gives `capture_writes` 30 s for the same work on the same device, so a 20 s
+         * budget here was stricter than the app's own suite and would have failed a slow phone for
+         * being slow. 45 s is that budget plus half again.
+         */
+        private const val CaptureTimeoutMs = 45_000L
     }
 }

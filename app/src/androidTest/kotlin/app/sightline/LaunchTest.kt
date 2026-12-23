@@ -8,6 +8,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.sightline.feature_camera.SightlineTestTags
 import org.junit.Assert.assertEquals
+import org.junit.BeforeClass
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,6 +29,17 @@ import org.junit.runner.RunWith
  * This test is the cheapest possible thing that closes that hole. It launches the real activity
  * through the real manifest entry point, which is the same path the launcher icon takes.
  *
+ * ## Why the camera permission is granted before the activity is launched
+ *
+ * Without the grant the app does what it is supposed to do - it asks, once, through the system
+ * permission dialog - and that dialog is a second activity on top of this one, which takes
+ * `MainActivity` out of RESUMED and makes the first assertion below fail for a reason that has
+ * nothing to do with the app. Granting in `@BeforeClass` rather than in `@Before` matters: JUnit
+ * runs `@BeforeClass` before the `ActivityScenarioRule` launches the activity, so
+ * `PermissionRequestPolicy.shouldAutoRequest` already sees a granted permission and no dialog is
+ * ever shown. In `@Before` the activity would already be up and the dialog would already be
+ * appearing.
+ *
  * ## What a green result proves, and what it does not
  *
  * Proves: the process starts, `MainActivity.onCreate` completes, the activity reaches RESUMED, the
@@ -35,9 +47,10 @@ import org.junit.runner.RunWith
  * tree. A crash anywhere up to the first frame fails the test, because `ActivityScenario` reports
  * the throwable from `onCreate` instead of hanging.
  *
- * Does not prove: that the camera bound (that is [CaptureFlowTest], which waits for the shutter to
- * enable), that anything was drawn (the emulator renders in software and the test never looks at
- * pixels), or that the app survives a rotation, a process death or a low-memory kill.
+ * Does not prove: that the camera bound (that is `SelfTestInstrumentedTest`'s `camera_bind` row and,
+ * on hardware, [CaptureFlowTest]), that anything was drawn (the emulator renders in software and
+ * the test never looks at pixels), or that the app survives a rotation, a process death or a
+ * low-memory kill.
  */
 @RunWith(AndroidJUnit4::class)
 class LaunchTest {
@@ -62,9 +75,9 @@ class LaunchTest {
             composeRule.activityRule.scenario.state,
         )
 
-        composeRule.waitUntil(
-            conditionDescription = "the viewfinder root to be composed",
-            timeoutMillis = LaunchTimeoutMs,
+        composeRule.awaitCondition(
+            waitName = "the viewfinder root to be composed",
+            timeoutMs = LaunchTimeoutMs,
         ) {
             composeRule.onAllNodesWithTag(SightlineTestTags.VIEWFINDER)
                 .fetchSemanticsNodes()
@@ -79,13 +92,28 @@ class LaunchTest {
         composeRule.onNodeWithTag(SightlineTestTags.PREVIEW).assertIsDisplayed()
     }
 
-    private companion object {
+    /**
+     * Not `private`: JUnit finds `@BeforeClass` through a public static method, and a private
+     * companion object would make the `@JvmStatic` bridge private, so the grant would silently
+     * never run and the permission dialog would be back. The members stay private; only the entry
+     * point is public. Same arrangement as `SelfTestInstrumentedTest`.
+     */
+    companion object {
+
+        @BeforeClass
+        @JvmStatic
+        fun grantTheCameraPermissionBeforeTheActivityIsLaunched() {
+            grantCameraPermission()
+        }
+
         /**
-         * Generous on purpose. The first composition on a cold emulator has to inflate the theme,
-         * create a PreviewView and construct a CoachViewModel; ten seconds is far beyond anything
-         * healthy and still short enough that a hang is reported as a failure rather than a timeout
-         * of the whole job.
+         * Generous on purpose, and more generous than it was. The first composition on a cold,
+         * software-rendered emulator has to inflate the theme, create a `PreviewView`, construct a
+         * `CoachViewModel` and get through CameraX's first bind attempt; ten seconds was a number
+         * chosen on a workstation and it is the wrong number on a SwiftShader AVD. Thirty seconds
+         * is still short enough that a hang is reported as a failure rather than as a job timeout,
+         * and the wait names itself and the status panel when it gives up.
          */
-        const val LaunchTimeoutMs = 10_000L
+        private const val LaunchTimeoutMs = 30_000L
     }
 }

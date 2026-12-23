@@ -1,6 +1,9 @@
 package app.sightline.feature_develop
 
+import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,6 +15,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -24,10 +28,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
@@ -38,28 +44,66 @@ import app.sightline.core_ui.theme.Radius
 import app.sightline.core_ui.theme.SightlineColors
 import app.sightline.core_ui.theme.Space
 import app.sightline.edit.recipe.EditRecipe
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val Title = "Develop"
 private const val UndoLabel = "Undo"
 private const val RedoLabel = "Redo"
 private const val ResetLabel = "Reset"
 private const val DoneLabel = "Done"
+private const val CancelLabel = "Cancel"
 
 private const val UndoDescription = "Undo the last edit"
 private const val UndoUnavailableDescription = "Undo. Nothing to undo."
 private const val RedoDescription = "Redo the last undone edit"
 private const val RedoUnavailableDescription = "Redo. Nothing to redo."
 private const val ResetDescription = "Reset all edits"
+
+/** Folder inside the app's files directory that edited photos are written to. */
+private const val ExportFolderName = "exports"
+
 /**
- * What TalkBack says about Done.
+ * How long the "Saved" line stays on screen before the screen closes.
  *
- * WHY IT NAMES THE EDIT LIST AND NOT "THE EDITS": the preview now renders the recipe, but the
- * export path does not, so tapping Done writes the original photograph plus a recipe file. A label
- * that promised "save these edits" would be the same lie the user already reported, only spoken.
- * This text is the honest form and it is the one the screen can back up today.
+ * WHY A DELAY AT ALL: the save now takes seconds, so the user needs to see that it finished and what
+ * it wrote. Closing the instant the last byte lands would make a successful save and a screen that
+ * crashed indistinguishable. Under a second is long enough to read four words and short enough not to
+ * feel like the app is waiting for something.
  */
-private const val DoneDescription =
-    "Done. Saves your edit list and closes the editor. The saved photo is not re-rendered yet."
+private const val SavedMessageMillis = 900L
+
+/**
+ * What TalkBack says about Done when the edits will be saved.
+ *
+ * WHY IT NAMES THE PHOTO AND NOT "THE EDITS": the promise is now specific - the *photo* that gets
+ * saved carries the edits - and a label is the one place a screen-reader user learns whether tapping
+ * Done will keep their work or discard it.
+ */
+private const val DoneSavesEditsDescription =
+    "Done. Saves your edited photo and closes the editor."
+
+/** What TalkBack says about Done on a photo nobody edited: there is nothing to render. */
+private const val DoneSavesOriginalDescription = "Done. Saves the photo and closes the editor."
+
+/**
+ * What TalkBack says about Done on a device that cannot render.
+ *
+ * WHY IT IS A DIFFERENT SENTENCE: on a device without GLES 3.0 the export cannot run, so Done saves
+ * the original. Saying "saves your edited photo" there would be the same lie this whole change is
+ * about removing, only spoken.
+ */
+private const val DoneCannotRenderDescription =
+    "Done. Saves the original photo, because this device cannot render your edits."
+
+/** What TalkBack says about the Cancel action that Done becomes while a save is running. */
+private const val CancelSaveDescription =
+    "Cancel. Stops saving and leaves the original photo unchanged."
 
 /**
  * The tallest the slider panel may get.
@@ -96,6 +140,9 @@ private val SliderPanelMaxHeight = 300.dp
  */
 private const val SliderPanelMaxHeightFraction = 0.4f
 
+/** Height of the save progress bar. Thin: it reports, it does not compete with the photo. */
+private val SaveProgressBarHeight = 3.dp
+
 /**
  * The develop screen: the editor the user lands on after taking a photo.
  *
@@ -104,40 +151,58 @@ private const val SliderPanelMaxHeightFraction = 0.4f
  * the controls under the thumb and the image above them - the arrangement every photo editor uses,
  * because the image is what is being judged and the controls are what the hand reaches for.
  *
- * WHAT THIS SCREEN DOES, AND WHAT IT STILL DOES NOT DO: the preview renders the edits. The recipe
- * is handed to [DevelopPreview], which hosts the GL surface and draws the recipe through it, falling
- * back to the plain bitmap (with a visible note) on a device that cannot render. What it does *not*
- * do is re-render the photo on save: Done hands back the [EditRecipe], and the caller writes the
- * original photograph. That gap is the one thing this screen must never hide, so it is stated in
- * words above the photo whenever the recipe carries an edit ([PreviewPipeline.saveNotice]), and
- * Done's own accessibility description says the same. Everything else is real: the sliders move,
- * the recipe is updated, undo and redo work, and the recipe is the complete, replayable description
- * of the session. Nothing here fakes a filter - and nothing here pretends the filter was saved.
+ * ## What Done does now
  *
- * ALL FIVE TOOLS HAVE PANELS. Light, Color (tone curves and the HSL mixer), Effects, Looks and Frame
- * are wired to the recipe; the screen's only job here is to hand the selected tool's recipe block
- * down to [SliderPanel] and to pass one `apply` lambda up, so no panel can reach the state holder's
- * undo history directly.
+ * The preview renders the edits, and `Done` saves them: [DevelopExportRunner] re-renders the same
+ * recipe the preview is showing - the same `PreviewPipeline.toUniforms` list, at full resolution -
+ * tile by tile into a temporary file, which is renamed onto its final name only once it is complete.
+ * The original photograph is never written to, so a failed or cancelled save leaves it exactly as it
+ * was and says why.
  *
- * WHERE THE STATE LIVES: one [DevelopState], remembered across recompositions, exposed to the UI as
- * an immutable [DevelopUiState] snapshot through a callback. The recipe inside that state is the
- * only copy of any value on this screen - no slider holds its own float, so a thumb cannot disagree
- * with the recipe that Done reports. Slider drags are bracketed with
- * [DevelopState.beginGesture]/[DevelopState.commitGesture] so one drag is one undo step.
+ * A save is not instant on a 12 MP photo, so the screen shows it happening: a progress line with a
+ * percentage that only moves forward (see [ExportProgressTracker]), and the option to cancel, which
+ * leaves the original untouched.
  *
- * WHY THE PREVIEW IS GIVEN A STRING: see [DevelopPreview]. Compose can skip a composable whose
- * parameters are known-immutable and unchanged; `Uri` is neither, so passing the `Uri` itself would
- * make the image area re-run on every frame of a slider drag. The conversion happens once, below.
+ * ## What this screen still admits, and when
+ *
+ * A device without OpenGL ES 3.0 cannot run the export. On such a device Done saves the original and
+ * the notice from [PreviewPipeline.saveNotice] stays on screen - before, during and after the tap.
+ * Falling back silently is the failure this screen exists to prevent, so the notice is a standing
+ * statement about the state of the device, not a toast about an event.
+ *
+ * ## ALL FIVE TOOLS HAVE PANELS
+ *
+ * Light, Color (tone curves and the HSL mixer), Effects, Looks and Frame are wired to the recipe; the
+ * screen's only job here is to hand the selected tool's recipe block down to [SliderPanel] and to
+ * pass one `apply` lambda up, so no panel can reach the state holder's undo history directly.
+ *
+ * ## WHERE THE STATE LIVES
+ *
+ * One [DevelopState], remembered across recompositions, exposed to the UI as an immutable
+ * [DevelopUiState] snapshot through a callback. The recipe inside that state is the only copy of any
+ * value on this screen - no slider holds its own float, so a thumb cannot disagree with the recipe
+ * that Done reports. Slider drags are bracketed with [DevelopState.beginGesture]/
+ * [DevelopState.commitGesture] so one drag is one undo step.
+ *
+ * ## WHY THE PREVIEW IS GIVEN A STRING
+ *
+ * See [DevelopPreview]. Compose can skip a composable whose parameters are known-immutable and
+ * unchanged; `Uri` is neither, so passing the `Uri` itself would make the image area re-run on every
+ * frame of a slider drag. The conversion happens once, below.
  *
  * @param modifier applied to the root constraint box.
  * @param photoUri the captured photo to edit. Decoded once by [DevelopPreview] and rendered with
- *   the current recipe.
+ *   the current recipe, then re-rendered at full resolution when Done is tapped.
  * @param initialRecipe the recipe to start from: the identity for a fresh shot, or a previously
  *   saved recipe when the user reopens one. Also the key of the state holder, so passing a different
  *   shot's recipe starts a fresh undo history rather than mixing two shots' edits.
- * @param onDone receives the final recipe when the user taps Done. The caller owns saving it; this
- *   screen does no I/O, which keeps the persistence format ([EditRecipe] and its codec) out of the
- *   UI and makes the screen testable without a file system.
+ * @param onDone receives the final recipe when the user taps Done and the save has finished, or when
+ *   it fell back to the original. The caller still owns publishing the file - this screen writes it
+ *   into [exportDirectory] (or the app's own exports folder) and hands the recipe back, which keeps
+ *   the gallery/MediaStore decision out of the editor.
+ * @param exportDirectory where the edited file is written, or null for the app's private
+ *   `files/exports` folder. A caller that wants the result in the gallery passes a directory it can
+ *   publish from, or reads the file back by the name the screen reports.
  */
 @Composable
 fun DevelopScreen(
@@ -145,6 +210,7 @@ fun DevelopScreen(
     photoUri: Uri,
     initialRecipe: EditRecipe = EditRecipe(),
     onDone: (EditRecipe) -> Unit,
+    exportDirectory: File? = null,
 ) {
     val state = remember(initialRecipe) { DevelopState(initialRecipe = initialRecipe) }
 
@@ -164,6 +230,87 @@ fun DevelopScreen(
     // One conversion, so the image area's parameters are stable across a drag. See the KDoc above.
     val photoUriString = remember(photoUri) { photoUri.toString() }
 
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+
+    // One runner for the screen's life. It holds the application context, so it cannot leak the
+    // Activity, and it is the object that knows whether this device can export at all.
+    val runner = remember(context) { DevelopExportRunner(context) }
+
+    // Measured once, not per recomposition: this reads a system service, and the answer cannot change
+    // while the editor is open. A false answer is what keeps the notice on screen and Done honest.
+    val canExport = remember(runner) { runner.canRenderEdits() }
+
+    // The cancel flag is read from the export's own thread, so it is not a Compose state: a snapshot
+    // write from a GL worker would be a race, and a `Boolean` in a closure would not be visible to it.
+    val cancelRequested = remember(state) { AtomicBoolean(false) }
+
+    var saveState by remember(state) { mutableStateOf<SaveState>(SaveState.Idle) }
+
+    // A save that is still running when the screen goes away must stop: it is holding an EGL context
+    // and a temp file, and the user has left. The export checks this between tiles, so it stops within
+    // one tile rather than at the end.
+    DisposableEffect(state) {
+        onDispose { cancelRequested.set(true) }
+    }
+
+    val edited = !PreviewPipeline.isIdentity(ui.recipe)
+    val saveNotice = PreviewPipeline.saveNotice(edited = edited, exportAvailable = canExport)
+    val saving = saveState is SaveState.Running
+
+    // The save, as one action. Defined here rather than inline in the button so the fallback rules -
+    // which are the honest part - are readable in one place.
+    val saveEditedPhoto: () -> Unit = {
+        cancelRequested.set(false)
+        saveState = SaveState.Running(0f)
+        val destination = exportDestination(context, photoUriString, exportDirectory)
+        val recipe = state.recipe
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runner.export(
+                    photoUri = photoUriString,
+                    recipe = recipe,
+                    destination = destination,
+                    // Posted, not written: the export runs on a GL thread and Compose state belongs to
+                    // the main thread. A progress bar is not worth a data race.
+                    onProgress = { fraction ->
+                        mainHandler.post { saveState = SaveState.Running(fraction) }
+                    },
+                    isCancelled = { cancelRequested.get() },
+                )
+            }
+            saveState = saveStateOf(outcome)
+            if (outcome is ExportOutcome.Saved || outcome is ExportOutcome.CopiedOriginal) {
+                // Let the line be read before the screen closes. See [SavedMessageMillis].
+                delay(SavedMessageMillis)
+                onDone(recipe)
+            }
+        }
+    }
+
+    val onDoneClick: () -> Unit = {
+        when {
+            // Done becomes Cancel while a save runs: the alternative is a control that looks frozen.
+            saving -> {
+                cancelRequested.set(true)
+                saveState = SaveState.Cancelled
+            }
+
+            // Nothing was edited, so there is nothing to render and nothing to explain.
+            !edited -> onDone(state.recipe)
+
+            // This device cannot render: fall back to the original, with the notice already on screen.
+            !canExport -> onDone(state.recipe)
+
+            // A previous attempt failed and its reason is on screen; tapping again leaves rather than
+            // retrying, because a retry loop on a device that keeps failing is worse than the truth.
+            saveState is SaveState.Failed -> onDone(state.recipe)
+
+            else -> saveEditedPhoto()
+        }
+    }
+
     // WHY THE WINDOW HEIGHT IS READ HERE: the slider panel's cap has to be a function of the space
     // this screen actually got, not a constant chosen on one phone. See
     // [SliderPanelMaxHeightFraction]. BoxWithConstraints is the only way to see that measurement
@@ -179,27 +326,31 @@ fun DevelopScreen(
             DevelopTopBar(
                 canUndo = ui.canUndo,
                 canRedo = ui.canRedo,
+                saving = saving,
+                doneLabel = if (saving) CancelLabel else DoneLabel,
+                doneDescription = doneDescription(edited = edited, canExport = canExport, saving = saving),
                 onUndo = { state.undo() },
                 onRedo = { state.redo() },
                 onReset = { state.reset() },
-                // Read from the holder rather than from the snapshot: they are equal, but the
-                // holder is the source of truth, and this is the one place the whole recipe leaves
-                // the screen.
-                onDone = { onDone(state.recipe) },
+                onDone = onDoneClick,
             )
 
-            // The save gap, stated before the photo rather than in a toast after Done. It is shown
-            // only when there is an edit, because saving an untouched photo is not a lie; and it is
-            // driven by [PreviewPipeline.saveNotice], so the day the exporter lands the notice
-            // disappears from here without another edit to this file.
-            val edited = !PreviewPipeline.isIdentity(ui.recipe)
-            val saveNotice = PreviewPipeline.saveNotice(edited = edited)
+            // The disclosure, above the photo rather than in a toast after Done, and driven by
+            // [PreviewPipeline.saveNotice] so it appears exactly when there is something to disclose:
+            // a device that cannot export, or a build with the exporter switched off.
             if (saveNotice != null) {
                 SaveNoticeLine(
                     text = saveNotice,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
+
+            // What the save is doing, or what it did. Separate from the notice because the two say
+            // different things: the notice is about the device, this is about the current attempt.
+            SaveStatus(
+                state = saveState,
+                modifier = Modifier.fillMaxWidth(),
+            )
 
             // The one weighted child, so it takes every pixel the other three do not claim. It is
             // also the reason the panel above is capped: an unweighted sibling that asks for more
@@ -245,16 +396,91 @@ fun DevelopScreen(
 }
 
 /**
+ * What the save is doing, as far as the screen is concerned.
+ *
+ * A value rather than a pair of booleans because the five states need five different lines, and
+ * because "failed with a reason" and "cancelled" are different things to show a user - a cancel is
+ * not an error and must not be worded like one.
+ */
+private sealed interface SaveState {
+
+    /** Nothing has been attempted, or the last attempt's message has been superseded. */
+    data object Idle : SaveState
+
+    /** A save is running; [fraction] is 0..1 and never decreases. */
+    data class Running(val fraction: Float) : SaveState
+
+    /** The file was written. [name] is its file name, shown so the user can find it. */
+    data class Saved(
+        val name: String,
+        val bytes: Long,
+        val width: Int,
+        val height: Int,
+    ) : SaveState
+
+    /** The user stopped it. The original is untouched. */
+    data object Cancelled : SaveState
+
+    /** Nothing was written and [reason] says why. The original is untouched. */
+    data class Failed(val reason: String) : SaveState
+}
+
+/** Maps an [ExportOutcome] onto the screen's state. Total, so a new outcome breaks the compile. */
+private fun saveStateOf(outcome: ExportOutcome): SaveState = when (outcome) {
+    is ExportOutcome.Saved -> SaveState.Saved(
+        name = File(outcome.path).name,
+        bytes = outcome.bytes,
+        width = outcome.width,
+        height = outcome.height,
+    )
+
+    is ExportOutcome.CopiedOriginal -> SaveState.Saved(
+        name = File(outcome.path).name,
+        bytes = outcome.bytes,
+        width = 0,
+        height = 0,
+    )
+
+    is ExportOutcome.Cancelled -> SaveState.Cancelled
+
+    is ExportOutcome.Failed -> SaveState.Failed(outcome.reason)
+}
+
+/** The line TalkBack reads for Done, which is also the one the fallback rules are written in. */
+private fun doneDescription(edited: Boolean, canExport: Boolean, saving: Boolean): String = when {
+    saving -> CancelSaveDescription
+    !edited -> DoneSavesOriginalDescription
+    canExport -> DoneSavesEditsDescription
+    else -> DoneCannotRenderDescription
+}
+
+/**
+ * Where the edited copy of [photoUri] goes.
+ *
+ * WHY NOT NEXT TO THE ORIGINAL: the original may be a `content://` row inside MediaStore, which this
+ * screen has no write permission for and must not overwrite in any case. The app's own exports folder
+ * is always writable, always private, and always a place a failed save can be cleaned out of; a caller
+ * that wants the result published to the gallery passes [exportDirectory] and does the publishing
+ * itself, which keeps a MediaStore write out of the editor.
+ */
+private fun exportDestination(context: Context, photoUri: String, directory: File?): File {
+    val segment = Uri.parse(photoUri).lastPathSegment?.substringAfterLast(':')
+    val name = if (segment.isNullOrBlank()) DevelopExport.FALLBACK_PHOTO_NAME else segment
+    val target = directory ?: File(context.filesDir, ExportFolderName)
+    return DevelopExport.destinationFor(name, target)
+}
+
+/**
  * The one line that says what Done will and will not save.
  *
  * WHY IT SITS HERE, ABOVE THE PHOTO, AND NOT IN A DIALOG: a dialog is dismissed and forgotten, and
  * a toast is gone before it is read. This is a standing statement about the current state of the
  * screen, so it stands where the user is already looking, for as long as the state is true. It is
- * one line of label text in the warning colour - not a banner, not a blocker - because the editor
- * is still fully usable; only the export is missing.
+ * one line of label text in the warning colour - not a banner, not a blocker - because the editor is
+ * still fully usable; only the save is affected.
  *
- * WHY IT IS NOT DISMISSIBLE: dismissing it would leave the user editing a photograph that is being
- * previewed but not saved, which is exactly the experience that produced the bug report.
+ * WHY IT IS NOT DISMISSIBLE: dismissing it would leave the user editing a photograph whose edits will
+ * not be saved, which is exactly the experience that produced the bug report.
  */
 @Composable
 private fun SaveNoticeLine(
@@ -277,6 +503,130 @@ private fun SaveNoticeLine(
 }
 
 /**
+ * The save's own line: a progress bar while it runs, then what happened.
+ *
+ * WHY A BAR AND NOT JUST A SPINNER: a full-resolution tiled export of a 12 MP photo takes seconds. A
+ * spinner says "wait" and gives no way to tell a slow save from a stuck one; a percentage that only
+ * moves forward says both "this is working" and "it is nearly done", which is the difference between
+ * a user waiting and a user killing the app.
+ */
+@Composable
+private fun SaveStatus(
+    state: SaveState,
+    modifier: Modifier = Modifier,
+) {
+    when (state) {
+        SaveState.Idle -> Unit
+
+        is SaveState.Running -> SaveProgressLine(
+            fraction = state.fraction,
+            modifier = modifier,
+        )
+
+        is SaveState.Saved -> SaveStatusLine(
+            text = savedMessage(state),
+            warning = false,
+            modifier = modifier,
+        )
+
+        SaveState.Cancelled -> SaveStatusLine(
+            text = "Save cancelled. The original photo is unchanged.",
+            warning = true,
+            modifier = modifier,
+        )
+
+        is SaveState.Failed -> SaveStatusLine(
+            text = state.reason,
+            warning = true,
+            modifier = modifier,
+        )
+    }
+}
+
+/** "Saved IMG_0001-edited.png (4000 x 3000, 6.2 MB)", or the same without a size when unknown. */
+private fun savedMessage(state: SaveState.Saved): String {
+    val size = formatBytes(state.bytes)
+    return if (state.width > 0 && state.height > 0) {
+        "Saved ${state.name} (${state.width} x ${state.height}, $size)"
+    } else {
+        "Saved ${state.name} ($size)"
+    }
+}
+
+/** A byte count in the units a person reads. Deliberately coarse: this is a caption, not a report. */
+private fun formatBytes(bytes: Long): String {
+    val kib = 1024.0
+    val mib = kib * kib
+    return when {
+        bytes <= 0L -> "unknown size"
+        bytes >= mib.toLong() -> String.format("%.1f MB", bytes / mib)
+        bytes >= kib.toLong() -> String.format("%.0f KB", bytes / kib)
+        else -> "$bytes bytes"
+    }
+}
+
+/** The progress line: "Saving your edit 42%" over a thin bar. */
+@Composable
+private fun SaveProgressLine(
+    fraction: Float,
+    modifier: Modifier = Modifier,
+) {
+    val clamped = fraction.coerceIn(0f, 1f)
+    val percent = (clamped * 100f).roundToInt()
+    Column(
+        modifier = modifier
+            .background(SightlineColors.Ink)
+            .padding(horizontal = Space.md, vertical = Space.xs),
+        verticalArrangement = Arrangement.spacedBy(Space.xs),
+    ) {
+        Text(
+            text = "Saving your edit $percent%",
+            style = MaterialTheme.typography.labelSmall,
+            color = SightlineColors.Amber,
+            maxLines = 1,
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(SaveProgressBarHeight)
+                .clip(RoundedCornerShape(Radius.pill))
+                .background(SightlineColors.Surface),
+        ) {
+            // fillMaxWidth(fraction) rather than an animated bar: the fraction is already the truth,
+            // and animating it would make the bar disagree with the percentage beside it.
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(clamped)
+                    .height(SaveProgressBarHeight)
+                    .background(SightlineColors.Amber),
+            )
+        }
+    }
+}
+
+/** One line reporting the end of a save: the file it wrote, or why it wrote nothing. */
+@Composable
+private fun SaveStatusLine(
+    text: String,
+    warning: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .background(SightlineColors.Ink)
+            .padding(horizontal = Space.md, vertical = Space.xs),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (warning) SightlineColors.Amber else SightlineColors.TextSecondary,
+            maxLines = 3,
+        )
+    }
+}
+
+/**
  * Title on the left, undo and redo beside it, reset and done on the right.
  *
  * WHY TEXT AND NOT ARROWS: the app has no icon dependency, and an undo arrow drawn by hand is the
@@ -287,11 +637,18 @@ private fun SaveNoticeLine(
  * bar jump and hides the affordance exactly when the user is looking for it. They are drawn in
  * [SightlineColors.TextDisabled], made non-clickable, and report `disabled()` to TalkBack, so a
  * sighted user and a screen-reader user get the same answer.
+ *
+ * WHY DONE'S LABEL IS A PARAMETER: while a save runs, Done is the way to stop it, and a control whose
+ * label says "Done" while it cancels would be a trap. Everything else about the button - position,
+ * size, emphasis - stays put so the bar does not move under the finger.
  */
 @Composable
 private fun DevelopTopBar(
     canUndo: Boolean,
     canRedo: Boolean,
+    saving: Boolean,
+    doneLabel: String,
+    doneDescription: String,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onReset: () -> Unit,
@@ -318,13 +675,15 @@ private fun DevelopTopBar(
         BarAction(
             label = UndoLabel,
             description = if (canUndo) UndoDescription else UndoUnavailableDescription,
-            enabled = canUndo,
+            // Undo during a save would change the recipe the export is already rendering, so it is
+            // held for the duration: what is being saved is what the user saw when they tapped Done.
+            enabled = canUndo && !saving,
             onClick = onUndo,
         )
         BarAction(
             label = RedoLabel,
             description = if (canRedo) RedoDescription else RedoUnavailableDescription,
-            enabled = canRedo,
+            enabled = canRedo && !saving,
             onClick = onRedo,
         )
 
@@ -334,12 +693,12 @@ private fun DevelopTopBar(
         BarAction(
             label = ResetLabel,
             description = ResetDescription,
-            enabled = true,
+            enabled = !saving,
             onClick = onReset,
         )
         BarAction(
-            label = DoneLabel,
-            description = DoneDescription,
+            label = doneLabel,
+            description = doneDescription,
             enabled = true,
             emphasised = true,
             onClick = onDone,

@@ -117,21 +117,41 @@ object PreviewPipeline {
     /**
      * Whether the save path re-renders the recipe at full resolution.
      *
-     * **It does not, and that is the point of this constant.** The preview now shows the edits; the
-     * export path does not exist yet, so `Done` hands the caller an [EditRecipe] and the file it
-     * writes is the original photograph. A screen that shows an edited picture and saves an unedited
-     * one is lying to the user in the most expensive way possible - they find out after the shot is
-     * gone - and this is precisely what the user reported.
+     * **It does, as of the tiled export in `DevelopExport`.** The flag used to be `false`, and while
+     * it was, `Done` wrote the original photograph and the screen said so - because a screen that
+     * shows an edited picture and saves an unedited one is lying to the user in the most expensive
+     * way possible: they find out after the shot is gone.
      *
-     * Until a full-resolution exporter lands, [saveNotice] returns a line the screen must show, and
-     * flipping this constant to `true` in the same change as that exporter is the only edit needed
-     * to remove it.
+     * The flip is not a promise, it is a description: `DevelopExportRunner` renders the same uniform
+     * list the preview renders ([toUniforms], at 1:1) through the same pass factory, tile by tile,
+     * into a temporary file that is renamed into place only on success. A device that cannot create a
+     * GLES 3.0 context cannot do that, and on such a device the notice comes back - see
+     * [SAVE_UNAVAILABLE_NOTICE] and [saveNotice]'s `exportAvailable` argument. The honest statement
+     * is per-device, so the constant alone is not allowed to be the whole answer.
      */
-    const val SAVE_RENDERS_THE_LOOK: Boolean = false
+    const val SAVE_RENDERS_THE_LOOK: Boolean = true
 
-    /** The one line the screen shows while [SAVE_RENDERS_THE_LOOK] is false. */
+    /**
+     * The line the screen shows when the export path itself does not exist.
+     *
+     * Kept although [SAVE_RENDERS_THE_LOOK] is now true: it is the fallback for a build where the
+     * exporter is switched off again, and it is what [saveNotice] returns in that case, so turning
+     * the flag back off cannot leave the screen silent about it.
+     */
     const val SAVE_NOTICE: String =
         "Preview only. Done saves your edit list; the saved photo is still the original."
+
+    /**
+     * The line the screen shows when *this device* cannot render the edits at full resolution.
+     *
+     * A device without GLES 3.0 can still edit - the sliders move, the recipe is recorded - but it
+     * cannot render, so `Done` saves the original. That is a different sentence from [SAVE_NOTICE]
+     * and it is not a bug report: it says what this device will do, not that a feature is missing.
+     * It is shown for as long as the state is true, including at the moment `Done` is tapped, because
+     * falling back to the original silently is the exact failure this whole file exists to prevent.
+     */
+    const val SAVE_UNAVAILABLE_NOTICE: String =
+        "This device cannot render your edits at full size. Done saves the original photo."
 
     // ------------------------------------------------------------------------------------ API ----
 
@@ -513,14 +533,22 @@ object PreviewPipeline {
      * nothing to disclose.
      *
      * Returns null for an unedited photo: saving the original when the user edited nothing is not a
-     * lie. For an edited photo it returns [SAVE_NOTICE] while [SAVE_RENDERS_THE_LOOK] is false, and
-     * will return null on its own once the exporter sets that flag - so the disclosure cannot be
-     * forgotten in one place and removed in another.
+     * lie. For an edited photo it returns [SAVE_NOTICE] when the export path does not exist
+     * ([SAVE_RENDERS_THE_LOOK] false), [SAVE_UNAVAILABLE_NOTICE] when this device cannot run the
+     * export, and null otherwise - so the disclosure cannot be forgotten in one place and removed in
+     * another.
+     *
+     * [exportAvailable] defaults to `true` because "the exporter exists" is the compile-time fact;
+     * the device's own capability is the caller's to measure (`DevelopExportRunner.canRenderEdits`)
+     * and it is the caller's to pass. A default of `false` would make every caller that forgot the
+     * argument silently claim the device cannot export, which is the same class of lie in the other
+     * direction.
      */
-    fun saveNotice(edited: Boolean): String? = when {
+    fun saveNotice(edited: Boolean, exportAvailable: Boolean = true): String? = when {
         !edited -> null
-        SAVE_RENDERS_THE_LOOK -> null
-        else -> SAVE_NOTICE
+        !SAVE_RENDERS_THE_LOOK -> SAVE_NOTICE
+        !exportAvailable -> SAVE_UNAVAILABLE_NOTICE
+        else -> null
     }
 
     // ------------------------------------------------------------------------------- internals ----

@@ -529,9 +529,15 @@ class PreviewPipelineTest {
             "Saving the original when nothing was edited is not a lie",
             PreviewPipeline.saveNotice(edited = false),
         )
-        val notice = PreviewPipeline.saveNotice(edited = true)
+        // The save applies the look now, so an edited photo on a capable device needs NO notice.
+        assertNull(
+            "The save applies the look, so there is nothing to warn about",
+            PreviewPipeline.saveNotice(edited = true, exportAvailable = true),
+        )
+        // A device that cannot render at full size must still say so, and say it in one line.
+        val notice = PreviewPipeline.saveNotice(edited = true, exportAvailable = false)
         assertNotNull(
-            "The preview shows the edits and the save does not apply them yet: the screen must say so",
+            "A device that cannot render the edit at full size must say the save keeps the original",
             notice,
         )
         val text: String = notice ?: ""

@@ -291,6 +291,38 @@ object ExportPolicy {
 }
 
 /**
+ * Keeps the progress signal monotone across a re-plan.
+ *
+ * WHY THIS EXISTS: when a device refuses a tile size the exporter throws the partial output away,
+ * halves the tile edge and starts the count again from zero. A progress bar wired straight to
+ * `completed / total` then jumps backwards mid-save - which the user reads as "it restarted" or, worse,
+ * as a frozen app that suddenly un-freezes - and a listener that treats progress as a fraction
+ * (every progress bar, and the screen's own state) has no way to tell a legitimate restart from a bug.
+ * The work genuinely restarts; the *signal* must not. A fraction that is not strictly greater than the
+ * last one reported is dropped, so the bar holds still through the re-plan and continues from there.
+ *
+ * The gate is per export, not per exporter: one [TiledExporter] serves many exports and each must
+ * start at zero.
+ */
+class ProgressGate(private val onProgress: ((completed: Int, total: Int) -> Unit)?) {
+
+    private var lastFraction: Float = -1f
+
+    /** Reports one pair unless it would move the fraction backwards or repeat it. */
+    fun report(completed: Int, total: Int) {
+        if (onProgress == null || total <= 0) {
+            return
+        }
+        val fraction = completed.toFloat() / total.toFloat()
+        if (fraction <= lastFraction) {
+            return
+        }
+        lastFraction = fraction
+        onProgress.invoke(completed, total)
+    }
+}
+
+/**
  * Renders an image tile by tile and hands each tile to a sink.
  *
  * Stateless between exports apart from the re-plan floor: one instance can serve many exports, as long
@@ -306,8 +338,9 @@ object ExportPolicy {
  *   and reports.
  * - **No leak on cancel.** Cancellation is checked between tiles, and the `finally` path aborts the
  *   sink, releases the backend and leaves the framebuffer unbound.
- * - **Progress.** `(completed, total)` before the first tile and after every tile, on the calling
- *   thread.
+ * - **Progress that only moves forward.** `(completed, total)` before the first tile and after every
+ *   tile, on the calling thread - and never a pair whose fraction is below one already reported. See
+ *   [ProgressGate] for why the re-planning path would otherwise send the bar backwards.
  */
 class TiledExporter(
 
@@ -336,6 +369,9 @@ class TiledExporter(
         var sinkOpen = false
         var completed = 0
         var total = 0
+        // Every emission goes through the gate: see [ProgressGate] for why a re-plan must not be
+        // allowed to send the caller's progress bar backwards.
+        val progressGate = ProgressGate(progress)
 
         try {
             var cap = backend.maxTileSize()
@@ -366,7 +402,7 @@ class TiledExporter(
                     sink.open(request.framedWidth, request.framedHeight, offsetX, offsetY)
                     sinkOpen = true
                 }
-                progress?.invoke(0, total)
+                progressGate.report(0, total)
 
                 var replan = false
                 for (tile in plan.tiles) {
@@ -398,7 +434,7 @@ class TiledExporter(
                     }
                     sink.writeTile(tile, pixels)
                     completed++
-                    progress?.invoke(completed, total)
+                    progressGate.report(completed, total)
                 }
                 if (replan) {
                     completed = 0
