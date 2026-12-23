@@ -67,6 +67,29 @@ data class GuidanceFrame(
  * detector output, a caller that reads [deltaCx] sees the same damped numbers
  * the decision used.
  *
+ * ## INVARIANT: [liveFrame] and [deltaCx] come from two DIFFERENT filters
+ *
+ * The two are not the same measurement and must not be expected to agree
+ * instant by instant.
+ *
+ * - [liveFrame] is where the box is DRAWN. It is built from a velocity-aware
+ *   position filter, so it follows a deliberate hand movement within one frame
+ *   and absorbs the detector's jitter while the phone is still.
+ * - [deltaCx], [deltaCy] and [verb] are what the solver DECIDES. They are built
+ *   from the slower exponential average described above, because a decision has
+ *   to be stable: a fast signal would let a percent of detector noise cross the
+ *   dead band and flip the instruction.
+ *
+ * WHY they are deliberately different, and not one number published twice: a
+ * box that trails the hand is the 0.9.7 complaint ("the yellow frame is being
+ * moved very slowly"), and an instruction that follows jitter is the reason the
+ * previous attempt at removing the smoothing was reverted. No single alpha can
+ * be both fast enough to draw and slow enough to decide, so for the ~200 ms the
+ * instruction filter needs to catch up the box may already be drawn centred
+ * while the verb still asks for a small pan. That is the intended trade: the
+ * box reports the scene, the verb reports the decision, and a decision that
+ * arrives a fifth of a second late is still actionable.
+ *
  * @property verb the single instruction to show. Always the value that passed
  *   the stability gates, never the raw per-frame decision.
  * @property smoothedSubject the subject box the measurements here were
@@ -77,7 +100,8 @@ data class GuidanceFrame(
  *   subject on the first frame after the last reset. In words: how far the
  *   recommended frame still has to travel, in the viewfinder, to reach the
  *   centre. Positive means the frame sits LEFT of centre and the scene must
- *   travel right. Guaranteed finite.
+ *   travel right. Guaranteed finite. Measured on the INSTRUCTION filter, so on a
+ *   fast move it is a few frames behind [liveFrame]; see the invariant above.
  * @property deltaCy `0.5 - frameCy`, the same measurement on the vertical axis.
  *   Positive means the frame sits ABOVE the centre and the scene must travel
  *   down. Guaranteed finite.
@@ -113,6 +137,11 @@ data class GuidanceState(
      * buffer and the frame moves with it, so the box on screen must move too. Publishing only
      * the crop that was chosen at scan time left the UI drawing a rectangle pinned to the
      * buffer while the picture slid underneath it - which reads as "the box does not pan".
+     *
+     * This is the field an overlay draws, and it is the FAST one: it comes from the solver's
+     * velocity-aware position filter, so it is where the subject is rather than where the
+     * decision filter has caught up to. Do not substitute [deltaCx] for it when drawing - see
+     * the invariant above for why the two disagree on purpose.
      */
     val liveFrame: NormRect? = null,
 )

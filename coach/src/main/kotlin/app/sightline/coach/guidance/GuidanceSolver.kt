@@ -20,7 +20,9 @@ import kotlin.math.max
  * 2. **Decisive, never jittery.** The subject box is smoothed with an exponential
  *    moving average (alpha 0.35) before any decision is taken, and a new correction
  *    verb has to hold for 250 ms before it is shown. A single noisy detector frame
- *    therefore cannot flip the instruction. The window is applied to the correction
+ *    therefore cannot flip the instruction. That average feeds the DECISION only - the
+ *    box the UI draws is filtered separately and much faster, see "Two filters" below.
+ *    The window is applied to the correction
  *    verbs; [GuidanceVerb.ALIGNED] has its own frame-count hysteresis instead, and the
  *    paths that bypass the window entirely (first frame of a session, entering and
  *    leaving the aligned latch, a lost subject) are listed under "Persistence
@@ -60,7 +62,8 @@ import kotlin.math.max
  * scene that is tracked, so the frame's displacement is the subject's displacement:
  *
  * ```
- * frameCentre = targetCentre + (smoothedSubjectCentre - anchorCentre)
+ * frameCentre = targetCentre + (positionFilterCentre - anchorCentre)   // DRAWN
+ * deltaCx     = 0.5 - (target.cx + (blended.cx - anchor.cx))           // JUDGED
  * ```
  *
  * where `anchorCentre` is the subject's centre on the FIRST frame after [reset], i.e.
@@ -75,6 +78,40 @@ import kotlin.math.max
  * impossible on the recorded device session — the subject was 1.38x wider than the box
  * it was told to fit into, and no phone movement can shrink a subject into a box
  * smaller than itself, so `ARMED` was never reached in 92 seconds.
+ *
+ * ## Two filters, because the frame is DRAWN and JUDGED for different reasons
+ *
+ * The same subject centre feeds two questions that pull in opposite directions, so the
+ * solver runs two filters on it and keeps them apart on purpose.
+ *
+ * 1. **Position** — "where do I put the yellow box on screen?" This is a *display*
+ *    question and the only thing that matters is that the box is where the hand is.
+ *    It is answered by [advanceFramePosition]: a one-pole filter whose alpha is a
+ *    function of the measured speed, so it follows a deliberate move in a single frame
+ *    and absorbs the detector's jitter on a still phone.
+ * 2. **Instruction** — "which single verb do I say?" This is a *decision* question and
+ *    the thing that matters is that the answer does not flip. It is answered by the
+ *    plain exponential average in [EMA_ALPHA] on the same measurements, and it feeds
+ *    the dead band, the hysteresis, the reversal window and the [GuidanceVerb.ALIGNED]
+ *    latch exactly as before.
+ *
+ * WHY they must not be one filter. A fast position filter is what the product needs (the
+ * 0.9.7 trace shows the box still creeping six seconds after the hand stopped, because
+ * one alpha of 0.35 needs about seven frames to cover most of a step), but routing the
+ * verb decision through that same fast signal makes the decision a function of one
+ * frame: the dead band would be crossed by a percent of box jitter, the four dead-band
+ * tests fail, and the user hears an instruction stream that contradicts itself. A slow
+ * instruction filter is what the decision needs, but routing the DRAWN box through it is
+ * precisely the lag the owner reported as "the yellow frame is being moved very slowly".
+ * Neither alpha can serve both, so the two signals are separated here rather than
+ * compromised into one.
+ *
+ * The cost is honest and visible: for the ~200 ms the instruction filter is still
+ * catching up, the box can be drawn already centred while the verb still says "pan a
+ * little". That is the correct trade — the box is a measurement of the scene, the verb is
+ * a decision about it, and a decision that arrives a fifth of a second late is still a
+ * decision the user can act on, whereas a box that trails the hand is a box that lies
+ * about where the frame is.
  *
  * ## Priority order (first match wins)
  *
@@ -134,7 +171,9 @@ import kotlin.math.max
  *
  * ## What ALIGNED means: THE FRAME'S CENTRE IS THE VIEWFINDER'S CENTRE
  *
- * Precisely, on the smoothed subject and the learned anchor:
+ * Precisely, on the INSTRUCTION filter's smoothed subject and the learned anchor — the
+ * latch is a decision, so it is taken on the filtered decision signal and never on the
+ * faster position signal that draws the box:
  *
  * ```
  * frameCx = target.cx + (subject.cx - anchor.cx)
@@ -221,6 +260,43 @@ class GuidanceSolver(
 
     /** Smoothed subject box, or null before the first frame / after [reset]. */
     private var smoothed: NormRect? = null
+
+    /**
+     * Centre the POSITION filter currently reports for the subject: what the yellow frame
+     * is drawn from.
+     *
+     * Deliberately not [smoothed]: see the class KDoc section "Two filters". [smoothed] is
+     * the DECISION signal and this is the DISPLAY signal, and they are advanced by
+     * different alphas from the same measurement.
+     */
+    private var positionCx: Float = 0f
+
+    /** Vertical twin of [positionCx]. */
+    private var positionCy: Float = 0f
+
+    /** False before the first frame and after every history drop; then the next measurement seeds it. */
+    private var hasPosition: Boolean = false
+
+    /**
+     * Raw subject centres of the last [POSITION_VELOCITY_BASELINE_FRAMES] frames, oldest
+     * overwritten in a ring.
+     *
+     * WHY a ring of raw measurements rather than the previous filtered value: the speed
+     * has to be measured against where the subject WAS, not against where the filter
+     * thinks it is, or a filter that is already lagging would report its own lag as
+     * speed and never be told to catch up. Fixed-size [FloatArray]s and not a queue of
+     * boxes, because this runs on every preview frame and must not allocate.
+     */
+    private val baselineCx: FloatArray = FloatArray(POSITION_VELOCITY_BASELINE_FRAMES)
+
+    /** Vertical twin of [baselineCx]. */
+    private val baselineCy: FloatArray = FloatArray(POSITION_VELOCITY_BASELINE_FRAMES)
+
+    /** Next slot of the [baselineCx] ring to write, i.e. the oldest sample once the ring is full. */
+    private var baselineWrite: Int = 0
+
+    /** Samples currently held in the ring, saturating at [POSITION_VELOCITY_BASELINE_FRAMES]. */
+    private var baselineCount: Int = 0
 
     /**
      * The subject box on the first frame after [reset]: the scene the target was chosen
@@ -337,7 +413,11 @@ class GuidanceSolver(
      * Where the frame the user is walking sits in the viewfinder right now, as the
      * centre of the rectangle the overlay should draw, or null before the first frame.
      *
-     * This is the target translated by the scene's own movement since it was chosen.
+     * This is the target translated by the scene's own movement since it was chosen, using
+     * the POSITION filter - the same signal [GuidanceState.liveFrame] is built from, and not
+     * the slower instruction filter that [GuidanceState.deltaCx] comes from. It therefore
+     * moves with the hand within a frame, which is what an overlay has to do.
+     *
      * Exposed so the presenter can draw the frame where it actually is, instead of
      * re-deriving an anchor it does not have.
      */
@@ -380,20 +460,23 @@ class GuidanceSolver(
         // it here rather than in reset() means it is always a MEASURED box.
         val scene = anchor ?: blended.also { anchor = it }
 
-        // The frame rides the scene, so its displacement is the subject's displacement.
+        // ---- FILTER 1, the DRAWN position of the yellow frame ----------------------
         //
-        // WHY the smoothed subject and not the raw one: an unfiltered position tracks the hand
-        // perfectly but also tracks the detector's 1-2% jitter, so the box shivers while the
-        // phone is still. The lag is the price of a steady box, and the four dead-band tests
-        // fail without it.
-        val frameCx = frame.target.cx + (blended.cx - scene.cx)
-        val frameCy = frame.target.cy + (blended.cy - scene.cy)
+        // Velocity-aware and driven by the RAW measurement, so a deliberate move is followed
+        // within a frame while detector jitter on a still phone is absorbed. The threshold and
+        // both alphas are documented on [POSITION_STILL_SPEED], [POSITION_MOVING_SPEED],
+        // [POSITION_STILL_ALPHA] and [POSITION_MOVING_ALPHA].
+        advanceFramePosition(frame.subject)
+
+        // The frame rides the scene, so its displacement is the subject's displacement.
+        val shiftX = positionCx - scene.cx
+        val shiftY = positionCy - scene.cy
+        val frameCx = frame.target.cx + shiftX
+        val frameCy = frame.target.cy + shiftY
         frameCentre = frameCx to frameCy
 
         // The same displacement applied to the rect, so the UI can draw where the frame is now
         // rather than where it was chosen.
-        val shiftX = blended.cx - scene.cx
-        val shiftY = blended.cy - scene.cy
         liveFrame = NormRect(
             left = frame.target.left + shiftX,
             top = frame.target.top + shiftY,
@@ -401,9 +484,19 @@ class GuidanceSolver(
             bottom = frame.target.bottom + shiftY,
         )
 
+        // ---- FILTER 2, the JUDGED position the instruction is computed from ---------
+        //
+        // Deliberately the slow EMA on the same measurement, and deliberately NOT the drawn
+        // position above. Everything from here on - the dead band, the hysteresis, the reversal
+        // window, the ALIGNED latch - is a decision, and a decision taken on the fast signal
+        // would be a decision taken on one frame of detector noise. See the class KDoc section
+        // "Two filters".
+        val judgedFrameCx = frame.target.cx + (blended.cx - scene.cx)
+        val judgedFrameCy = frame.target.cy + (blended.cy - scene.cy)
+
         // How far the frame still has to travel to be the centre of the viewfinder.
-        val deltaCx = CENTRE - frameCx
-        val deltaCy = CENTRE - frameCy
+        val deltaCx = CENTRE - judgedFrameCx
+        val deltaCy = CENTRE - judgedFrameCy
         val scaleRatio = publishedZoomRatio(frame.target)
 
         // One frame of the reversal window has gone by. Saturating, because the counter is
@@ -487,6 +580,103 @@ class GuidanceSolver(
     }
 
     /**
+     * Advances the filter that decides where the yellow frame is DRAWN.
+     *
+     * This is a one-pole filter on the subject's centre whose alpha is a function of the
+     * measured speed, and it is the whole answer to "the yellow frame is being moved very
+     * slowly": at a deliberate speed the alpha reaches [POSITION_MOVING_ALPHA] and the box
+     * lands on the measurement in one frame, while at rest it drops to
+     * [POSITION_STILL_ALPHA] and the detector's jitter is absorbed instead of drawn.
+     *
+     * WHY a one-pole filter rather than a Kalman filter or a fixed-lag smoother: the input is
+     * one scalar per axis from a detector that reports at a fixed frame rate, the thing that
+     * has to change is only how much of each new measurement is believed, and a one-pole
+     * filter exposes exactly that as one alpha. A Kalman filter would need a process and a
+     * measurement variance that nobody has measured for this detector, and it would still
+     * have to decide how fast to trust a step - which is the decision encoded here, in a form
+     * a test can read.
+     *
+     * WHY the speed is measured over a baseline of several frames rather than between two
+     * consecutive frames: a single pair of frames cannot tell a 1% detector wobble from a 1%
+     * real move, so the two hypotheses have to be separated over time. Real motion accumulates
+     * linearly with the baseline length; zero-mean jitter does not. See
+     * [POSITION_STILL_SPEED] for the resulting guarantee.
+     *
+     * WHY only the centre and not the whole box: the frame only ever TRANSLATES - its size is
+     * the scorer's choice and the solver never resizes it - so the only quantity that can
+     * move it is the subject's centre. Filtering the four corners independently would make the
+     * box's size wobble with the detector's box-size jitter, which reads as the box breathing.
+     */
+    private fun advanceFramePosition(measured: NormRect) {
+        val speed = measuredSubjectSpeed(measured.cx, measured.cy)
+        if (hasPosition) {
+            val alpha = positionAlpha(speed)
+            positionCx += (measured.cx - positionCx) * alpha
+            positionCy += (measured.cy - positionCy) * alpha
+        } else {
+            // First measurement of a session: there is nothing to filter against, and seeding
+            // from the raw box is what keeps the frame exactly on the anchor the first frame.
+            positionCx = measured.cx
+            positionCy = measured.cy
+            hasPosition = true
+        }
+        baselineCx[baselineWrite] = measured.cx
+        baselineCy[baselineWrite] = measured.cy
+        baselineWrite = (baselineWrite + 1) % POSITION_VELOCITY_BASELINE_FRAMES
+        if (baselineCount < POSITION_VELOCITY_BASELINE_FRAMES) baselineCount += 1
+    }
+
+    /**
+     * The subject's speed in frame-widths per frame, measured across the velocity baseline.
+     *
+     * The displacement is taken between the newest measurement and the OLDEST one held in the
+     * baseline ring, then divided by the full [POSITION_VELOCITY_BASELINE_FRAMES] even while
+     * the ring is still filling. Dividing by the full window is deliberate: a short history
+     * then UNDERSTATES the speed, so a session's first frames smooth rather than follow, which
+     * is the safe direction to be wrong in (following too early costs a shiver, smoothing too
+     * early costs one frame of lag on a move that has only just begun).
+     *
+     * The larger of the two axes is used for both, so the box cannot follow on one axis and
+     * smooth on the other during a diagonal move.
+     */
+    private fun measuredSubjectSpeed(cx: Float, cy: Float): Float {
+        if (baselineCount == 0) return 0f
+        val oldest = if (baselineCount == POSITION_VELOCITY_BASELINE_FRAMES) baselineWrite else 0
+        val dx = abs(cx - baselineCx[oldest])
+        val dy = abs(cy - baselineCy[oldest])
+        return max(dx, dy) / POSITION_VELOCITY_BASELINE_FRAMES
+    }
+
+    /**
+     * Maps a measured speed onto the position filter's alpha: [POSITION_STILL_ALPHA] at or
+     * below [POSITION_STILL_SPEED], [POSITION_MOVING_ALPHA] at or above
+     * [POSITION_MOVING_SPEED], and a straight line in between.
+     *
+     * WHY a ramp rather than a switch: the alpha is a continuous function of a continuous
+     * measurement, so the drawn box never changes behaviour discontinuously as the hand speeds
+     * up or slows down. See [POSITION_MOVING_SPEED].
+     */
+    private fun positionAlpha(speed: Float): Float {
+        val ramp = ((speed - POSITION_STILL_SPEED) / (POSITION_MOVING_SPEED - POSITION_STILL_SPEED))
+            .coerceIn(0f, 1f)
+        return POSITION_STILL_ALPHA + (POSITION_MOVING_ALPHA - POSITION_STILL_ALPHA) * ramp
+    }
+
+    /**
+     * Forgets the position filter and its velocity baseline.
+     *
+     * WHY every history drop clears it: after a lost subject or a new target the baseline
+     * describes a box in a scene that is no longer being measured, and a velocity computed
+     * across that discontinuity would read as a large move and snap the drawn box to the new
+     * measurement. The next usable frame seeds the filter instead.
+     */
+    private fun clearFramePosition() {
+        hasPosition = false
+        baselineCount = 0
+        baselineWrite = 0
+    }
+
+    /**
      * Forgets every piece of history: the smoothing average, the anchor, the emitted
      * state, the pending candidate, both alignment streaks and the clock reference.
      *
@@ -510,6 +700,7 @@ class GuidanceSolver(
         holdStillShown = false
         lastNowMs = null
         frameCentre = null
+        clearFramePosition()
         clearFramingCommitment()
     }
 
@@ -534,6 +725,7 @@ class GuidanceSolver(
         aligned = false
         holdStillShown = false
         frameCentre = null
+        clearFramePosition()
         clearFramingCommitment()
     }
 
@@ -849,6 +1041,10 @@ class GuidanceSolver(
         alignedStreak = 0
         badStreak = 0
         aligned = false
+        // The drawn box has no measurement to follow while the subject is missing, so its
+        // filter and the baseline behind its speed estimate go too: the next real box seeds
+        // both, instead of the box sliding toward a subject that is not there.
+        clearFramePosition()
         clearFramingCommitment()
         return emit(
             verb = GuidanceVerb.SUBJECT_LOST,
@@ -1025,8 +1221,113 @@ class GuidanceSolver(
          */
         const val NO_CEILING: Float = Float.POSITIVE_INFINITY
 
-        /** Weight given to the newest frame by the EMA. 0.35 damps without lagging badly. */
+        /**
+         * Alpha of the INSTRUCTION filter: the exponential average of the subject box that the
+         * verbs, the dead band, the hysteresis, the reversal window and the aligned latch are
+         * all computed from.
+         *
+         * WHY 0.35, and why the drawn box does NOT use it: a decision has to be stable, so this
+         * filter is slow on purpose — roughly seven frames (230 ms at 30 fps) to cover most of a
+         * step, which is exactly what a verb wants and exactly what a DRAWN box must not have.
+         * Measured on the 0.9.7 trace, the drawn box driven by this alpha was still creeping six
+         * seconds after the hand stopped. So this alpha keeps the decision, and
+         * [POSITION_MOVING_ALPHA] / [POSITION_STILL_ALPHA] drive the drawing.
+         *
+         * Do not raise this to remove the drawn box's lag: the four dead-band tests and the
+         * ALIGNED hysteresis are all calibrated against it.
+         */
         private const val EMA_ALPHA = 0.35f
+
+        /**
+         * Alpha of the POSITION filter while the subject is nearly stationary: 0.08.
+         *
+         * WHY this low: at 30 fps a still hand produces a detector box that wanders by a percent
+         * or two of the frame between frames. An alpha of 1.0 (the reverted attempt) tracks that
+         * wander and the box shivers; 0.08 leaves at most an eighth of any one measurement in the
+         * drawn position. Measured over 60 frames of +/-1% jitter that is 0.31% of the frame on a
+         * pseudo-random pattern and 0.08% on a strictly alternating one — about 3 px and 1 px on
+         * a 1080-wide preview, against 0.54% for the old 0.35 average and 1.0% for raw tracking.
+         *
+         * WHY not 0.0: a dead-stopped filter can never correct the small bias between the
+         * detector's idea of the subject and the frame it was anchored on, and it would sit still
+         * through a genuinely slow drift. A small non-zero alpha keeps it converging without
+         * being able to shiver.
+         */
+        private const val POSITION_STILL_ALPHA = 0.08f
+
+        /**
+         * Alpha of the POSITION filter once the subject is moving meaningfully: 1.0.
+         *
+         * WHY exactly 1.0: the whole point of the split is that a deliberate move must not
+         * trail. At the top of the speed band the drawn position IS the measurement, so a step
+         * is on screen on the very next frame (one frame, ~33 ms, instead of the seven frames
+         * ~230 ms the single EMA took) and there is no residue left to creep out afterwards.
+         * Nothing is lost by following exactly here, because the jitter this filter exists to
+         * absorb is by definition slower than [POSITION_MOVING_SPEED].
+         */
+        private const val POSITION_MOVING_ALPHA = 1f
+
+        /**
+         * Speed, in frame-widths per frame, at or below which the subject counts as STILL:
+         * 0.005, i.e. half a percent of the frame per frame, 15% of the frame per second at
+         * 30 fps.
+         *
+         * WHY this is the threshold and how it was chosen. The filter has to separate two
+         * things that look alike in a single pair of frames: detector jitter (the box wanders
+         * 1-2% of the frame in a random direction on a phone that is not moving) and a slow, real
+         * pan. One frame cannot tell them apart, so the speed is measured over a
+         * [POSITION_VELOCITY_BASELINE_FRAMES]-frame baseline: real motion accumulates linearly
+         * with the baseline while zero-mean jitter does not. The worst net displacement a
+         * +/-1% jitter can produce across that baseline is 2% of the frame (the peak-to-peak
+         * swing), i.e. 2%/5 = 0.4% per frame, which sits BELOW this threshold — so jitter of that
+         * size can never lift the filter out of its still alpha, by construction and not by luck.
+         * A hand repositioning a phone moves the box by 2-10% of the frame per frame, an order of
+         * magnitude above the threshold, so it is never mistaken for jitter.
+         *
+         * The deliberate cost of this line, stated plainly: a move of at most
+         * [POSITION_MOVING_SPEED] x [POSITION_VELOCITY_BASELINE_FRAMES] = 5% of the frame,
+         * delivered in ONE frame, is numerically indistinguishable from a jitter spike of the
+         * same size, so it is smoothed rather than followed and closes with the still alpha's
+         * time constant (measured: a 2% step is within 0.5% of its destination in 17 frames,
+         * ~570 ms). Anything at or above 5% of the frame - every move a hand actually makes
+         * when it means to move the phone - settles in one frame. Trading a fraction of a
+         * second on sub-5% nudges for a box that cannot shiver on a still phone is the right
+         * side of that trade, and it is the side the owner's report asks for.
+         */
+        private const val POSITION_STILL_SPEED = 0.005f
+
+        /**
+         * Speed, in frame-widths per frame, at or above which the position filter follows the
+         * measurement exactly: 0.01, i.e. 1% of the frame per frame, 30% of the frame per
+         * second at 30 fps.
+         *
+         * WHY 0.01 and not something safer: it is what makes a realistic step settle in ONE
+         * frame rather than three. A step of S frame-widths measures S/5 per frame across the
+         * baseline, so this ceiling is reached by any step of 5% of the frame or more — and a
+         * deliberate repositioning of the phone is 5-20% of the frame. Anything slower than
+         * that is, by construction, inside the band where the alpha ramps, and the band's
+         * lower end is pinned by the jitter bound on [POSITION_STILL_SPEED] (0.4% per frame),
+         * so this is as narrow as the two hypotheses allow.
+         *
+         * WHY a band and not a single switch point: a binary threshold chatters when the speed
+         * hovers on it, and the drawn box would alternate between following and smoothing on
+         * consecutive frames — a visible stutter. Ramping the alpha linearly from
+         * [POSITION_STILL_SPEED] to this value makes the response continuous, so the box moves
+         * smoothly whether the hand is fast, slow or in between. Everything at or above this
+         * speed is followed with alpha 1.0.
+         */
+        private const val POSITION_MOVING_SPEED = 0.01f
+
+        /**
+         * Number of frames the position filter's speed estimate averages over: 5.
+         *
+         * WHY 5: it sets how much jitter rejection the estimate gets (a factor of 5, see
+         * [POSITION_STILL_SPEED]) and how long a genuinely slow move takes to be recognised (at
+         * most five frames, ~165 ms, before the alpha has ramped up; a large step is recognised
+         * on the first frame because the whole step is already inside the baseline). Five is the
+         * shortest window whose jitter bound (2%/5) sits strictly under the still threshold.
+         */
+        private const val POSITION_VELOCITY_BASELINE_FRAMES = 5
 
         /** How long a new correction verb must hold before it is shown. */
         private const val VERB_PERSIST_MS = 250L
