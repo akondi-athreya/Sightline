@@ -4,6 +4,38 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.7 — 2026-12-23
+
+The build where the yellow frame is finally a frame.
+
+**Fixed — the frame itself**
+- **Every recommended frame was a full-height band.** One expression,
+  `maxHeight = if (na <= 1f) 1f else 1f / na`, was always `1.0` on a landscape sensor, so
+  every candidate spanned the whole picture and the placement clamp pinned it to the top.
+  No scoring change could have fixed it. A 6% edge margin now turns the strip into a
+  rectangle: the traced scene yields a 3:4 frame, 0.495 x 0.880 of the picture, with a
+  centre to aim at.
+- **The box now sticks to the scene.** It was drawn at the crop chosen at scan time,
+  pinned to the buffer while the picture slid underneath — which is what "the box does not
+  pan" meant. The coach publishes the frame's live position and the overlay draws that.
+- **The instruction stops flip-flopping.** Hysteresis (enter at 0.07, release at 0.05,
+  reverse only after 0.12 of travel) and at most one reversal every 24 frames. The traced
+  wobble produced four instruction changes a second; it now produces one.
+- **"Nothing worth framing here"** is a real state, with a busy ring on the sparkle while a
+  scan runs. No path ends in silence any more.
+
+**Added**
+- **`AestheticFinder`** — the frame-finding algorithm rewritten from the owner's spec: real
+  photographic aspects, an edge margin so a frame is never a band, anchored on the subject
+  or the most salient region, deterministic, and it says *why* it chose a frame. It refuses
+  a featureless scene rather than framing a blank wall.
+- The chosen aspect now actually crops the saved photo; the editor's export renders the look
+  at full resolution; the library screen is reachable.
+
+**Known gaps**
+- Poses are not built.
+- Nothing in this build has run on a phone.
+
 ## 0.9.6 — 2026-12-22
 
 The first build that works the way the iPhone app does.
