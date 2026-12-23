@@ -1220,7 +1220,12 @@ class CoachViewModel(
             (previous?.name ?: "none") + "->" + mode.name +
                 " target=" + (if (controller.snapshot().targetFrame != null) "yes" else "no"),
         )
-        if (previous == CoachMode.ARMED && mode != CoachMode.ARMED && !captureEmittedForTarget) {
+        // ARMED -> CAPTURING is the capture succeeding, not a give-up. The old test was
+        // `mode != ARMED`, which counted the capture itself as a give-up and wrote a warning
+        // 1 ms after every automatic photo (see the 0.9.7 session: capture at 16.851, this
+        // warning at 16.852).
+        val gaveUp = mode == CoachMode.GUIDING || mode == CoachMode.WATCHING || mode == CoachMode.OFF
+        if (previous == CoachMode.ARMED && gaveUp && !captureEmittedForTarget) {
             Trace.warn(
                 Trace.AREA_COACH,
                 "autocapture.gaveup",
