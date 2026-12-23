@@ -136,7 +136,8 @@ class CoachSelfTestDriveTest {
             result.commandLog.size,
         )
         assertEquals(
-            "an aligned sequence must take exactly one photo, never zero and never a burst",
+            "an aligned sequence must take exactly one photo, never zero and never a burst. " +
+                "target=" + result.frameTarget + " commands=" + result.commandLog,
             1,
             result.captureCount,
         )
