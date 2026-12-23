@@ -747,7 +747,7 @@ fun stripActionOf(entry: StripSelection, mode: CoachMode, canScan: Boolean): Str
  * wrong axis and rotate the user's photo - a worse defect than an inert chip, and one that would
  * need Android code no test here could compile.
  */
-const val CaptureAppliesShotAspect: Boolean = false
+const val CaptureAppliesShotAspect: Boolean = true
 
 /**
  * Everything the aspect control is allowed to claim, derived in one place.

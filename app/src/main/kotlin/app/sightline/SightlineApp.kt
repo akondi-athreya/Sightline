@@ -239,7 +239,7 @@ fun SightlineApp(
             "capture.host.requested",
             "aspect=" + (aspect?.let(::shotAspectLabel) ?: "none"),
         )
-        when (val result = captureController.capture()) {
+        when (val result = captureController.capture(aspect)) {
             is CaptureResult.Success -> {
                 // The decision lives in `shellAfterCapture` so a JVM test can prove it without a
                 // camera. It returns the destination it was given: a capture fills the thumb and
@@ -433,10 +433,12 @@ private fun savedMessage(success: CaptureResult.Success, aspect: ShotAspect?): S
         null
     }
     val shape = aspect?.let(::shotAspectLabel)
+    // A failed crop keeps the full frame, so say which happened rather than printing "4:5"
+    // beside a photo that is not 4:5.
     val shapeNote = when {
         shape == null -> null
-        CaptureAppliesShotAspect -> shape
-        else -> String.format(Locale.ROOT, "full frame, %s not applied yet", shape)
+        success.hasChosenAspect -> shape
+        else -> String.format(Locale.ROOT, "full frame, %s not applied", shape)
     }
     val detail = listOfNotNull(shapeNote, dimensions).joinToString(", ")
     return if (detail.isEmpty()) {

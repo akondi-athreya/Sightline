@@ -1,6 +1,7 @@
 package app.sightline.camera.session
 
 import android.net.Uri
+import app.sightline.camera.aspect.AspectApplication
 
 /**
  * Outcome of a single still capture.
@@ -27,9 +28,17 @@ sealed class CaptureResult {
     /**
      * A JPEG was written and is readable at [uri].
      *
-     * [width] and [height] are the decoded pixel dimensions as stored on disk, which is what the
-     * later develop/edit stages need; they are reported as 0 when the file could not be measured,
-     * rather than failing an otherwise good capture.
+     * [width] and [height] are the pixel dimensions of the file as the user sees it, i.e. *after* the
+     * EXIF orientation tag is taken into account. That is the number the confirmation prints, and it
+     * is why a portrait shot no longer reports a landscape size. Two consequences worth knowing:
+     *  - When the shot aspect was applied, the pixels on disk are already upright and carry an
+     *    orientation tag of 1, so [width] and [height] are literally the stored size.
+     *  - When nothing was cropped, the file is exactly as CameraX wrote it, so a portrait capture
+     *    still stores a landscape pixel grid plus an orientation tag; [width] and [height] are the
+     *    upright size, and a decoder that ignores EXIF has to swap them back.
+     *
+     * They are reported as 0 when the file could not be measured, rather than failing an otherwise
+     * good capture.
      *
      * [capturedAt] is the wall-clock time the shutter ran, in epoch milliseconds from
      * `System.currentTimeMillis()`. It is taken before the file is written so a slow flush cannot
@@ -42,6 +51,9 @@ sealed class CaptureResult {
      *   because publishing was attempted and failed. Null when publishing succeeded, and null when
      *   no publisher was configured. Carried so the UI can say "saved to app only" and a log has the
      *   cause; it is never shown raw to the user.
+     * @param aspectApplication what happened to the shot aspect the user picked, or null when the
+     *   capture path was not given one by a caller that predates this field. [hasChosenAspect] and
+     *   [aspectFailureReason] are the two answers a confirmation needs from it.
      */
     data class Success(
         val uri: Uri,
@@ -50,7 +62,34 @@ sealed class CaptureResult {
         val capturedAt: Long,
         val galleryUri: Uri? = null,
         val galleryPublishFailure: Throwable? = null,
+        val aspectApplication: AspectApplication? = null,
     ) : CaptureResult() {
+
+        /**
+         * True when the file on disk actually has the shape the user chose.
+         *
+         * WHY this is derived rather than assumed: the chip, the confirmation and this result all
+         * have to agree, and "the user picked 4:5" is not the same fact as "the file is 4:5". When
+         * this is false for a shot whose aspect was requested, the confirmation must say "full
+         * frame" rather than printing the ratio beside a full-frame photo.
+         */
+        val hasChosenAspect: Boolean
+            get() = when (val application = aspectApplication) {
+                null -> false
+                is AspectApplication.NotRequested -> false
+                is AspectApplication.AlreadyMatching -> true
+                is AspectApplication.Cropped -> true
+                is AspectApplication.Failed -> false
+            }
+
+        /**
+         * Why the chosen shape is not in the file, or null when it is (or none was chosen).
+         *
+         * A short, already-human-readable sentence: the crop failed and the uncropped frame was
+         * kept, or the frame was too small to hold the shape. Never a raw exception message.
+         */
+        val aspectFailureReason: String?
+            get() = (aspectApplication as? AspectApplication.Failed)?.reason
 
         /**
          * True when the photo is visible to the gallery. The one flag the UI needs: when it is

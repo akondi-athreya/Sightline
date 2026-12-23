@@ -299,4 +299,262 @@ object CropGeometry {
         val den = denominator.toLong()
         return (2L * value * num + den) / (2L * den)
     }
+
+    // -------------------------------------------------------------------------------------------
+    // The capture-side plan: what to do to a JPEG that has already been written
+    // -------------------------------------------------------------------------------------------
+
+    /**
+     * The EXIF orientation values, restated as plain integers.
+     *
+     * WHY restated instead of imported from `androidx.exifinterface.media.ExifInterface`: this
+     * object is compiled and tested on a plain JVM, and pulling in an Android class to name eight
+     * constants would take the whole rotation contract off the JVM test bench. The numbers are
+     * fixed by the EXIF specification (they are the tag's values, not an implementation detail),
+     * so restating them here costs nothing and keeps [exifTransform] provable without a device.
+     */
+    private const val ORIENTATION_NORMAL = 1
+    private const val ORIENTATION_FLIP_HORIZONTAL = 2
+    private const val ORIENTATION_ROTATE_180 = 3
+    private const val ORIENTATION_FLIP_VERTICAL = 4
+    private const val ORIENTATION_TRANSPOSE = 5
+    private const val ORIENTATION_ROTATE_90 = 6
+    private const val ORIENTATION_TRANSVERSE = 7
+    private const val ORIENTATION_ROTATE_270 = 8
+
+    /**
+     * Reads an EXIF orientation tag value as the transform that makes the stored pixels upright.
+     *
+     * WHY this mapping exists at all: CameraX writes a portrait shot as *landscape pixels* plus an
+     * orientation tag of 6 (rotate 90 clockwise). Decoding that file yields a 4080x3060 bitmap that
+     * looks sideways. Cropping those pixels to 3:4 with [centerCrop] would take a 2295x3060 strip
+     * out of the middle of a sideways photo - the crop lands on the wrong axis and the result is a
+     * rotated picture. The tag has to be part of the geometry, so it is converted here into the one
+     * thing [cropForRotation] understands: a count of clockwise quarter turns.
+     *
+     * THE MIRRORED ORIENTATIONS are folded onto the same rule: every one of 2, 4, 5 and 7 is
+     * "rotate by N quarter turns, then flip horizontally". That is not an approximation, it is an
+     * identity of the EXIF set - 4 (flip vertical) is 180 degrees plus a horizontal flip, 5
+     * (transpose) is 90 degrees plus a horizontal flip, 7 (transverse) is 270 degrees plus a
+     * horizontal flip. A horizontal flip leaves the *frame size* and the *centre* alone, so the
+     * centred crop rect computed from [quarterTurns] is still the right rect for a mirrored frame;
+     * only the pixels need the extra flip, which is why [ExifTransform.mirrored] is carried
+     * separately rather than being turned into extra turns.
+     *
+     * An unknown or absent tag (0, or anything outside 1..8) is treated as upright, which is what
+     * every decoder does with a tag it does not recognise.
+     */
+    fun exifTransform(orientation: Int): ExifTransform = when (orientation) {
+        ORIENTATION_FLIP_HORIZONTAL -> ExifTransform(quarterTurns = 0, mirrored = true)
+        ORIENTATION_ROTATE_180 -> ExifTransform(quarterTurns = 2, mirrored = false)
+        ORIENTATION_FLIP_VERTICAL -> ExifTransform(quarterTurns = 2, mirrored = true)
+        ORIENTATION_TRANSPOSE -> ExifTransform(quarterTurns = 1, mirrored = true)
+        ORIENTATION_ROTATE_90 -> ExifTransform(quarterTurns = 1, mirrored = false)
+        ORIENTATION_TRANSVERSE -> ExifTransform(quarterTurns = 3, mirrored = true)
+        ORIENTATION_ROTATE_270 -> ExifTransform(quarterTurns = 3, mirrored = false)
+        ORIENTATION_NORMAL -> ExifTransform(quarterTurns = 0, mirrored = false)
+        else -> ExifTransform(quarterTurns = 0, mirrored = false)
+    }
+
+    /**
+     * Works out what has to happen to a JPEG that is already on disk so that it ends up showing
+     * [target].
+     *
+     * This is the capture path's decision, made once, before any pixels are touched, and it is pure
+     * so the decision itself is testable: which way the frame has to be turned, whether a crop is
+     * needed at all, and the size the file will have afterwards.
+     *
+     * @param storedWidth the width of the pixel grid *as stored in the file*, i.e. what
+     *   `BitmapFactory` with `inJustDecodeBounds` reports. It is NOT the on-screen width of a
+     *   portrait shot.
+     * @param storedHeight the stored height, same convention.
+     * @param target the shape the user picked.
+     * @param exifOrientation the file's `TAG_ORIENTATION` value, as read from the file. See
+     *   [exifTransform] for why it must be passed in rather than assumed.
+     */
+    fun planCaptureCrop(
+        storedWidth: Int,
+        storedHeight: Int,
+        target: ShotAspect,
+        exifOrientation: Int,
+    ): CaptureCrop {
+        val transform = exifTransform(exifOrientation)
+        val frameWidth = if (transform.swapsAxes) storedHeight else storedWidth
+        val frameHeight = if (transform.swapsAxes) storedWidth else storedHeight
+        return CaptureCrop(
+            aspect = target,
+            transform = transform,
+            frameWidth = frameWidth,
+            frameHeight = frameHeight,
+            rect = cropForRotation(
+                width = storedWidth,
+                height = storedHeight,
+                target = target,
+                quarterTurns = transform.quarterTurns,
+            ),
+        )
+    }
+}
+
+/**
+ * How a JPEG's stored pixels have to be turned to be seen upright, from its EXIF orientation tag.
+ *
+ * [quarterTurns] is clockwise quarter turns, the same convention [CropGeometry.cropForRotation]
+ * takes; [mirrored] means "and then flip horizontally". Both are applied *before* the crop, so the
+ * crop rect and the pixels it is applied to live in the same frame - see [CropGeometry.exifTransform]
+ * for why that is the whole point.
+ */
+data class ExifTransform(val quarterTurns: Int, val mirrored: Boolean) {
+
+    /** The turn count normalised into 0..3, so a negative or large value still means something. */
+    val turns: Int get() = ((quarterTurns % 4) + 4) % 4
+
+    /** True when the turn count swaps the axes, i.e. the upright frame is `height x width`. */
+    val swapsAxes: Boolean get() = turns % 2 == 1
+
+    /** True when the pixels need any work at all to be upright. */
+    val needsTransform: Boolean get() = turns != 0 || mirrored
+}
+
+/**
+ * What the capture path should do to one written JPEG to give it a chosen shot aspect.
+ *
+ * Produced by [CropGeometry.planCaptureCrop] and consumed by the cropper: [rect] is the region to
+ * keep, expressed in the pixel frame of the *upright* image (the image after [transform]), and
+ * [frameWidth] x [frameHeight] is the size of that upright image. A caller that crops without
+ * applying [transform] first is cropping the wrong frame - that is the "sideways photo" defect, and
+ * the reason these two values travel together instead of being derived at the call site.
+ */
+data class CaptureCrop(
+    val aspect: ShotAspect,
+    val transform: ExifTransform,
+    val frameWidth: Int,
+    val frameHeight: Int,
+    val rect: CropGeometry.IntRect,
+) {
+
+    /** True when the frame has room for a crop of [aspect], i.e. [rect] is non-empty. */
+    val canCrop: Boolean get() = !rect.isEmpty
+
+    /** True when the upright frame already *is* [aspect]: cropping would change nothing. */
+    val coversWholeFrame: Boolean
+        get() = canCrop && rect.width == frameWidth && rect.height == frameHeight
+
+    /** True when pixels have to be rewritten: there is a crop to make and it is not the whole frame. */
+    val needsCrop: Boolean get() = canCrop && !coversWholeFrame
+
+    /** The upright width the file will have after the crop, or has now if nothing is cropped. */
+    val outputWidth: Int get() = if (needsCrop) rect.width else frameWidth
+
+    /** The upright height the file will have after the crop, or has now if nothing is cropped. */
+    val outputHeight: Int get() = if (needsCrop) rect.height else frameHeight
+}
+
+/**
+ * How the chosen shot aspect was applied to the file a capture wrote.
+ *
+ * WHY this is a type and not a nullable field: "the user picked 4:5 and got a 4:5 file", "the user
+ * picked 4:5 and the file already was 4:5", and "the user picked 4:5 and the crop failed, so the
+ * file is the full frame" are three different facts, and the confirmation text has to say which one
+ * happened. A boolean would collapse the third into the first - which is exactly the class of lie
+ * this change exists to remove - and a null would make "no aspect chosen" and "aspect chosen but not
+ * applied" indistinguishable.
+ *
+ * [width] and [height] are the upright pixel dimensions of the file that was written, in every case,
+ * so a caller can report a size without asking which variant it has.
+ */
+sealed class AspectApplication {
+
+    /** Upright pixel width of the file on disk. */
+    abstract val width: Int
+
+    /** Upright pixel height of the file on disk. */
+    abstract val height: Int
+
+    /** No shot aspect was requested; the file is the whole frame. */
+    data class NotRequested(
+        override val width: Int,
+        override val height: Int,
+    ) : AspectApplication()
+
+    /** The frame already had the requested shape, so the file was left exactly as CameraX wrote it. */
+    data class AlreadyMatching(
+        val aspect: ShotAspect,
+        override val width: Int,
+        override val height: Int,
+    ) : AspectApplication()
+
+    /** The pixels were turned upright and cut to [aspect]. */
+    data class Cropped(
+        val aspect: ShotAspect,
+        val quarterTurns: Int,
+        val mirrored: Boolean,
+        override val width: Int,
+        override val height: Int,
+    ) : AspectApplication()
+
+    /**
+     * The requested shape is NOT in the file.
+     *
+     * [width] and [height] are the *original* upright dimensions, because the uncropped file was
+     * kept: a failed crop must never cost the user the photograph. [reason] is a short,
+     * already-human-readable explanation for the UI and the log.
+     */
+    data class Failed(
+        val aspect: ShotAspect,
+        val reason: String,
+        val cause: Throwable?,
+        override val width: Int,
+        override val height: Int,
+    ) : AspectApplication()
+
+    companion object {
+
+        /** The plan already has the requested shape. */
+        fun alreadyMatching(plan: CaptureCrop): AspectApplication = AlreadyMatching(
+            aspect = plan.aspect,
+            width = plan.frameWidth,
+            height = plan.frameHeight,
+        )
+
+        /** The crop ran and wrote a file of [width] x [height]. */
+        fun cropped(plan: CaptureCrop, width: Int, height: Int): AspectApplication = Cropped(
+            aspect = plan.aspect,
+            quarterTurns = plan.transform.turns,
+            mirrored = plan.transform.mirrored,
+            width = width,
+            height = height,
+        )
+
+        /**
+         * The crop was attempted and did not happen. The file is the uncropped capture, so the
+         * dimensions reported are the original ones and [cause] is kept for the log.
+         */
+        fun failed(plan: CaptureCrop, cause: Throwable?): AspectApplication = Failed(
+            aspect = plan.aspect,
+            reason = describeCropFailure(aspect = plan.aspect, cause = cause),
+            cause = cause,
+            width = plan.frameWidth,
+            height = plan.frameHeight,
+        )
+
+        /** The frame is too small to hold [CaptureCrop.aspect] at all; no crop was attempted. */
+        fun tooSmall(plan: CaptureCrop): AspectApplication = Failed(
+            aspect = plan.aspect,
+            reason = "the " + plan.frameWidth + "x" + plan.frameHeight + " frame is too small to " +
+                "hold a " + plan.aspect.label() + " crop; the uncropped frame was kept",
+            cause = null,
+            width = plan.frameWidth,
+            height = plan.frameHeight,
+        )
+    }
+}
+
+/**
+ * The one-line reason a crop did not happen, naming the class of the throwable rather than its
+ * message: a message can be null, can be in a vendor's words, and can carry a file path.
+ */
+private fun describeCropFailure(aspect: ShotAspect, cause: Throwable?): String {
+    val detail = if (cause == null) "no cause reported" else cause.javaClass.simpleName
+    return "could not crop to " + aspect.label() + " (" + detail + "); the uncropped frame was kept"
 }

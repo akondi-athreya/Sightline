@@ -20,6 +20,10 @@ dependencies {
     implementation(project(":edit"))
     implementation(project(":core-ui"))
     implementation(libs.androidx.core.ktx)
+    // The thumbnail decode is suspend and runs on Dispatchers.IO, and the delete/read are handed to
+    // a coroutine scope from the composition. Declared rather than relied on transitively: the
+    // screen names kotlinx.coroutines types directly, so it owns the dependency.
+    implementation(libs.kotlinx.coroutines.android)
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
     implementation(libs.compose.ui.graphics)

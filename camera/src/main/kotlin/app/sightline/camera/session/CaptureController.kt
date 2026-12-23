@@ -15,13 +15,21 @@ import android.app.Fragment
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
 import android.util.Log
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.core.content.ContextCompat
+import androidx.exifinterface.media.ExifInterface
+import app.sightline.camera.aspect.AspectApplication
+import app.sightline.camera.aspect.CaptureCrop
+import app.sightline.camera.aspect.CropGeometry
+import app.sightline.camera.aspect.ExifTransform
+import app.sightline.camera.aspect.ShotAspect
 import app.sightline.trace.Trace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -32,6 +40,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executor
@@ -79,7 +88,9 @@ import kotlin.coroutines.resume
  *
  * [uriForFile] and [galleryPublisher] are parameters with defaults and the provider lambda stays
  * last, so the existing `CaptureController(context) { imageCapture }` call sites keep meaning what
- * they meant, and a test can substitute a publisher that fails.
+ * they meant, and a test can substitute a publisher that fails. [shotCropper] follows the same
+ * rule: it defaults to the real Android implementation and exists as a seam because `Bitmap` and
+ * `ExifInterface` cannot be constructed on a plain JVM.
  *
  * Separately: [capture] never throws a capture failure. Every failure path, including bugs inside
  * CameraX, comes back as [CaptureResult.Failure] so the viewfinder cannot be taken down by a failed
@@ -95,6 +106,28 @@ import kotlin.coroutines.resume
  * [legacyWritePermissionRequester] on the first save that needs it, and - if the grant does not
  * arrive - reports a result whose message names the setting to change instead of saying "publish
  * failed". On API 29+ none of this runs: the modern publish path needs no storage permission.
+ *
+ * ## The shot aspect
+ *
+ * [capture] takes the shape the user picked ([ShotAspect], or null for "whatever the sensor gives")
+ * and applies it to the file that was just written, *before* the gallery copy is made - so the
+ * gallery copy is the cropped one. The geometry is not re-derived here: it comes from the tested
+ * [CropGeometry.planCaptureCrop], which is the same unit the preview viewport is computed from, so
+ * the photo matches what was framed.
+ *
+ * The rotation rule, stated once because it is the part most likely to be got wrong: CameraX writes
+ * a portrait shot as *landscape pixels plus an EXIF orientation tag*. Cropping the pixels without
+ * honouring that tag cuts the frame on the wrong axis and hands the user a sideways photograph. The
+ * plan therefore carries the tag's quarter turns, the pixels are turned upright first, the crop rect
+ * is applied in that upright frame, and the rewritten file is saved with an orientation tag of
+ * [ExifInterface.ORIENTATION_NORMAL] because its pixels are now upright. A file that needs no crop
+ * is not touched at all, so its original tag stays exactly as CameraX wrote it.
+ *
+ * The keep-on-failure rule: a crop can only ever improve a photo that already exists, so it must
+ * only ever fail *backwards*. If it throws, the master is left exactly as CameraX wrote it, the
+ * failure is reported as [AspectApplication.Failed] with the original dimensions and a reason, and
+ * the gallery copy is made from the uncropped master. Nothing on this path deletes the user's
+ * photograph.
  *
  * ## Cancellation
  *
@@ -112,6 +145,7 @@ class CaptureController(
     private val galleryPublisher: GalleryPublisher = MediaStoreWriter(context),
     private val legacyWritePermissionRequester: LegacyWritePermissionRequester =
         ActivityLegacyWritePermissionRequester(context),
+    private val shotCropper: ShotCropper = AndroidShotCropper(),
     private val onCaptureAbandoned: ((CaptureOutcome) -> Unit)? = null,
     private val imageCaptureProvider: () -> ImageCapture?,
 ) {
@@ -131,8 +165,12 @@ class CaptureController(
      * The gallery detail is dropped here; [captureDetailed] keeps it. This overload exists because
      * the viewfinder only needs the [CaptureResult], and changing every call site to a new type for
      * a diagnostic it does not read yet would be churn.
+     *
+     * @param aspect the shape the user picked, or null to keep the whole sensor frame. It is applied
+     *   to the file before it is published, and it can only ever fail towards the uncropped photo -
+     *   see the class KDoc.
      */
-    suspend fun capture(): CaptureResult = captureDetailed().result
+    suspend fun capture(aspect: ShotAspect? = null): CaptureResult = captureDetailed(aspect).result
 
     /**
      * Captures one JPEG and returns the result *and* what happened on the gallery side.
@@ -151,14 +189,16 @@ class CaptureController(
      * job is cancelled by the time the capture finishes, the finished [CaptureOutcome] is handed to
      * [onCaptureAbandoned] (and logged) so the app can still say "your photo was saved". The return
      * value is still produced for the non-cancelled case, which is every ordinary shutter press.
+     *
+     * @param aspect the shape the user picked, or null to keep the whole sensor frame.
      */
-    suspend fun captureDetailed(): CaptureOutcome {
+    suspend fun captureDetailed(aspect: ShotAspect? = null): CaptureOutcome {
         val callerJob = coroutineContext[Job]
         val reported = AtomicBoolean(false)
         val outcome = try {
             withContext(NonCancellable) {
                 val completed = try {
-                    captureInternal()
+                    captureInternal(aspect)
                 } catch (cancellation: CancellationException) {
                     // Unreachable while the NonCancellable wrapper is in place; rethrown rather
                     // than swallowed so structured concurrency still means something.
@@ -186,7 +226,7 @@ class CaptureController(
         return outcome
     }
 
-    private suspend fun captureInternal(): CaptureOutcome {
+    private suspend fun captureInternal(aspect: ShotAspect?): CaptureOutcome {
         // The shutter, from the camera's own side. The UI logs the tap; this logs whether the tap
         // ever reached a bound use case, which is the difference between "the button is dead" and
         // "the capture failed".
@@ -274,7 +314,20 @@ class CaptureController(
             )
             return failed("The captured JPEG could not be read back; the file was discarded.", null)
         }
-        Log.i(TAG, "Master written: ${outputFile.absolutePath} (${dimensions.first}x${dimensions.second})")
+        Log.i(
+            TAG,
+            "Master written: ${outputFile.absolutePath} " +
+                "(stored ${dimensions.first}x${dimensions.second})",
+        )
+
+        // The shot aspect is applied here: to the file that was just written, and *before* the
+        // publish below, so the gallery copy is the cropped one. Doing it after the publish would
+        // leave the user's gallery showing a different photo from the one the app keeps and edits.
+        val aspectApplication = applyShotAspect(
+            master = outputFile,
+            storedDimensions = dimensions,
+            aspect = aspect,
+        )
 
         // The master is on disk and readable. Publish a *copy* now; the master stays put whatever
         // happens below, which is why a publish failure is reported as a field and not as a
@@ -284,11 +337,12 @@ class CaptureController(
         val uri = outcome.uri ?: uriForFile(outputFile)
         val success = CaptureResult.Success(
             uri = uri,
-            width = dimensions.first,
-            height = dimensions.second,
+            width = aspectApplication.width,
+            height = aspectApplication.height,
             capturedAt = capturedAt,
             galleryUri = gallery?.uri,
             galleryPublishFailure = gallery?.failure,
+            aspectApplication = aspectApplication,
         )
         // The three facts that decide whether the user can find the photo: how big the file is,
         // its pixel size, and whether a gallery row exists. A null gallery URI is the single most
@@ -299,6 +353,8 @@ class CaptureController(
             "file=" + outputFile.name +
                 " bytes=" + outputFile.length() +
                 " size=" + success.width + "x" + success.height +
+                " aspect=" + (aspect?.label() ?: "none") +
+                " crop=" + aspectApplication.javaClass.simpleName +
                 " galleryUri=" + (success.galleryUri?.toString() ?: "null") +
                 (if (success.galleryUri == null) " galleryFailure=" + galleryLabel(success) else ""),
         )
@@ -306,6 +362,143 @@ class CaptureController(
             result = success,
             galleryPublish = gallery,
         )
+    }
+
+    /**
+     * Gives the written master the shape the user picked, and reports what actually happened.
+     *
+     * The decision is [CropGeometry.planCaptureCrop]'s, not this function's: it is handed the stored
+     * pixel size and the file's own EXIF orientation, so a portrait shot - landscape pixels plus an
+     * orientation tag - is planned in the frame the user sees rather than the frame the sensor
+     * wrote. Three outcomes, and the order they are tested in matters:
+     *
+     *  1. No aspect requested: nothing is touched, and the reported size is the upright size.
+     *  2. The frame already has the shape: nothing is touched either. Re-encoding a JPEG that is
+     *     already correct would throw away quality to change nothing, and the original file still
+     *     carries CameraX's own EXIF, which is better than anything reconstructed here.
+     *  3. There is a crop to make: [ShotCropper] rewrites the master in place.
+     *
+     * WHY a failure here can never lose the photo: by the time this runs the master is a complete,
+     * readable JPEG - the user's photograph already exists. The crop is an improvement to it, so
+     * every failure path returns [AspectApplication.Failed] and leaves the master byte-for-byte as
+     * CameraX wrote it. The caller publishes that uncropped master and the result says, in words,
+     * that the shape was not applied. Deleting the photo because an optimisation failed is the one
+     * trade this path does not make.
+     */
+    private suspend fun applyShotAspect(
+        master: File,
+        storedDimensions: Pair<Int, Int>,
+        aspect: ShotAspect?,
+    ): AspectApplication {
+        val orientation = readExifOrientation(master)
+        if (aspect == null) {
+            val transform = CropGeometry.exifTransform(orientation)
+            val width = if (transform.swapsAxes) storedDimensions.second else storedDimensions.first
+            val height = if (transform.swapsAxes) storedDimensions.first else storedDimensions.second
+            return AspectApplication.NotRequested(width = width, height = height)
+        }
+
+        val plan = CropGeometry.planCaptureCrop(
+            storedWidth = storedDimensions.first,
+            storedHeight = storedDimensions.second,
+            target = aspect,
+            exifOrientation = orientation,
+        )
+        if (plan.coversWholeFrame) {
+            Log.i(TAG, "The capture already is ${aspect.label()}; nothing to crop")
+            Trace.info(Trace.AREA_CAMERA, "capture.crop-skipped", "already=" + aspect.label())
+            return AspectApplication.alreadyMatching(plan)
+        }
+        if (!plan.canCrop) {
+            Log.w(
+                TAG,
+                "The ${plan.frameWidth}x${plan.frameHeight} frame has no room for a " +
+                    "${aspect.label()} crop; the uncropped master was kept",
+            )
+            Trace.warn(
+                Trace.AREA_CAMERA,
+                "capture.crop-skipped",
+                "stage=too-small; size=" + plan.frameWidth + "x" + plan.frameHeight,
+            )
+            return AspectApplication.tooSmall(plan)
+        }
+
+        // The seam is not trusted to report its own failure: a cropper that throws instead of
+        // returning CropWriteResult.Failed would otherwise take the whole capture down and lose the
+        // photo with it. This is the last line of the keep-on-failure rule.
+        val written = try {
+            shotCropper.applyCrop(master, plan)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Log.w(
+                TAG,
+                "The crop threw instead of reporting a failure; the uncropped master was kept: " +
+                    throwable.javaClass.name,
+                throwable,
+            )
+            CropWriteResult.Failed(throwable)
+        }
+
+        return when (written) {
+            is CropWriteResult.Written -> {
+                Log.i(
+                    TAG,
+                    "Cropped to ${aspect.label()}: ${written.width}x${written.height} " +
+                        "(turns=${plan.transform.turns}, mirrored=${plan.transform.mirrored})",
+                )
+                Trace.info(
+                    Trace.AREA_CAMERA,
+                    "capture.cropped",
+                    "aspect=" + aspect.label() +
+                        " size=" + written.width + "x" + written.height +
+                        " turns=" + plan.transform.turns,
+                )
+                AspectApplication.cropped(plan = plan, width = written.width, height = written.height)
+            }
+
+            is CropWriteResult.Failed -> {
+                // Logged with the exception class, never swallowed: a crop that keeps failing is a
+                // real defect, and this is the only place that can say so without costing the shot.
+                Log.w(
+                    TAG,
+                    "The crop to ${aspect.label()} failed; the uncropped master was kept: " +
+                        written.cause.javaClass.name,
+                    written.cause,
+                )
+                Trace.error(
+                    Trace.AREA_CAMERA,
+                    "capture.crop-failed",
+                    written.cause,
+                    "aspect=" + aspect.label() + "; the uncropped master was kept",
+                )
+                AspectApplication.failed(plan = plan, cause = written.cause)
+            }
+        }
+    }
+
+    /**
+     * The master's EXIF orientation tag, or [ExifInterface.ORIENTATION_NORMAL] when it cannot be
+     * read.
+     *
+     * A missing or unreadable EXIF segment is not a capture failure and must not become one: the
+     * worst case is that a shot which needed turning is treated as upright, which is exactly what a
+     * decoder does with a tag it does not understand. The log line names the exception class so a
+     * device that never writes the tag is diagnosable.
+     */
+    private fun readExifOrientation(file: File): Int = try {
+        ExifInterface(file.absolutePath).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL,
+        )
+    } catch (throwable: Throwable) {
+        Log.w(
+            TAG,
+            "Could not read the EXIF orientation of ${file.name} " +
+                "(${throwable.javaClass.name}); treating the frame as upright",
+            throwable,
+        )
+        ExifInterface.ORIENTATION_NORMAL
     }
 
     /**
@@ -654,6 +847,272 @@ class CaptureController(
          * which one to filter.
          */
         const val TAG: String = CAPTURE_TAG
+    }
+}
+
+/**
+ * Rewrites a captured JPEG so its pixels are upright and cut to the planned rectangle.
+ *
+ * WHY this is an interface with one Android implementation: the work needs a real [Bitmap] and a
+ * real [ExifInterface], neither of which can be constructed on a plain JVM, while the decision it is
+ * handed ([CaptureCrop]) is pure and is unit-tested there. Naming the seam keeps the Android half a
+ * small, reviewable class instead of logic woven through [CaptureController], and lets a test
+ * substitute a cropper that fails - which is the case that must never cost the user a photo.
+ *
+ * CONTRACT, load-bearing: on [CropWriteResult.Failed] the source file is unchanged, byte for byte.
+ * Implementations write the crop somewhere else and move it into place only when it is complete.
+ */
+interface ShotCropper {
+
+    /**
+     * Rewrites [source] in place so it holds exactly [CaptureCrop.rect] of the upright frame, turned
+     * upright and tagged as such.
+     *
+     * @return [CropWriteResult.Written] with the pixel size actually written, or
+     *   [CropWriteResult.Failed] when [source] was left alone.
+     */
+    suspend fun applyCrop(source: File, plan: CaptureCrop): CropWriteResult
+}
+
+/** The outcome of [ShotCropper.applyCrop]. */
+sealed class CropWriteResult {
+
+    /** The file was replaced by an upright crop of [width] x [height] pixels. */
+    data class Written(val width: Int, val height: Int) : CropWriteResult()
+
+    /** The file was left untouched, and [cause] says why. */
+    data class Failed(val cause: Throwable) : CropWriteResult()
+}
+
+/**
+ * The real cropper: decodes the master, turns it upright, cuts it, re-encodes it and puts it back.
+ *
+ * ## Why the rotation happens here and in this order
+ *
+ * CameraX writes a portrait shot as a landscape pixel grid plus an EXIF orientation tag. The pixels
+ * are therefore turned *first*, using the turns [CaptureCrop.transform] was built from, and the crop
+ * rect - which [CropGeometry.cropForRotation] expressed in that same upright frame - is applied
+ * second. Cropping first and turning afterwards is the same picture only when the crop happens to be
+ * symmetric, and is otherwise the sideways-photo bug. The rewritten file then stores upright pixels,
+ * so its orientation tag is set to [ExifInterface.ORIENTATION_NORMAL]: leaving the old tag on turned
+ * pixels would rotate the photo twice, which is the other half of the same bug.
+ *
+ * ## Why a failure cannot cost the photo
+ *
+ * The master is never opened for writing. The crop is encoded into a sibling file and renamed over
+ * the master, so the only two states this class can leave behind are "the original JPEG" and "a
+ * complete crop of it". Any throwable removes the sibling and reports
+ * [CropWriteResult.Failed].
+ *
+ * ## Known cost
+ *
+ * A full-resolution decode of a 12 MP shot is roughly 48 MB of heap, plus the turned copy when the
+ * tag is not 1. That is why the no-op case is filtered out before this class is called, and why a
+ * capture that is already the right shape is never re-encoded.
+ */
+class AndroidShotCropper : ShotCropper {
+
+    override suspend fun applyCrop(source: File, plan: CaptureCrop): CropWriteResult =
+        withContext(Dispatchers.IO) {
+            val directory = source.absoluteFile.parentFile
+                ?: return@withContext CropWriteResult.Failed(
+                    IOException("the master has no directory: " + source.name),
+                )
+            val replacement = File(directory, source.name + REPLACEMENT_SUFFIX)
+            try {
+                val size = writeCropped(source = source, destination = replacement, plan = plan)
+                moveIntoPlace(source = source, replacement = replacement)
+                CropWriteResult.Written(width = size.first, height = size.second)
+            } catch (cancellation: CancellationException) {
+                deleteQuietly(replacement)
+                throw cancellation
+            } catch (throwable: Throwable) {
+                // Removes the half-written replacement, never the master: the master was only ever
+                // read. This is the keep-on-failure rule at the point where it is cheapest.
+                deleteQuietly(replacement)
+                Log.w(
+                    CAPTURE_TAG,
+                    "Could not crop " + source.name + " to " + plan.aspect.label() +
+                        " (" + throwable.javaClass.name + "); the uncropped master was kept",
+                    throwable,
+                )
+                CropWriteResult.Failed(throwable)
+            }
+        }
+
+    /** Decodes, turns, crops and encodes. Returns the size actually written. */
+    private fun writeCropped(source: File, destination: File, plan: CaptureCrop): Pair<Int, Int> {
+        val stored = BitmapFactory.decodeFile(source.absolutePath)
+            ?: throw IOException("the JPEG could not be decoded: " + source.name)
+        try {
+            val upright: Bitmap = if (plan.transform.needsTransform) {
+                turn(source = stored, transform = plan.transform)
+            } else {
+                stored
+            }
+            try {
+                val rect = plan.rect
+                if (rect.right > upright.width || rect.bottom > upright.height) {
+                    throw IOException(
+                        "the planned crop " + rect.width + "x" + rect.height + " escapes the " +
+                            upright.width + "x" + upright.height + " upright frame",
+                    )
+                }
+                val cropped = Bitmap.createBitmap(
+                    upright,
+                    rect.left,
+                    rect.top,
+                    rect.width,
+                    rect.height,
+                )
+                try {
+                    writeJpeg(bitmap = cropped, destination = destination)
+                    carryExif(source = source, destination = destination)
+                    return cropped.width to cropped.height
+                } finally {
+                    // createBitmap returns its source unchanged when the rect covers the whole
+                    // frame; recycling twice would be a bug, so identity is checked.
+                    if (cropped !== upright) {
+                        cropped.recycle()
+                    }
+                }
+            } finally {
+                if (upright !== stored) {
+                    upright.recycle()
+                }
+            }
+        } finally {
+            stored.recycle()
+        }
+    }
+
+    /**
+     * Turns [source] upright: [ExifTransform.turns] clockwise quarter turns, then a horizontal flip
+     * when the tag said the pixels are mirrored.
+     *
+     * The order is fixed by the EXIF set itself - every mirrored tag means "turn N quarter turns,
+     * then flip horizontally" - and `postScale` composes after `postRotate`, which is exactly that
+     * order. The flip changes neither the frame size nor its centre, which is why the centred crop
+     * rect stays valid on a mirrored frame.
+     */
+    private fun turn(source: Bitmap, transform: ExifTransform): Bitmap {
+        val matrix = Matrix()
+        matrix.postRotate(transform.turns * 90f)
+        if (transform.mirrored) {
+            matrix.postScale(-1f, 1f)
+        }
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+    }
+
+    /**
+     * Encodes [bitmap] into [destination] as JPEG.
+     *
+     * [CROP_JPEG_QUALITY] is high because this is a second-generation encode of a photo the user
+     * already took: the crop is worth a little quality, a visible blockiness is not.
+     */
+    private fun writeJpeg(bitmap: Bitmap, destination: File) {
+        FileOutputStream(destination).use { stream ->
+            val encoded = bitmap.compress(Bitmap.CompressFormat.JPEG, CROP_JPEG_QUALITY, stream)
+            stream.flush()
+            if (!encoded) {
+                throw IOException("the cropped JPEG could not be encoded")
+            }
+        }
+    }
+
+    /**
+     * Carries the tags the app consumes from [source] onto [destination], then marks the result
+     * upright.
+     *
+     * Best effort on purpose, and the same trade [MediaStoreWriter] makes: a photo without its
+     * exposure specs is still the user's photo, and the pixels on disk are already upright, so a
+     * missing orientation tag decodes correctly. The orientation is written after the copied tags
+     * so a partial failure cannot leave a stale rotation on an image that has already been turned.
+     */
+    private fun carryExif(source: File, destination: File) {
+        try {
+            val from = ExifInterface(source.absolutePath)
+            val values = ArrayList<Pair<String, String>>(CARRIED_EXIF_TAGS.size)
+            for (tag in CARRIED_EXIF_TAGS) {
+                val value = from.getAttribute(tag) ?: continue
+                values.add(tag to value)
+            }
+            val to = ExifInterface(destination.absolutePath)
+            for ((tag, value) in values) {
+                to.setAttribute(tag, value)
+            }
+            to.setAttribute(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL.toString(),
+            )
+            to.saveAttributes()
+        } catch (throwable: Throwable) {
+            Log.w(
+                CAPTURE_TAG,
+                "The cropped file carries no EXIF (" + throwable.javaClass.name +
+                    "); its pixels are already upright, so it still displays correctly",
+                throwable,
+            )
+        }
+    }
+
+    /**
+     * Moves the finished crop over the master.
+     *
+     * A rename, not a copy, because rename is atomic within a directory: the master is either the
+     * untouched original or the finished crop, never a half-written file. A failed rename leaves
+     * both files intact and reports a failure, which the caller turns into "keep the original".
+     */
+    private fun moveIntoPlace(source: File, replacement: File) {
+        if (!replacement.renameTo(source)) {
+            throw IOException("could not move the cropped JPEG over " + source.name)
+        }
+    }
+
+    /** Deletes [file] if it exists, logging instead of throwing: this runs on the failure path. */
+    private fun deleteQuietly(file: File) {
+        try {
+            if (file.exists() && !file.delete()) {
+                Log.w(CAPTURE_TAG, "Could not delete the discarded crop file " + file.name)
+            }
+        } catch (security: SecurityException) {
+            Log.w(CAPTURE_TAG, "Could not delete the discarded crop file " + file.name, security)
+        }
+    }
+
+    private companion object {
+
+        /**
+         * Suffix of the staging file. It is not a `.jpg` name, so a file left behind by a process
+         * kill cannot be mistaken for a photo by the library's sweep or by MediaStore.
+         */
+        const val REPLACEMENT_SUFFIX = ".crop.tmp"
+
+        /** Second-generation JPEG quality. See [writeJpeg]. */
+        const val CROP_JPEG_QUALITY = 95
+
+        /**
+         * The EXIF tags carried onto the cropped file, kept in step with the tags
+         * [MediaStoreWriter] copies so the gallery copy and the master describe the photo the same
+         * way. The pixel-dimension tags are deliberately absent: they describe the old, larger frame
+         * and would be a lie on the cropped one.
+         */
+        val CARRIED_EXIF_TAGS = arrayOf(
+            ExifInterface.TAG_DATETIME,
+            ExifInterface.TAG_DATETIME_ORIGINAL,
+            ExifInterface.TAG_DATETIME_DIGITIZED,
+            ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+            ExifInterface.TAG_MAKE,
+            ExifInterface.TAG_MODEL,
+            ExifInterface.TAG_LENS_MODEL,
+            ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+            ExifInterface.TAG_EXPOSURE_TIME,
+            ExifInterface.TAG_F_NUMBER,
+            ExifInterface.TAG_APERTURE_VALUE,
+            ExifInterface.TAG_FOCAL_LENGTH,
+            ExifInterface.TAG_FLASH,
+            ExifInterface.TAG_WHITE_BALANCE,
+        )
     }
 }
 
