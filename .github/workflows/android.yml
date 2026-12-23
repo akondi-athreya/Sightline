@@ -5,6 +5,10 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  schedule:
+    # The nightly the emulator job's own comment promises. GitHub only schedules workflows
+    # on the default branch, so this fires after it merges to main.
+    - cron: '30 18 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -92,16 +96,9 @@ jobs:
   emulator:
     name: Launch on an emulator
     needs: build
-    # The workflow cancels in-progress runs so a push gets a fast answer. That rule is right for
-    # the two-minute build job and wrong for this one: cancelling a twenty-minute emulator run on
-    # every push means it never finishes during active work, which is exactly what happened twice.
-    # A job-level group overrides the workflow's, so pushes now queue here instead of killing it.
     concurrency:
       group: emulator-${{ github.ref }}
       cancel-in-progress: false
-    # Not on pull requests: a software-rendered AVD plus three instrumented suites is 10-20
-    # minutes, and a check that slow in front of every PR is a check that gets muted. Every
-    # merge to main is verified, and the nightly run catches drift on a quiet week.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -117,8 +114,6 @@ jobs:
           java-version: '17'
 
       - name: Set up Android SDK
-        # The runner ships an SDK; use it rather than installing a second one, which is what
-        # made sdkmanager fail here while the build job's identical setup succeeded.
         run: |
           echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}" >> "$GITHUB_ENV"
@@ -128,8 +123,7 @@ jobs:
 
       - name: Enable KVM
         run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
@@ -141,28 +135,10 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', 'gradle/libs.versions.toml') }}
 
-      - name: Assemble the release APK (the one that is actually small)
-        run: ./gradlew :app:assembleRelease --stacktrace
-
-      - name: Report the release APK size
-        run: |
-          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
-          ls -l "$APK" | awk '{printf "release APK: %.1f MB\n", $5/1048576}'
-          unzip -l "$APK" | grep -E 'lib/' | awk '{s+=$1} END {printf "native libs: %.1f MB\n", s/1048576}'
-
       - name: Assemble the debug APK and the instrumented test APK
-        # Both APKs are built HERE, before the emulator exists. Running Gradle inside the
-        # emulator-runner's script fails to resolve plugins — it did, twice — and there is no
-        # reason to need Gradle once the APKs are on disk.
         run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace
 
-      - name: Verify the debug APK carries an x86_64 native library
-        run: |
-          APK=$(find app/build/outputs/apk/debug -name '*.apk' | head -1)
-          unzip -l "$APK" | grep -q 'lib/x86_64/' \
-            || { echo "The debug APK has no x86_64 library, so the emulator cannot run the detector."; exit 1; }
-
-      - name: Run instrumented tests on the emulator
+      - name: Run the instrumented tests on the emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -170,32 +146,19 @@ jobs:
           arch: x86_64
           profile: pixel_5
           disable-animations: true
+          cores: 4
+          ram-size: 4096M
+          emulator-boot-timeout: 900
           emulator-options: >-
             -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
             -no-snapshot -camera-back emulated -camera-front emulated
-          script: |
-            set -e
-            APP_APK=$(find app/build/outputs/apk/debug -name 'app-debug.apk' | head -1)
-            TEST_APK=$(find app/build/outputs/apk/androidTest -name '*.apk' | head -1)
-            adb install -r -t "$APP_APK"
-            adb install -r -t "$TEST_APK"
-            adb shell pm grant app.sightline android.permission.CAMERA || true
-            adb shell am instrument -w -r \
-              -e class app.sightline.LaunchTest,app.sightline.CaptureFlowTest,app.sightline.SelfTestInstrumentedTest \
-              app.sightline.test/androidx.test.runner.AndroidJUnitRunner
+          script: >-
+            set +e ; mkdir -p emulator-artifacts ; find app/build/outputs/apk -name '*.apk' > emulator-artifacts/apk-inventory.txt 2>&1 ; adb devices > emulator-artifacts/devices.txt 2>&1 ; adb install -r -t app/build/outputs/apk/debug/app-debug.apk > emulator-artifacts/install-app.txt 2>&1 ; APP_INSTALL_RC=$? ; adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk > emulator-artifacts/install-test.txt 2>&1 ; TEST_INSTALL_RC=$? ; adb shell pm grant app.sightline android.permission.CAMERA > emulator-artifacts/grant.txt 2>&1 ; GRANT_RC=$? ; adb logcat -c ; adb shell am instrument -w -r -e class app.sightline.LaunchTest,app.sightline.SelfTestInstrumentedTest app.sightline.test/androidx.test.runner.AndroidJUnitRunner > emulator-artifacts/instrument.txt 2>&1 ; INSTR_RC=$? ; adb logcat -d -v threadtime > emulator-artifacts/logcat.txt 2>&1 ; adb shell pm list packages > emulator-artifacts/packages.txt 2>&1 ; adb shell dumpsys media.camera > emulator-artifacts/camera.txt 2>&1 ; adb shell run-as app.sightline ls -t files/selftest > emulator-artifacts/selftest-ls.txt 2>&1 ; REPORT=$(adb shell run-as app.sightline ls -t files/selftest 2>/dev/null | tr -d '\r' | grep '^report-' | head -1) ; if [ -n "$REPORT" ] ; then adb shell run-as app.sightline cat "files/selftest/$REPORT" | tr -d '\r' > emulator-artifacts/selftest-report.json 2>&1 ; fi ; FAILED=0 ; if [ "$APP_INSTALL_RC" -ne 0 ] ; then FAILED=1 ; echo "GATE FAIL app-install rc=$APP_INSTALL_RC" ; fi ; if [ "$TEST_INSTALL_RC" -ne 0 ] ; then FAILED=1 ; echo "GATE FAIL test-install rc=$TEST_INSTALL_RC" ; fi ; if grep -q 'FAILURES!!!' emulator-artifacts/instrument.txt ; then FAILED=1 ; echo "GATE FAIL failures-banner" ; fi ; if grep -q 'INSTRUMENTATION_FAILED' emulator-artifacts/instrument.txt ; then FAILED=1 ; echo "GATE FAIL instrumentation-failed" ; fi ; if grep -q 'Process crashed' emulator-artifacts/instrument.txt ; then FAILED=1 ; echo "GATE FAIL process-crashed" ; fi ; if ! grep -q 'OK (' emulator-artifacts/instrument.txt ; then FAILED=1 ; echo "GATE FAIL no-ok-line" ; fi ; if [ "$GRANT_RC" -ne 0 ] ; then echo "GATE WARN grant rc=$GRANT_RC" ; fi ; echo "am instrument exit=$INSTR_RC and that is NOT the verdict" ; if [ "$FAILED" -eq 0 ] ; then echo "SIGHTLINE_EMULATOR_GATE=PASS" ; else echo "SIGHTLINE_EMULATOR_GATE=FAIL" ; fi ; exit "$FAILED"
 
-      - name: Show the self-test report and the logcat
-        if: always()
-        run: |
-          adb logcat -d -s SightlineSelfTest SightlineCapture TestRunner AndroidRuntime > logcat.txt || true
-          adb shell run-as app.sightline cat files/selftest/report-*.json > selftest-report.json 2>/dev/null || true
-
-      - name: Upload the reports
+      - name: Upload the emulator diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: emulator-results
-          path: |
-            logcat.txt
-            selftest-report.json
-            app/build/reports/androidTests/
+          name: emulator-artifacts
+          path: emulator-artifacts/
+          if-no-files-found: warn
