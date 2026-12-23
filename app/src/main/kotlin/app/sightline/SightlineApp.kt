@@ -3,6 +3,8 @@ package app.sightline
 import androidx.activity.compose.BackHandler
 import androidx.camera.core.ImageCapture
 import android.net.Uri
+import android.os.Build
+import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -15,6 +17,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
@@ -49,7 +52,10 @@ import app.sightline.feature_camera.ViewfinderScreen
 import app.sightline.feature_camera.captureFailureMessage
 import app.sightline.feature_camera.shotAspectLabel
 import app.sightline.feature_develop.DevelopScreen
+import app.sightline.feature_library.LibraryScreen
 import java.util.Locale
+import java.util.concurrent.Executors
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
 
 private const val ProbeAffordanceDescription = "Open capability probe"
@@ -99,9 +105,9 @@ private val DevelopUriStateSaver: Saver<MutableState<Uri?>, String> = Saver(
 /**
  * Which screen the shell is showing.
  *
- * Why an enum rather than a navigation library: there are two screens and no arguments between
- * them. A `when` over an enum is exhaustive, so a third screen cannot be added without this file
- * being updated, and it costs no dependency, no back-stack machinery and no saved-state graph.
+ * Why an enum rather than a navigation library: there are a handful of screens and no arguments
+ * between them. A `when` over an enum is exhaustive, so a new screen cannot be added without this
+ * file being updated, and it costs no dependency, no back-stack machinery and no saved-state graph.
  *
  * Why `internal` and not `private`: [shellAfterCapture] in `ShellNavigation.kt` takes one of these
  * and is covered by a Robolectric test, so the type has to be visible to the module's own tests.
@@ -111,6 +117,16 @@ internal enum class SightlineDestination {
     Develop,
     /** The live camera. The default, because the app is a camera. */
     Viewfinder,
+
+    /**
+     * The shot library: every capture the app has indexed, as a contact sheet.
+     *
+     * Reached from the viewfinder's library thumbnail and left with a back press. It is a
+     * destination rather than a sheet over the viewfinder because opening a shot from it replaces
+     * the library with the editor, and a back press from the editor then has to land somewhere the
+     * user recognises - the camera, not a grid they never left.
+     */
+    Library,
 
     /**
      * The P0 capability probe.
@@ -123,7 +139,16 @@ internal enum class SightlineDestination {
 }
 
 /**
- * The app shell: the viewfinder, with the capability probe behind it in debug builds.
+ * The app shell: the viewfinder, with the shot library behind it and the capability probe behind it
+ * in debug builds.
+ *
+ * ## The library
+ *
+ * The shell is where the app's one `ShotStore` is constructed (see `LibraryWiring`), where the
+ * startup orphan sweep is kicked off, where every finished capture is recorded, and where the grid
+ * is reachable from the viewfinder's library thumb. Before this, `:feature-library` had a complete
+ * screen and nothing in the app constructed a store or opened it, so the shots the app wrote were
+ * invisible to it and no master was ever deleted.
  *
  * Why the probe still exists at all: the probe screen is the instrument that fills the device
  * matrix. It is the only place that reports what a given phone's sensors, aspect ratios and manual
@@ -185,8 +210,8 @@ fun SightlineApp(
     // emission instead of staying silently stale.
     var selectedAspect by remember { mutableStateOf<ShotAspect?>(null) }
 
-    // The last photo this session captured. It fills the viewfinder's library thumb and is what the
-    // thumb opens in the editor, because a capture no longer navigates away.
+    // The last photo this session captured. It fills the viewfinder's library thumb, and the thumb
+    // is the way into the library, because a capture no longer navigates away.
     //
     // Why saveable, with the same saver as `developUri`: a configuration change right after a shot
     // must not empty the thumb the user is about to tap. Null before the first capture, which is
@@ -196,6 +221,43 @@ fun SightlineApp(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    // The app's one shot library, constructed here at the shell and nowhere else.
+    //
+    // WHY APP-SCOPED: `ShotStore` holds the decoded index in memory and documents itself as
+    // single-threaded, so a second instance over the same files would keep its own copy of the
+    // index and its first save would drop the other one's rows - a master on disk with no row,
+    // which is precisely the orphan the startup sweep exists to clean up. One store, one worker,
+    // every caller (the grid, the recorder, the sweep) going through it.
+    //
+    // WHY A PRIVATE SINGLE-THREAD EXECUTOR RATHER THAN `Dispatchers.IO`: the store's contract is
+    // "call me from one thread". `Dispatchers.IO` is a pool, so two library writes could land on
+    // two threads at once. One named thread makes the contract hold by construction, and it costs
+    // nothing because library work is a handful of small file writes per shot.
+    val applicationContext = context.applicationContext
+    val libraryWorker = remember {
+        Executors.newSingleThreadExecutor { work -> Thread(work, "sightline-library") }
+            .asCoroutineDispatcher()
+    }
+    DisposableEffect(libraryWorker) {
+        onDispose { libraryWorker.close() }
+    }
+    val libraryLog: (String) -> Unit = remember {
+        { line -> Log.i(LibraryWiringLogTag, line) }
+    }
+    val library = remember(applicationContext, libraryWorker) {
+        libraryWiringOver(
+            filesDir = applicationContext.filesDir,
+            scheduler = LibraryWorkScheduler { work -> scope.launch(libraryWorker) { work() } },
+            log = libraryLog,
+            deviceModel = Build.MODEL,
+        )
+    }
+
+    // The startup pass: load the index, then reclaim masters nothing references. Once per process,
+    // off the main thread, logged. Without it every capture ever taken stays on disk forever - see
+    // `LibraryWiring`'s KDoc for why nothing else can reclaim them.
+    LaunchedEffect(library) { library.startOnce() }
 
     // One controller per activity composition. `rememberUpdatedState` keeps the controller stable
     // while still calling the latest provider: rebuilding the controller on every recomposition
@@ -245,7 +307,8 @@ fun SightlineApp(
                 // camera. It returns the destination it was given: a capture fills the thumb and
                 // the editor target and never moves the user, because leaving the viewfinder here
                 // released the camera and reset the controls, so a second shot meant setting
-                // everything up again. The editor is one tap away on the thumb.
+                // everything up again. The editor is two taps away: the thumb opens the library and
+                // a cell opens the editor.
                 val after = shellAfterCapture(
                     destination = destination,
                     lastShotUri = lastShotUri,
@@ -264,6 +327,13 @@ fun SightlineApp(
                         " gallery=" + result.isInGallery,
                 )
                 showMessage(savedMessage(result, aspect))
+
+                // Every capture is recorded, so the grid has something to show and the sweep can
+                // tell a referenced master from an orphan. Queued, not awaited: the shutter must
+                // return before a JPEG decode, a thumbnail encode and an index write, or a second
+                // shot would stutter. A record that fails costs the shot nothing - the master and
+                // the gallery copy are already on disk - so the failure is logged, not surfaced.
+                library.record(result)
             }
             // The failure's `reason` is written for the log and names internal types, so it is not
             // shown; CaptureController has already logged it with its cause.
@@ -279,22 +349,24 @@ fun SightlineApp(
         }
     }
 
-    // The thumb's action: open the last shot in the editor. Dismissing any confirmation first keeps
-    // a "Saved ..." snackbar from following the user onto the editor screen, which is where it used
-    // to end up when a capture navigated.
-    val onOpenLastShot: () -> Unit = {
-        val uri = lastShotUri
-        if (uri != null) {
-            Trace.info(Trace.AREA_UI, "nav.develop", "from=thumbnail")
-            snackbarHostState.currentSnackbarData?.dismiss()
-            developUri = uri
-            destination = SightlineDestination.Develop
-        }
+    // The thumb's action: open the library.
+    //
+    // It used to open the last shot in the editor, which left every other shot in the app
+    // unreachable - the grid existed and nothing opened it. The grid is now the way in, and a cell
+    // opens the editor, so the last shot is still two taps from the shutter and every earlier shot
+    // is reachable at all. Dismissing any confirmation first keeps a "Saved ..." snackbar from
+    // following the user onto the next screen.
+    val onOpenLibrary: () -> Unit = {
+        Trace.info(Trace.AREA_UI, "nav.library", "from=thumbnail")
+        snackbarHostState.currentSnackbarData?.dismiss()
+        destination = SightlineDestination.Library
     }
 
-    // Leaving the probe returns to the camera, which is what a back press means on a screen that
-    // was opened from the viewfinder. On the viewfinder itself back is left alone so it exits the
-    // activity normally.
+    // Leaving the library, the editor or the probe returns to the camera, which is what a back
+    // press means on a screen that was opened from the viewfinder. On the viewfinder itself back
+    // is left alone so it exits the activity normally. This is the library's back route: it has no
+    // back button of its own, because a full-screen grid with a title is a place, and a place is
+    // left the way every other place on Android is left.
     BackHandler(enabled = destination != SightlineDestination.Viewfinder) {
         Trace.info(Trace.AREA_UI, "nav.back", "from=" + destination.name)
         destination = SightlineDestination.Viewfinder
@@ -324,7 +396,7 @@ fun SightlineApp(
                     onCaptureError = { throwable -> showMessage(captureFailureMessage(throwable)) },
                     onSessionReady = { session -> readySession = session },
                     recentShotUri = lastShotUri,
-                    onOpenLibrary = onOpenLastShot,
+                    onOpenLibrary = onOpenLibrary,
                 )
 
                 SightlineDestination.Develop -> {
@@ -348,6 +420,20 @@ fun SightlineApp(
                         )
                     }
                 }
+
+                SightlineDestination.Library -> LibraryScreen(
+                    modifier = Modifier.fillMaxSize(),
+                    store = library.store,
+                    // A cell hands over the shot's private master as a `file://` URI, which is what
+                    // the editor's `loadStrategyFor` maps to FILE and what the recipe model replays
+                    // from. The gallery copy is never opened: another app may have transcoded it.
+                    onOpenShot = { uri ->
+                        Trace.info(Trace.AREA_UI, "nav.develop", "from=library")
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        developUri = uri
+                        destination = SightlineDestination.Develop
+                    },
+                )
 
                 SightlineDestination.Probe -> {
                     if (BuildConfig.DEBUG) {
