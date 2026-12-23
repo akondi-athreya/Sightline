@@ -4,6 +4,7 @@ import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.detect.FrameMapper
 import app.sightline.coach.guidance.GuidanceFrame
 import app.sightline.coach.guidance.GuidanceSolver
+import app.sightline.coach.guidance.GuidanceState
 import app.sightline.coach.guidance.GuidanceVerb
 import app.sightline.coach.guidance.NormRect
 import app.sightline.coach.score.FrameScorer
@@ -355,6 +356,9 @@ class CoachController(
     /** The verb currently on screen, or null when no caption is up. */
     private var currentVerb: GuidanceVerb? = null
 
+    /** The last guidance state, kept so [snapshot] can publish the frame's live position. */
+    private var lastGuidance: GuidanceState? = null
+
     /**
      * The verb the caption was last set to, tracked separately from the solver
      * so that "emit only on a change" survives a solver reset.
@@ -703,6 +707,7 @@ class CoachController(
         )
 
         currentVerb = guidance.verb
+        lastGuidance = guidance
         subjectFrame = DetectRect(subject.left, subject.top, subject.right, subject.bottom)
 
         // The solver reports SUBJECT_LOST when it cannot measure the frame at
@@ -1059,6 +1064,9 @@ class CoachController(
         zoomRatio = currentZoom,
         captureEmitted = captureEmitted,
         canCapture = canCapture,
+        liveFrame = lastGuidance?.liveFrame?.let {
+            DetectRect(it.left, it.top, it.right, it.bottom)
+        },
     )
 
     /**

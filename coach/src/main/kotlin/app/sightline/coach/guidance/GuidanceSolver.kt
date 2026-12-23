@@ -254,6 +254,9 @@ class GuidanceSolver(
      * re-deriving an anchor it does not have.
      */
     var frameCentre: Pair<Float, Float>? = null
+
+    /** The recommended frame translated onto the current scene. See [GuidanceState.liveFrame]. */
+    private var liveFrame: NormRect? = null
         private set
 
     /**
@@ -293,6 +296,17 @@ class GuidanceSolver(
         val frameCx = frame.target.cx + (blended.cx - scene.cx)
         val frameCy = frame.target.cy + (blended.cy - scene.cy)
         frameCentre = frameCx to frameCy
+
+        // The same displacement applied to the rect, so the UI can draw where the frame is now
+        // rather than where it was chosen.
+        val shiftX = blended.cx - scene.cx
+        val shiftY = blended.cy - scene.cy
+        liveFrame = NormRect(
+            left = frame.target.left + shiftX,
+            top = frame.target.top + shiftY,
+            right = frame.target.right + shiftX,
+            bottom = frame.target.bottom + shiftY,
+        )
 
         // How far the frame still has to travel to be the centre of the viewfinder.
         val deltaCx = CENTRE - frameCx
@@ -480,7 +494,8 @@ class GuidanceSolver(
             deltaCy = deltaCy,
             scaleRatio = scaleRatio,
             isAligned = verb == GuidanceVerb.ALIGNED,
-            changedThisFrame = changed
+            changedThisFrame = changed,
+            liveFrame = liveFrame,
         )
         lastState = state
         holdStillShown = verb == GuidanceVerb.HOLD_STILL

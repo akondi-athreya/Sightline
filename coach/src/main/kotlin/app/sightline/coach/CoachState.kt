@@ -96,4 +96,10 @@ data class CoachSnapshot(
      * disagree about whether the app is still waiting for a shot it already took.
      */
     val canCapture: Boolean,
+    /**
+     * The recommended frame as it sits on the scene now, in frame coordinates. Null until the
+     * first guidance frame after a scan. The overlay draws THIS, not [targetFrame]: the target is
+     * where the frame was chosen, this is where it has moved to as the user pans.
+     */
+    val liveFrame: DetectRect? = null,
 )

@@ -988,7 +988,8 @@ class CoachViewModel(
     private fun publish() {
         val snapshot = controller.snapshot()
         val frame = lastFrame
-        val frameTarget = snapshot.targetFrame
+        // The frame RIDES THE SCENE: draw where it is now, not where it was chosen.
+        val frameTarget = snapshot.liveFrame ?: snapshot.targetFrame
         val target = if (frame != null && frameTarget != null) {
             drawableTarget(frameTarget = frameTarget, frame = frame)
         } else {

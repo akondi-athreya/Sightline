@@ -105,5 +105,14 @@ data class GuidanceState(
     val deltaCy: Float,
     val scaleRatio: Float,
     val isAligned: Boolean,
-    val changedThisFrame: Boolean
+    val changedThisFrame: Boolean,
+    /**
+     * The recommended frame as it sits on the scene RIGHT NOW, in frame coordinates.
+     *
+     * WHY this exists: the frame rides the scene. As the user pans, the subject moves in the
+     * buffer and the frame moves with it, so the box on screen must move too. Publishing only
+     * the crop that was chosen at scan time left the UI drawing a rectangle pinned to the
+     * buffer while the picture slid underneath it - which reads as "the box does not pan".
+     */
+    val liveFrame: NormRect? = null,
 )
