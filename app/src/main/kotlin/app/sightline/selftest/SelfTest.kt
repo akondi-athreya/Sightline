@@ -381,7 +381,11 @@ internal object CoachSelfTestDrive {
         val commandLog = ArrayList<List<CoachCommand>>(frames.size - 1)
         var index = 1
         while (index < frames.size) {
-            commandLog.add(controller.onFrame(frames[index], walked))
+            // The FIRST driven frame must repeat the scan pose: the solver seeds its anchor from
+            // the first subject it sees after a reset, so starting on the walked pose would make
+            // the walk itself the origin and the frame would never appear to move.
+            val pose = if (index == 1) detection else walked
+            commandLog.add(controller.onFrame(frames[index], pose))
             index++
         }
         return CoachDriveResult(scanned, frameTarget, commandLog)
