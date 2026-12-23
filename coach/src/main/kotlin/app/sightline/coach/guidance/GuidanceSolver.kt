@@ -81,14 +81,56 @@ import kotlin.math.max
  * 1. `clippedHighlights > 0.05` -> [GuidanceVerb.REDUCE_EXPOSURE]
  * 2. `clippedShadows > 0.20` -> [GuidanceVerb.INCREASE_EXPOSURE]
  * 3. `abs(rollDegrees) > 1.5` -> [GuidanceVerb.LEVEL_HORIZON]
- * 4. `deltaCx > 0.07` -> [GuidanceVerb.MOVE_RIGHT], `deltaCx < -0.07` ->
- *    [GuidanceVerb.MOVE_LEFT]
- * 5. `deltaCy > 0.07` -> [GuidanceVerb.MOVE_DOWN], `deltaCy < -0.07` ->
- *    [GuidanceVerb.MOVE_UP]
- * 6. otherwise [GuidanceVerb.HOLD_STILL], promoted to [GuidanceVerb.ALIGNED] after
- *    five consecutive correct frames, and dropped after three bad ones.
+ * 4. the committed framing direction, see "Enter and leave thresholds" below
+ * 5. [GuidanceVerb.HOLD_STILL], promoted to [GuidanceVerb.ALIGNED] after five
+ *    consecutive steady frames, and dropped after three bad ones.
  *
  * Rule 0, before all of the above: an unusable frame is [GuidanceVerb.SUBJECT_LOST].
+ *
+ * ## Enter and leave thresholds, and why a single one chattered
+ *
+ * A single dead band makes the instruction a step function of the measurement, so a
+ * frame that hovers on the boundary - a still subject, a hand that trembles, a detector
+ * box that moves by a percent between runs - crosses it repeatedly, and every crossing is
+ * a new instruction. The recorded 0.9.6 session is exactly that: "hold still", "pan left
+ * a little", "hold still", "pan right a little", at roughly one change a second, while
+ * the user was doing nothing the app had not asked for. The user's verdict was "the
+ * yellow box is not panning correctly", which is the honest reading of an instruction
+ * stream that contradicts itself faster than a hand can follow it.
+ *
+ * So a framing direction is not a function of one frame. It is COMMITTED, and entering
+ * and leaving it use different thresholds:
+ *
+ * | transition | threshold | why |
+ * |---|---|---|
+ * | hold still -> pan | `abs(delta) > 0.07` ([POSITION_TOLERANCE]) | unchanged: it is also the ALIGNED tolerance, so "hold still" is only ever said about a frame that can actually lock. Widening it would open a corridor where the app says "hold still" and the ring never closes - a dead end the user cannot leave by following the advice. |
+ * | pan -> hold still | `abs(delta) <= 0.05` ([POSITION_RELEASE_TOLERANCE]) | a pan is released 0.02 INSIDE the band it was entered from, so it survives the whole wobble that straddles 0.07. The gap between the two thresholds is the hysteresis band: whichever instruction the app is in there, it stays in. |
+ * | pan -> opposite pan | a swing of `0.12` ([OPPOSITE_SWING_TOLERANCE]) | the frame has to come back inside 0.05, cross the centre, and get 0.07 out the far side, so 0.12 is the DISTANCE it costs; the LEVEL it has to reach is the ordinary 0.07 past the centre. Being merely inside the band on the other side is not enough - that is the same wobble seen from the other side. |
+ *
+ * The two thresholds differ because the two mistakes are not equally costly. Releasing a
+ * pan too early costs one extra nudge from a user who is already moving, so the release
+ * is generous (0.05). Entering a pan too late would leave a frame off centre with
+ * nothing to do about it, so entering stays at the full tolerance (0.07). The band
+ * between them is where a still hand lives, and it is 1.7x the old dead band.
+ *
+ * ## Bounding the rate of change
+ *
+ * Hysteresis alone still lets a genuine reversal be re-announced as fast as a hand can
+ * produce one, and a user cannot act on a new instruction every 800 ms. So a pan that
+ * would REVERSE the last announced pan waits until [MIN_FRAMES_BETWEEN_REVERSALS]
+ * frames have passed since the previous reversal, and while it waits the instruction on
+ * screen is re-stated unchanged - which in practice means "hold still" stays up, because
+ * the release rule has already put it there. The FIRST reversal of a session is never
+ * delayed: it is a new measurement, not a repetition of one. The limit is a frame count
+ * and not a duration because the preview rate is what produces the churn, and a frame
+ * count is what a unit test can drive deterministically; 24 frames is the 30 fps preview
+ * this was measured on.
+ *
+ * Only reversals are rate limited. Progress through the corridor (pan -> hold still ->
+ * pan) is already bounded by the 0.12-wide hysteresis band and the 250 ms persistence
+ * window, and delaying it further would slow the walk to ALIGNED for no gain. Exposure
+ * and roll corrections are not rate limited at all: a blown or tilted shot is news the
+ * user needs now, not an instruction to settle into.
  *
  * ## What ALIGNED means: THE FRAME'S CENTRE IS THE VIEWFINDER'S CENTRE
  *
@@ -217,6 +259,52 @@ class GuidanceSolver(
     private var aligned: Boolean = false
 
     /**
+     * One axis' framing commitment: no pan, or a pan in one direction.
+     *
+     * WHY an enum and not the [GuidanceVerb] itself: the two axes speak the same
+     * vocabulary (subject travel), so storing a verb per axis would let a horizontal
+     * field hold a vertical verb and the compiler would never say so. NONE is a real
+     * state, not the absence of one - it is "this axis is inside its dead band", which is
+     * what the release rule puts an axis into and what the entry rule reads it out of.
+     */
+    private enum class AxisHold {
+        NONE,
+        POSITIVE,
+        NEGATIVE,
+    }
+
+    /**
+     * What the solver is COMMITTED to on the horizontal axis: no pan, or a pan one way.
+     *
+     * WHY per axis and separate from [lastState]: [lastState] is what is on SCREEN, and
+     * the 250 ms persistence window can hold it one instruction behind the measurement.
+     * A commitment is what the measurements say, updated on every frame, and it is what
+     * the hysteresis rules are applied to. It is kept per axis because a frame is
+     * corrected one axis at a time: releasing a horizontal pan must not also release a
+     * vertical one that is still a third of a preview out.
+     */
+    private var horizontalHold: AxisHold = AxisHold.NONE
+
+    /** What the solver is COMMITTED to on the vertical axis. See [horizontalHold]. */
+    private var verticalHold: AxisHold = AxisHold.NONE
+
+    /**
+     * The last pan actually announced, or null before the first one and after [reset],
+     * [forgetSubject] or a lost subject.
+     *
+     * WHY the last PAN and not the last verb: a reversal usually has a "hold still" in
+     * between, so the verb on screen at the moment of the reversal is not the direction
+     * being reversed. The pan is.
+     */
+    private var lastEmittedPan: GuidanceVerb? = null
+
+    /**
+     * Frames since a reversal was last announced, saturating at
+     * [MIN_FRAMES_BETWEEN_REVERSALS].
+     */
+    private var framesSinceReversal: Int = MIN_FRAMES_BETWEEN_REVERSALS
+
+    /**
      * True once [GuidanceVerb.HOLD_STILL] has been shown since the last correction.
      *
      * WHY: entering [GuidanceVerb.ALIGNED] straight from a correction skipped the
@@ -313,12 +401,32 @@ class GuidanceSolver(
         val deltaCy = CENTRE - frameCy
         val scaleRatio = publishedZoomRatio(frame.target)
 
-        val candidate = rawVerb(frame, deltaCx, deltaCy)
+        // One frame of the reversal window has gone by. Saturating, because the counter is
+        // only ever compared against MIN_FRAMES_BETWEEN_REVERSALS and a long session must
+        // not be able to overflow it.
+        if (framesSinceReversal < MIN_FRAMES_BETWEEN_REVERSALS) framesSinceReversal += 1
 
-        // An "aligned" frame is simply a frame that matched no correction rule.
+        // The framing machine is advanced on EVERY frame, including the ones an exposure
+        // or a roll correction wins, so the direction it is committed to is never stale
+        // while the app is talking about something else.
+        val framing = advanceFraming(deltaCx, deltaCy)
+        val correction = correctionVerb(frame)
+        val decided = correction ?: framing
+
+        // An "aligned" frame is a frame whose GEOMETRY is inside the dead band, not a
+        // frame whose verb happens to be HOLD_STILL: with hysteresis the solver can still
+        // be finishing a pan on a frame that is already inside the band, and throwing that
+        // five-frame count away every time the pan had one more frame to run would make
+        // ALIGNED slower to reach than it needs to be. An exposure or roll correction is
+        // never steady, whatever the geometry says, because a blown or tilted shot is not
+        // a shot to lock.
+        val steady = correction == null &&
+            abs(deltaCx) <= POSITION_TOLERANCE &&
+            abs(deltaCy) <= POSITION_TOLERANCE
+
         // Both streaks are maintained every frame so that the aligned latch can be
         // entered and left on consecutive-frame counts alone.
-        if (candidate == GuidanceVerb.HOLD_STILL) {
+        if (steady) {
             alignedStreak += 1
             badStreak = 0
         } else {
@@ -341,10 +449,13 @@ class GuidanceSolver(
             }
             // Leaving the aligned state is decisive: the correction is shown on the same
             // frame the latch drops, because continuing to display "aligned" to a user
-            // who has visibly drifted would be a lie.
+            // who has visibly drifted would be a lie. The reversal rate limit is not
+            // applied here: the latch has already spent three bad frames, and holding a
+            // stale "aligned" over a frame that is visibly off centre would be worse
+            // than the churn the limit exists to prevent.
             aligned = false
             pendingVerb = null
-            return emit(candidate, blended, deltaCx, deltaCy, scaleRatio)
+            return emit(decided, blended, deltaCx, deltaCy, scaleRatio)
         }
 
         // ALIGNED has its own explicit frame-count hysteresis, so it is not also held
@@ -358,7 +469,16 @@ class GuidanceSolver(
             return emit(GuidanceVerb.ALIGNED, blended, deltaCx, deltaCy, scaleRatio)
         }
 
-        return emitGated(candidate, nowMs, blended, deltaCx, deltaCy, scaleRatio)
+        val shown = rateLimited(decided)
+        if (shown == null) {
+            // A reversal arrived inside its window: keep saying what is already on screen
+            // rather than spend a new instruction on it. The numbers re-stated with it are
+            // the ones that produced it, never this frame's (see [GuidanceState]).
+            val current = lastState?.verb ?: decided
+            return holdOver(current, blended, deltaCx, deltaCy, scaleRatio)
+        }
+
+        return emitGated(shown, nowMs, blended, deltaCx, deltaCy, scaleRatio)
     }
 
     /**
@@ -385,6 +505,7 @@ class GuidanceSolver(
         holdStillShown = false
         lastNowMs = null
         frameCentre = null
+        clearFramingCommitment()
     }
 
     /**
@@ -408,21 +529,39 @@ class GuidanceSolver(
         aligned = false
         holdStillShown = false
         frameCentre = null
+        clearFramingCommitment()
     }
 
     /**
-     * The raw, un-stabilised decision for one frame, in priority order.
+     * Forgets the framing commitment and the reversal window, back to the state a solver
+     * is born in.
+     *
+     * WHY a session start and not "keep the last direction": both pieces of state are
+     * derived from measurements of a scene that has just been declared unmeasurable (or
+     * replaced). A committed pan inherited across a reset would make the first frame of a
+     * new target obey a hysteresis band earned on the previous one, and a reversal window
+     * inherited across a reset would silence the first correction of the new session - the
+     * one instruction the user is actually waiting for.
+     */
+    private fun clearFramingCommitment() {
+        horizontalHold = AxisHold.NONE
+        verticalHold = AxisHold.NONE
+        lastEmittedPan = null
+        framesSinceReversal = MIN_FRAMES_BETWEEN_REVERSALS
+    }
+
+    /**
+     * The non-framing corrections for one frame, in priority order, or null when there
+     * are none.
      *
      * Exposure is checked first because a blown or crushed shot is unrecoverable
      * whatever the framing; horizon levelling comes next because a tilted frame ruins a
-     * technically perfect composition. Framing follows: the only thing the user still
-     * has to do is walk the frame to the centre.
+     * technically perfect composition. These are absolute thresholds on this frame's own
+     * meters, so they need no hysteresis: a highlight fraction does not hover on 0.05 the
+     * way a frame's centre hovers on a dead band, and a shot that is blowing out has to
+     * be said now.
      */
-    private fun rawVerb(
-        frame: GuidanceFrame,
-        deltaCx: Float,
-        deltaCy: Float
-    ): GuidanceVerb {
+    private fun correctionVerb(frame: GuidanceFrame): GuidanceVerb? {
         if (frame.clippedHighlights > CLIP_HIGHLIGHT_LIMIT) {
             return GuidanceVerb.REDUCE_EXPOSURE
         }
@@ -432,24 +571,98 @@ class GuidanceSolver(
         if (abs(frame.rollDegrees) > ROLL_LIMIT_DEGREES) {
             return GuidanceVerb.LEVEL_HORIZON
         }
-        // Positive deltaCx means the frame is left of the viewfinder centre and the
-        // scene must travel right, so the verb names rightward scene travel:
-        // MOVE_RIGHT. The phone itself moves the other way; see the class KDoc.
-        if (deltaCx > POSITION_TOLERANCE) {
-            return GuidanceVerb.MOVE_RIGHT
+        return null
+    }
+
+    /**
+     * Advances both axis commitments for this frame and returns the framing verb they add
+     * up to.
+     *
+     * The rules are the enter/leave table in the class KDoc, applied per axis by
+     * [resolveAxis], and then combined in the priority order this solver has always used:
+     * the horizontal axis is spoken about before the vertical one. That order is not
+     * cosmetic. A frame that is being walked across the viewfinder is off BOTH axes for
+     * part of the walk - the horizontal error passes through the dead band on its way to
+     * the other side, while the vertical error has not moved at all - and without the
+     * order the solver would spend those frames telling the user to tilt, then go back to
+     * telling them to pan, which is the chatter this whole change exists to remove. The
+     * vertical error is still there afterwards, and is picked up as soon as the
+     * horizontal one is settled.
+     */
+    private fun advanceFraming(deltaCx: Float, deltaCy: Float): GuidanceVerb {
+        horizontalHold = resolveAxis(deltaCx, horizontalHold)
+        verticalHold = resolveAxis(deltaCy, verticalHold)
+        return when {
+            // Positive deltaCx means the frame is left of the viewfinder centre and the
+            // scene must travel right: MOVE_RIGHT. The phone moves the other way; see the
+            // class KDoc.
+            horizontalHold == AxisHold.POSITIVE -> GuidanceVerb.MOVE_RIGHT
+            horizontalHold == AxisHold.NEGATIVE -> GuidanceVerb.MOVE_LEFT
+            // Positive deltaCy means the frame is above the centre and the scene must
+            // travel down: MOVE_DOWN.
+            verticalHold == AxisHold.POSITIVE -> GuidanceVerb.MOVE_DOWN
+            verticalHold == AxisHold.NEGATIVE -> GuidanceVerb.MOVE_UP
+            else -> GuidanceVerb.HOLD_STILL
         }
-        if (deltaCx < -POSITION_TOLERANCE) {
-            return GuidanceVerb.MOVE_LEFT
+    }
+
+    /**
+     * One axis' commitment after this frame's error, given what it was committed to.
+     *
+     * The three transitions are the whole hysteresis argument, in one place:
+     *
+     * - **enter** ([AxisHold.NONE] to a pan): the error has to exceed
+     *   [POSITION_TOLERANCE], the same 7% the ALIGNED latch uses, so a pan is never asked
+     *   for on a frame that could have locked.
+     * - **hold** (a pan to the same pan): the error only has to stay beyond
+     *   [POSITION_RELEASE_TOLERANCE], which is 2% INSIDE the band the pan was entered
+     *   from. That gap is the dead band a still hand lives in: on it, whatever the app is
+     *   saying, it keeps saying.
+     * - **reverse** (a pan to the opposite pan): the error has to swing
+     *   [OPPOSITE_SWING_TOLERANCE] to the other side, i.e. come back inside the release
+     *   threshold, cross the centre and get a full tolerance out the far side. Anything
+     *   less is the same wobble seen from the other side.
+     */
+    private fun resolveAxis(error: Float, hold: AxisHold): AxisHold = when (hold) {
+        AxisHold.POSITIVE -> when {
+            error < -OPPOSITE_SWING_TOLERANCE -> AxisHold.NEGATIVE
+            error > POSITION_RELEASE_TOLERANCE -> AxisHold.POSITIVE
+            else -> AxisHold.NONE
         }
-        // Positive deltaCy means the frame is above the centre and the scene must
-        // travel down: MOVE_DOWN.
-        if (deltaCy > POSITION_TOLERANCE) {
-            return GuidanceVerb.MOVE_DOWN
+        AxisHold.NEGATIVE -> when {
+            error > OPPOSITE_SWING_TOLERANCE -> AxisHold.POSITIVE
+            error < -POSITION_RELEASE_TOLERANCE -> AxisHold.NEGATIVE
+            else -> AxisHold.NONE
         }
-        if (deltaCy < -POSITION_TOLERANCE) {
-            return GuidanceVerb.MOVE_UP
+        AxisHold.NONE -> when {
+            error > POSITION_TOLERANCE -> AxisHold.POSITIVE
+            error < -POSITION_TOLERANCE -> AxisHold.NEGATIVE
+            else -> AxisHold.NONE
         }
-        return GuidanceVerb.HOLD_STILL
+    }
+
+    /**
+     * [candidate] unless it would reverse the last announced pan inside its window, in
+     * which case null: "say nothing new this frame".
+     *
+     * WHY a reversal and not every change: see "Bounding the rate of change" in the class
+     * KDoc. A reversal is the one change that asks the user to undo what they were just
+     * told, and it is the change the recorded session is full of.
+     */
+    private fun rateLimited(candidate: GuidanceVerb): GuidanceVerb? {
+        val previous = lastEmittedPan ?: return candidate
+        if (!isOppositePan(previous, candidate)) return candidate
+        if (framesSinceReversal >= MIN_FRAMES_BETWEEN_REVERSALS) return candidate
+        return null
+    }
+
+    /** True when [a] and [b] are pans on the same axis pointing opposite ways. */
+    private fun isOppositePan(a: GuidanceVerb, b: GuidanceVerb): Boolean = when (a) {
+        GuidanceVerb.MOVE_RIGHT -> b == GuidanceVerb.MOVE_LEFT
+        GuidanceVerb.MOVE_LEFT -> b == GuidanceVerb.MOVE_RIGHT
+        GuidanceVerb.MOVE_DOWN -> b == GuidanceVerb.MOVE_UP
+        GuidanceVerb.MOVE_UP -> b == GuidanceVerb.MOVE_DOWN
+        else -> false
     }
 
     /**
@@ -499,7 +712,24 @@ class GuidanceSolver(
         )
         lastState = state
         holdStillShown = verb == GuidanceVerb.HOLD_STILL
+        // The window is restarted by a REVERSAL being announced, not by every pan: a pan
+        // that stays up for ten seconds must not keep pushing its own window forward, and
+        // the FIRST reversal of a session is a genuine new measurement that the user is
+        // waiting for - it is the second one, inside the window, that is churn.
+        val previousPan = lastEmittedPan
+        if (verb.isFramingPan()) {
+            if (previousPan != null && isOppositePan(previousPan, verb)) {
+                framesSinceReversal = 0
+            }
+            lastEmittedPan = verb
+        }
         return state
+    }
+
+    /** True for the four framing pans, false for HOLD_STILL, ALIGNED and every other verb. */
+    private fun GuidanceVerb.isFramingPan(): Boolean = when (this) {
+        GuidanceVerb.MOVE_LEFT, GuidanceVerb.MOVE_RIGHT, GuidanceVerb.MOVE_UP, GuidanceVerb.MOVE_DOWN -> true
+        else -> false
     }
 
     /**
@@ -614,6 +844,7 @@ class GuidanceSolver(
         alignedStreak = 0
         badStreak = 0
         aligned = false
+        clearFramingCommitment()
         return emit(
             verb = GuidanceVerb.SUBJECT_LOST,
             subject = publishableSubject(rawSubject),
@@ -668,6 +899,55 @@ class GuidanceSolver(
          * it is the width at which "hold still" stops being a lie.
          */
         const val POSITION_TOLERANCE = 0.07f
+
+        /**
+         * How far inside [POSITION_TOLERANCE] the frame has to come before a committed pan
+         * is released, i.e. before the app stops asking for it: 5% of the preview.
+         *
+         * WHY this is a separate, smaller number: it is the LEAVE half of the hysteresis.
+         * With a single threshold the instruction changes state on every frame that
+         * crosses it, and a still subject, a trembling hand or a detector box that moves a
+         * percent between runs crosses it repeatedly. Releasing at 0.05 leaves a 0.02-wide
+         * band around the old boundary in which the solver keeps whatever it was already
+         * saying, which is what makes a still hand hold one instruction instead of two.
+         *
+         * WHY 0.05 and not something wider: a released pan becomes "hold still", and the
+         * frame is then 0.02 short of the centre - close enough that the five-frame count
+         * to ALIGNED is already running, and far enough that the user has visibly stopped
+         * before the app stops asking. A release at 0.07 would restore the chattering this
+         * exists to remove; a release at 0.02 would leave the user nudging a frame that
+         * already looks centred.
+         */
+        const val POSITION_RELEASE_TOLERANCE = 0.05f
+
+        /**
+         * The swing, in normalised units, that switching between opposite pans costs: the
+         * frame has to come back inside [POSITION_RELEASE_TOLERANCE], cross the centre, and
+         * get [POSITION_TOLERANCE] out the other side.
+         *
+         * WHY the two are added rather than a third number invented: a reversal is not a
+         * new measurement, it is the release rule followed by the entry rule with the sign
+         * flipped, so the smallest honest reversal distance is exactly their sum. Being
+         * merely inside the band on the other side is not a reversal - it is the same wobble
+         * seen from the other side, and answering it is what produced "pan left. No, pan
+         * right." in the recorded session.
+         */
+        const val OPPOSITE_SWING_TOLERANCE = POSITION_RELEASE_TOLERANCE + POSITION_TOLERANCE
+
+        /**
+         * Frames that must pass between announcing one reversal and the next: 24, which is
+         * 800 ms on the 30 fps preview this was measured on.
+         *
+         * WHY 24: the trace that motivated the rule reverses direction every 0.6 to 5
+         * seconds, and the shortest pair in it (23.009 s -> 23.636 s) is 627 ms. A user
+         * cannot read, decide on and act on a new instruction faster than about 800 ms, so
+         * that is the floor; below it the second instruction is only noise on top of the
+         * first. The first reversal of a session is never delayed - it is a real new
+         * measurement, not a repetition of one. The number is a frame count rather than a duration because the churn is
+         * produced by the preview rate and a frame count is what a test can drive
+         * deterministically, with no clock to fake.
+         */
+        const val MIN_FRAMES_BETWEEN_REVERSALS = 24
 
         /**
          * The zoom ratio that realises [frame] as the saved photograph: `1 / max(w, h)`.
