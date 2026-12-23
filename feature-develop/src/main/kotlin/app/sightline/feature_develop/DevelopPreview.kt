@@ -49,6 +49,7 @@ import app.sightline.core_ui.theme.Space
 import app.sightline.edit.recipe.EditRecipe
 import app.sightline.feature_develop.gl.FrameListener
 import app.sightline.feature_develop.gl.GlSurfaceHost
+import app.sightline.feature_develop.gl.StandardPassFactory
 import app.sightline.feature_develop.gl.SourceImage
 import app.sightline.render.graph.StandardPasses
 import java.io.File
@@ -618,13 +619,36 @@ private fun deviceSupportsGlEs3(context: Context): Boolean {
  * cannot be created must still show the photograph.
  */
 private fun buildSurfaceHost(context: Context): HostAttempt {
-    // WHY this returns Failed rather than attempting a surface: nothing in the project implements
-    // ShaderPassFactory yet, so there are no compiled programs to draw with. A GLSurfaceView with
-    // no passes renders a black rectangle, which is worse than an honest notice. The whole path
-    // below (PreviewPipeline, renderKey, the bitmap overlay) is built and tested; the moment the
-    // factory exists this function attempts the surface again and nothing else changes.
-    Log.i(TAG, "Preview rendering is not available in this build: no shader pass factory")
-    return HostAttempt.Failed(RendererFailedNote)
+    // The pass factory is what makes the preview render at all: nothing in the project implemented
+    // ShaderPassFactory until now, so every previous build fell back to the bitmap with a notice.
+    // A missing shader is caught BEFORE the surface exists, because a pass with no program draws
+    // nothing and shows as a black rectangle rather than as an error.
+    return try {
+        val factory = StandardPassFactory { name -> readShaderAsset(context, name) }
+        val missing = factory.missingShaders()
+        if (missing.isNotEmpty()) {
+            Log.w(TAG, "Cannot render the preview, missing shaders: " + missing.joinToString())
+            return HostAttempt.Failed(RendererFailedNote)
+        }
+        HostAttempt.Ready(
+            GlSurfaceHost(
+                context = context.applicationContext,
+                passFactory = factory,
+            )
+        )
+    } catch (error: RuntimeException) {
+        Log.w(TAG, "Could not create the GL preview surface", error)
+        HostAttempt.Failed(RendererFailedNote)
+    }
+}
+
+/** Reads one shader from the APK's assets, or returns an empty string so the check can report it. */
+private fun readShaderAsset(context: Context, name: String): String = try {
+    context.assets.open(SHADER_ASSET_DIRECTORY + "/" + name)
+        .use { stream -> stream.readBytes().toString(Charsets.UTF_8) }
+} catch (error: java.io.IOException) {
+    Log.w(TAG, "Shader asset missing: " + name, error)
+    ""
 }
 
 private fun sourceImageOf(
