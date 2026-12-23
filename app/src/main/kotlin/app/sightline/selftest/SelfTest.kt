@@ -366,10 +366,22 @@ internal object CoachSelfTestDrive {
         if (scanned == null || frameTarget == null) {
             return CoachDriveResult(scanned, frameTarget, emptyList())
         }
+        // The frame rides the scene, so feeding the target back as the detection would pin the
+        // frame exactly where the scan put it and it could never reach the centre - the loop
+        // would never close. An ALIGNED sequence is one where the user has panned: the subject
+        // moves by exactly the amount that brings the frame's centre to the viewfinder's centre.
+        val centreX = (frameTarget.left + frameTarget.right) / 2f
+        val centreY = (frameTarget.top + frameTarget.bottom) / 2f
+        val walked = DetectRect(
+            detection.left + (0.5f - centreX),
+            detection.top + (0.5f - centreY),
+            detection.right + (0.5f - centreX),
+            detection.bottom + (0.5f - centreY),
+        )
         val commandLog = ArrayList<List<CoachCommand>>(frames.size - 1)
         var index = 1
         while (index < frames.size) {
-            commandLog.add(controller.onFrame(frames[index], frameTarget))
+            commandLog.add(controller.onFrame(frames[index], walked))
             index++
         }
         return CoachDriveResult(scanned, frameTarget, commandLog)
