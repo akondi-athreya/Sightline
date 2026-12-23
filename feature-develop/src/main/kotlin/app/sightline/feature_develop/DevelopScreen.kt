@@ -25,6 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,6 +45,7 @@ import app.sightline.core_ui.theme.Radius
 import app.sightline.core_ui.theme.SightlineColors
 import app.sightline.core_ui.theme.Space
 import app.sightline.edit.recipe.EditRecipe
+import app.sightline.trace.Trace
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
@@ -142,6 +144,27 @@ private const val SliderPanelMaxHeightFraction = 0.4f
 
 /** Height of the save progress bar. Thin: it reports, it does not compete with the photo. */
 private val SaveProgressBarHeight = 3.dp
+
+/**
+ * The line shown in the panel's place when the preview has not said why it cannot render.
+ *
+ * WHY A FALLBACK EXISTS AT ALL: the panel is only replaced when [DevelopRenderStatus.Unavailable]
+ * carries a reason, so this should never be read. A disabled editor that says nothing, though, is
+ * the exact failure mode this screen was reported for, so the default says the true thing rather
+ * than rendering an empty box.
+ */
+private const val RendererUnavailableFallback = "Edits are off: this device cannot render them."
+
+/**
+ * The second line under the reason: what still works.
+ *
+ * WHY IT IS SEPARATE FROM THE REASON: the reason is a device fact ("no OpenGL ES 3.0"), the promise
+ * is about the user's photo ("Done keeps the original"). Folding them into one sentence would make a
+ * long line that is truncated on a small screen at a large font scale, and the promise is the half
+ * that must never be cut.
+ */
+private const val ControlsUnavailableDetail =
+    "Your photo is unchanged. Done closes the editor and keeps the original."
 
 /**
  * The develop screen: the editor the user lands on after taking a photo.
@@ -248,6 +271,36 @@ fun DevelopScreen(
 
     var saveState by remember(state) { mutableStateOf<SaveState>(SaveState.Idle) }
 
+    //
+    // Whether the preview can show an edit, reported up by [DevelopPreview].
+    //
+    // WHY THE SCREEN HOLDS THIS: the sliders live below the preview and have no way to know that the
+    // picture above them cannot change. Left live, they are the control the owner reported: "I am
+    // editing the exposure and it is not working, but we are showing it". So the preview decides, the
+    // screen switches the controls off, and the reason is on screen in one line.
+    //
+    // Seeded with Pending rather than Unavailable: on a working device the first frame arrives before
+    // the user can reach a slider, and disabling the whole panel while a surface initialises would be
+    // its own bug.
+    var renderStatus by remember(state) {
+        mutableStateOf<DevelopRenderStatus>(DevelopRenderStatus.Pending)
+    }
+
+    val rendererUnavailable = renderStatus as? DevelopRenderStatus.Unavailable
+    val controlsEnabled = rendererUnavailable == null
+
+    // Recorded once per change, so the session report shows the moment the editor stopped being
+    // editable and the sentence the user was given.
+    LaunchedEffect(renderStatus) {
+        if (rendererUnavailable != null) {
+            Trace.warn(
+                PreviewPipeline.TRACE_AREA,
+                "ui.controls.disabled",
+                rendererUnavailable.reason,
+            )
+        }
+    }
+
     // A save that is still running when the screen goes away must stop: it is holding an EGL context
     // and a temp file, and the user has left. The export checks this between tiles, so it stops within
     // one tile rather than at the end.
@@ -327,6 +380,9 @@ fun DevelopScreen(
                 canUndo = ui.canUndo,
                 canRedo = ui.canRedo,
                 saving = saving,
+                // Reset and undo change the recipe, and a recipe nothing draws is a control that
+                // moves and changes nothing - so they follow the same switch as the sliders.
+                controlsEnabled = controlsEnabled,
                 doneLabel = if (saving) CancelLabel else DoneLabel,
                 doneDescription = doneDescription(edited = edited, canExport = canExport, saving = saving),
                 onUndo = { state.undo() },
@@ -365,33 +421,88 @@ fun DevelopScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
+                onRenderStatus = { status -> renderStatus = status },
             )
 
-            SliderPanel(
-                tool = ui.tool,
-                state = state,
-                light = ui.recipe.light,
-                effects = ui.recipe.effects,
-                look = ui.recipe.look,
-                frame = ui.recipe.frame,
-                // Every panel writes through this one door, so no panel needs to know that undo,
-                // redo and drag coalescing exist - `apply` already handles all three.
-                onApply = { change -> state.apply(change) },
-                onGestureStart = { state.beginGesture() },
-                onGestureEnd = { state.commitGesture() },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = panelMaxHeight),
-            )
+            if (controlsEnabled) {
+                SliderPanel(
+                    tool = ui.tool,
+                    state = state,
+                    light = ui.recipe.light,
+                    effects = ui.recipe.effects,
+                    look = ui.recipe.look,
+                    frame = ui.recipe.frame,
+                    // Every panel writes through this one door, so no panel needs to know that undo,
+                    // redo and drag coalescing exist - `apply` already handles all three.
+                    onApply = { change -> state.apply(change) },
+                    onGestureStart = { state.beginGesture() },
+                    onGestureEnd = { state.commitGesture() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = panelMaxHeight),
+                )
 
-            ToolStrip(
-                selected = ui.tool,
-                onSelect = { tool -> state.selectTool(tool) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding(),
-            )
+                ToolStrip(
+                    selected = ui.tool,
+                    onSelect = { tool -> state.selectTool(tool) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding(),
+                )
+            } else {
+                //
+                // The honest fallback: no sliders at all, and one line saying why.
+                //
+                // WHY THE PANEL IS REPLACED RATHER THAN GREYED OUT: a dimmed slider still invites a
+                // drag, and this app cannot afford another "it looks live" control. The whole panel
+                // and the tool strip are gone - there is no tool to choose because no tool can change
+                // the picture - and the space they took holds the reason instead, so the layout does
+                // not jump and the sentence is where the controls used to be.
+                //
+                // The photograph above is still shown, unedited, and Done still works: leaving the
+                // editor with your original photo is honest; leaving it with a photo you believe you
+                // edited is not.
+                ControlsUnavailable(
+                    reason = rendererUnavailable?.reason ?: RendererUnavailableFallback,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding(),
+                )
+            }
         }
+    }
+}
+
+/**
+ * The panel's replacement when the preview cannot render: the reason, in one short line.
+ *
+ * WHY IT ALSO SAYS WHAT STILL WORKS: "edits are off" on its own reads as a broken app. The second
+ * sentence says Done will keep the original, which is the same promise [PreviewPipeline.saveNotice]
+ * makes above the photo - restated here because this is where the user's hand is.
+ */
+@Composable
+private fun ControlsUnavailable(
+    reason: String,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .background(SightlineColors.Surface)
+            .padding(horizontal = Space.lg, vertical = Space.md),
+        verticalArrangement = Arrangement.spacedBy(Space.xs),
+    ) {
+        Text(
+            text = reason,
+            style = MaterialTheme.typography.labelSmall,
+            color = SightlineColors.Amber,
+            maxLines = 2,
+        )
+        Text(
+            text = ControlsUnavailableDetail,
+            style = MaterialTheme.typography.labelSmall,
+            color = SightlineColors.TextSecondary,
+            maxLines = 2,
+        )
     }
 }
 
@@ -641,12 +752,18 @@ private fun SaveStatusLine(
  * WHY DONE'S LABEL IS A PARAMETER: while a save runs, Done is the way to stop it, and a control whose
  * label says "Done" while it cancels would be a trap. Everything else about the button - position,
  * size, emphasis - stays put so the bar does not move under the finger.
+ *
+ * @param controlsEnabled false when the preview cannot render the edits. Undo, redo and reset then
+ *   change a recipe that nothing draws, which is the "it looks live" failure this screen was
+ *   reported for, so they are disabled with the rest of the controls. Done stays live: leaving the
+ *   editor with the original photo is a real thing to do.
  */
 @Composable
 private fun DevelopTopBar(
     canUndo: Boolean,
     canRedo: Boolean,
     saving: Boolean,
+    controlsEnabled: Boolean,
     doneLabel: String,
     doneDescription: String,
     onUndo: () -> Unit,
@@ -677,13 +794,14 @@ private fun DevelopTopBar(
             description = if (canUndo) UndoDescription else UndoUnavailableDescription,
             // Undo during a save would change the recipe the export is already rendering, so it is
             // held for the duration: what is being saved is what the user saw when they tapped Done.
-            enabled = canUndo && !saving,
+            // And with no renderer, undo would change a recipe nothing draws - see [controlsEnabled].
+            enabled = canUndo && !saving && controlsEnabled,
             onClick = onUndo,
         )
         BarAction(
             label = RedoLabel,
             description = if (canRedo) RedoDescription else RedoUnavailableDescription,
-            enabled = canRedo && !saving,
+            enabled = canRedo && !saving && controlsEnabled,
             onClick = onRedo,
         )
 
@@ -693,7 +811,7 @@ private fun DevelopTopBar(
         BarAction(
             label = ResetLabel,
             description = ResetDescription,
-            enabled = !saving,
+            enabled = !saving && controlsEnabled,
             onClick = onReset,
         )
         BarAction(

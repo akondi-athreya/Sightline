@@ -19,6 +19,11 @@ dependencies {
     implementation(project(":render"))
     implementation(project(":edit"))
     implementation(project(":core-ui"))
+    // The session trace. The develop screen is one of the three seams the trace exists for: the
+    // question "was GL wanted, was a host built, did a frame arrive, did the slider reach the
+    // pipeline" can only be answered from a report, and only a module that depends on :trace can
+    // write to it. This is the same dependency :camera and :feature-camera already declare.
+    implementation(project(":trace"))
     implementation(libs.androidx.core.ktx)
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)

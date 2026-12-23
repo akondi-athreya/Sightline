@@ -1,6 +1,9 @@
 package app.sightline.feature_develop.gl
 
 import android.opengl.GLES30
+import app.sightline.edit.recipe.EditRecipe
+import app.sightline.edit.recipe.LookRecipe
+import app.sightline.feature_develop.PreviewPipeline
 import app.sightline.render.graph.UniformValue
 import app.sightline.render.graph.StandardPasses
 import app.sightline.render.graph.PassResource
@@ -9,6 +12,7 @@ import app.sightline.render.graph.ShaderPass
 import app.sightline.render.graph.GlProgram
 import app.sightline.render.graph.PassDescription
 import app.sightline.render.graph.StandardPipeline
+import app.sightline.trace.Trace
 import java.nio.Buffer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -315,6 +319,90 @@ class StandardPassFactory(
         return missing
     }
 
+    // ---------------------------------------------------------------------- the recipe contract --
+
+    /**
+     * Every uniform `RecipeUniforms` writes for [recipe] that the pass's own fragment shader does not
+     * declare, as human-readable lines. Empty means the whole recipe reaches the GPU.
+     *
+     * ## Why this check exists, and why it is the one that was missing
+     *
+     * [validate] checks what a pass is *built* with (samplers only), and `PassPlanTest` checks that
+     * those samplers are declared by the shader that binds them. Neither says anything about the
+     * **recipe** uniforms - `uExposureStops`, `uContrast`, `uBands[3]`, `uStrength` - which are written
+     * by `RecipeUniforms` at draw time, long after the plan is validated. If one of those names is
+     * spelled differently in Kotlin than in GLSL, `glGetUniformLocation` returns -1, `setUniform`
+     * silently does nothing, and the slider that drives it moves while the picture does not. That is
+     * the exact symptom this screen was reported for, and until now nothing in the project could see
+     * it: not the compiler (two languages, no shared symbol), not the linker (an undeclared name is
+     * not an error), not the driver (it answers -1 and says nothing).
+     *
+     * ## Why the names come from the mapper and not from a list here
+     *
+     * A hand-written list would be the fourth copy of the same names and the first to go stale. The
+     * names are taken from `RecipeUniforms.uniformsFor` - the function that actually writes them - so
+     * a rename there is a failure here on the next test run rather than a dead control on the next
+     * build.
+     *
+     * [recipe] defaults to a probe that touches every block: a look is selected (which is the only
+     * way `uLutSize`, `uDomainMin` and `uDomainMax` are emitted) and every other block is at its
+     * default, which still emits all of its uniforms because the mapper is unconditional.
+     *
+     * @return one line per missing declaration, naming the pass, the uniform and the shader file.
+     */
+    fun undeclaredUniforms(recipe: EditRecipe = PROBE_RECIPE): List<String> {
+        val violations = ArrayList<String>()
+        val shaderFileByPass = HashMap<String, String>()
+        for (spec in plan()) {
+            shaderFileByPass[spec.passName] = spec.fragmentShader
+        }
+        // One read per shader, cached: `missingShaders` and the compile loop read the same sources,
+        // and an asset read is not free on a device.
+        val sourceByShader = HashMap<String, String>()
+        for (passUniforms in RecipeUniforms.uniformsFor(recipe, 1f)) {
+            val shader = shaderFileByPass[passUniforms.passName]
+            if (shader == null) {
+                violations.add(
+                    "RecipeUniforms writes uniforms for pass '${passUniforms.passName}', which the " +
+                        "plan does not build; those uniforms go nowhere"
+                )
+                continue
+            }
+            val source = sourceByShader[shader] ?: readOrReport(shader, violations).also {
+                sourceByShader[shader] = it
+            }
+            val declared = declaredUniformNames(source)
+            for (name in passUniforms.values.keys) {
+                val stem = name.substringBefore('[')
+                if (!declared.contains(stem)) {
+                    violations.add(
+                        "Pass '${passUniforms.passName}' is given '$name', but $shader does not " +
+                            "declare 'uniform ... $stem'; glGetUniformLocation returns -1 for it and " +
+                            "the control that sets it silently does nothing"
+                    )
+                }
+            }
+        }
+        return violations
+    }
+
+    /**
+     * [shader]'s source, or an empty string with the failure recorded in [violations].
+     *
+     * A loader that throws is reported as a violation rather than propagated: this check runs inside
+     * `createPasses`, and a diagnostic that can crash the preview would be worse than the bug it is
+     * looking for.
+     */
+    private fun readOrReport(shader: String, violations: MutableList<String>): String = try {
+        shaderSource(shader)
+    } catch (failure: RuntimeException) {
+        violations.add(
+            "shader '$shader' could not be read to check its uniforms: " +
+                failure.javaClass.name + ": " + failure.message
+        )
+        ""
+    }
+
     // ------------------------------------------------------------------------------------ GL side --
 
     /**
@@ -333,15 +421,37 @@ class StandardPassFactory(
 
         val violations = validate(specs)
         if (violations.isNotEmpty()) {
+            Trace.warn(
+                PreviewPipeline.TRACE_AREA,
+                "gl.pass_plan.invalid",
+                violations.joinToString(" | ")
+            )
             throw IllegalStateException(
                 "The pass plan violates the uniform contract:\n  " + violations.joinToString("\n  ")
             )
         }
         val missing = missingShaders(specs)
         if (missing.isNotEmpty()) {
+            Trace.warn(
+                PreviewPipeline.TRACE_AREA,
+                "gl.shaders.missing",
+                missing.joinToString(" | ")
+            )
             throw IllegalStateException(
                 "The pass plan is missing shader sources, which would render as a black frame:\n  " +
                     missing.joinToString("\n  ")
+            )
+        }
+        // The recipe contract, checked against the sources that are actually in the APK. A violation
+        // here is a control that moves and changes nothing, so it is reported once, loudly, before
+        // the first program is compiled - and the passes are still built, because a preview that
+        // renders every effect except the broken one is better than no preview at all.
+        val undeclared = undeclaredUniforms()
+        if (undeclared.isNotEmpty()) {
+            Trace.warn(
+                PreviewPipeline.TRACE_AREA,
+                "gl.recipe_uniforms.undeclared",
+                undeclared.joinToString(" | ")
             )
         }
 
@@ -364,6 +474,14 @@ class StandardPassFactory(
                 )
             )
         }
+        // The decisive fact for "the picture does not change": if this line is absent from a session
+        // report, no program was ever compiled and no pixel could have been drawn.
+        Trace.info(
+            PreviewPipeline.TRACE_AREA,
+            "gl.passes.built",
+            passes.size.toString() + " passes, shaders=" + specs.size +
+                ", undeclared_recipe_uniforms=" + undeclared.size
+        )
         return passes
     }
 
@@ -491,6 +609,34 @@ class StandardPassFactory(
 
         /** Fragment shader source name for [passName]: one `.frag` per pass, named after the pass. */
         fun fragmentShaderName(passName: String): String = "$passName.frag"
+
+        /**
+         * The recipe [undeclaredUniforms] probes with when the caller does not supply one.
+         *
+         * A look is selected because `uLutSize`, `uDomainMin` and `uDomainMax` are emitted only when
+         * the LUT pass actually runs, and those three are exactly the names most likely to drift:
+         * they live in `StandardPasses.UniformNames` and are read by `lut.frag`, which no other check
+         * covers. Everything else is at its default and still emits its uniforms, because the mapper
+         * writes every pass's map unconditionally.
+         */
+        val PROBE_RECIPE: EditRecipe = EditRecipe(look = LookRecipe(id = "probe", strength = 1f))
+
+        /**
+         * Every uniform name [source] declares, by stem (an array's `uBands` rather than `uBands[3]`).
+         *
+         * A regex over the declaration rather than a token search: `uniform float uAmount;` must
+         * count, and the word `uAmount` appearing in a comment must not. Precision qualifiers are
+         * allowed for because GLSL ES 3.00 permits `uniform lowp float x;` in a fragment shader and a
+         * shader that uses one is not a bug.
+         */
+        fun declaredUniformNames(source: String): Set<String> {
+            val names = HashSet<String>()
+            val pattern = Regex("uniform\\s+(?:(?:lowp|mediump|highp)\\s+)?[A-Za-z_][A-Za-z0-9_]*\\s+([A-Za-z_][A-Za-z0-9_]*)")
+            for (match in pattern.findAll(source)) {
+                names.add(match.groupValues[1])
+            }
+            return names
+        }
 
         // -------------------------------------------------------------------------- placeholders --
 

@@ -30,6 +30,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,11 +53,13 @@ import app.sightline.feature_develop.gl.GlSurfaceHost
 import app.sightline.feature_develop.gl.StandardPassFactory
 import app.sightline.feature_develop.gl.SourceImage
 import app.sightline.render.graph.StandardPasses
+import app.sightline.trace.Trace
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -77,11 +80,11 @@ private const val LoadingText = "Loading photo"
 
 /** The one line shown when the preview cannot render the edits. */
 private const val RendererUnsupportedNote =
-    "Edits not shown: this device has no OpenGL ES 3.0 preview."
+    "Edits are off: this device has no OpenGL ES 3.0 preview."
 
-private const val RendererFailedNote = "Edits not shown: the preview renderer could not start."
+private const val RendererFailedNote = "Edits are off: the preview renderer could not start."
 
-private const val RendererSilentNote = "Edits not shown: the preview renderer did not respond."
+private const val RendererSilentNote = "Edits are off: the preview renderer did not respond."
 
 /** TalkBack for the note above; the visible line is deliberately short. */
 private const val RendererNoteDescription =
@@ -108,6 +111,38 @@ private const val RequiredGlEsVersion = 0x00030000
  * on any working device and short enough that a user who moves a slider notices the note appear.
  */
 private const val GlFirstFrameTimeoutMillis = 2_500L
+
+/**
+ * How long the one retry waits for a frame before the surface is declared silent.
+ *
+ * WHY THERE IS A RETRY AT ALL: the source bitmap is handed to the render host through a one-slot
+ * mailbox that the first frame after the post consumes, and a post that arrives before the graph
+ * exists is dropped. The composition posts it exactly once per decoded bitmap, so a single dropped
+ * post used to mean the preview would never have a texture - the surface would draw nothing, the
+ * decoded bitmap would stay on screen, and every slider would move a recipe that never reached a
+ * pixel. Re-posting the source and the newest recipe after the first deadline costs one texture
+ * upload and turns a permanent, silent failure into a 2.5-second delay. The second deadline is
+ * shorter because a surface that has not answered by then is not going to.
+ */
+private const val GlRetryTimeoutMillis = 1_500L
+
+/** Nanoseconds in a millisecond, for the first-frame measurement. */
+private const val NANOS_PER_MILLI = 1_000_000L
+
+/**
+ * How long after a recipe change the preview may take to draw a frame before it is reported stalled.
+ *
+ * WHY THIS IS MEASURED AND NOT ENFORCED: "a slider drag must change the picture within one frame" is
+ * the contract the whole screen rests on, and a session report that can show "a frame followed every
+ * submission" is worth more than any comment. It does not switch the controls off, though: a single
+ * missed frame can be a busy device, a coalesced drag or a pause, and disabling the editor on one
+ * measurement would be a worse bug than the one it was guarding. Only the first-frame failure - a
+ * surface that never answered at all - disables the controls, because that verdict cannot change.
+ *
+ * 1.2 s is roughly seventy frames: far longer than a render thread needs, short enough that the line
+ * appears in the same trace as the drag that caused it.
+ */
+private const val StalledFrameTimeoutMillis = 1_200L
 
 // region Pure preview policy (Android-free, executed by PreviewLoadPolicyTest)
 //
@@ -228,8 +263,9 @@ fun sampleSizeFor(
  *     the user never sees a black rectangle during initialisation: a `GLSurfaceView` is opaque and
  *     draws nothing until its first frame, and the decoded bitmap covers it until then.
  *  4. **Loaded, edited, no renderer.** The plain bitmap plus one visible line saying the edits are
- *     not shown. A device that cannot render must still show the photograph; silently drawing the
- *     original while the sliders move is exactly the lie that produced the bug report.
+ *     not shown, and the slider panel replaced by the same line (see [DevelopRenderStatus]). A
+ *     device that cannot render must still show the photograph, and it must not offer a control
+ *     that moves a recipe nothing will draw - that is exactly the lie that produced the bug report.
  *
  * ## Why the recipe is a parameter and the photo is a String
  *
@@ -249,12 +285,16 @@ fun sampleSizeFor(
  * @param recipe the edit to show. Identity means "show the bitmap and skip GL".
  * @param modifier applied to the root box. The caller gives it the space between the top bar and
  *   the slider panel.
+ * @param onRenderStatus called with the current [DevelopRenderStatus] whenever it changes, so the
+ *   screen can switch its controls off instead of leaving them live. Defaulted so a caller that only
+ *   wants the picture (a preview, a harness) does not have to care.
  */
 @Composable
 fun DevelopPreview(
     photoUri: String,
     recipe: EditRecipe,
     modifier: Modifier = Modifier,
+    onRenderStatus: (DevelopRenderStatus) -> Unit = {},
 ) {
     val context = LocalContext.current
     val resolver = context.contentResolver
@@ -274,10 +314,34 @@ fun DevelopPreview(
     val edited = remember(recipe) { !PreviewPipeline.isIdentity(recipe) }
     val glSupported = remember(context) { deviceSupportsGlEs3(context) }
 
+    // The device's capability, recorded once per screen: the first thing a session report has to
+    // settle is whether the GL path was even reachable. A `false` here means every slider on the
+    // screen is dead by construction, and the note below says so.
+    LaunchedEffect(glSupported) {
+        Trace.info(
+            PreviewPipeline.TRACE_AREA,
+            "gl.device",
+            "gles3_supported=" + glSupported,
+        )
+    }
+
     // The surface is built only when there is an edit to draw on it. `remember` keyed on the
     // decision, so returning to the identity (Reset) tears the context down instead of leaving an
     // idle GL surface under a bitmap.
     val wantsGl = PreviewPipeline.shouldRenderThroughGl(recipe, glSupported)
+    val decision = PreviewPipeline.glDecision(recipe, glSupported)
+
+    // Recorded on every *transition*, not on every drag frame: a decision that flips from
+    // `skipped:identity` to `render` is the moment the preview takes over from the bitmap, and it is
+    // the line a report needs in order to say which half of the path was live.
+    LaunchedEffect(decision) {
+        Trace.info(
+            PreviewPipeline.TRACE_AREA,
+            "gl.decision",
+            decision + ", edits=" + PreviewPipeline.editSummary(recipe),
+        )
+    }
+
     val attempt = remember(wantsGl, context) {
         if (wantsGl) buildSurfaceHost(context) else HostAttempt.NotWanted
     }
@@ -292,16 +356,41 @@ fun DevelopPreview(
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val firstFrameSeen = remember(host) { AtomicBoolean(false) }
 
+    //
+    // Every frame the surface reports, counted off the composition.
+    //
+    // WHY A COUNTER AND NOT COMPOSE STATE: this is written on the render thread for every frame, and
+    // a snapshot write per frame would recompose the whole preview sixty times a second - a cost paid
+    // for a number nobody is looking at. It is read only after a delay, by the stall check below.
+    val frameCounter = remember(host) { AtomicInteger(0) }
+
+    // The newest recipe and photo, readable from the watchdog below without re-keying it: an effect
+    // restarted by every drag frame could never measure silence.
+    val latestRecipe = rememberUpdatedState(recipe)
+    val latestLoaded = rememberUpdatedState(loaded)
+
     DisposableEffect(host) {
         val active = host
         if (active == null) {
             // Nothing was built, so there is nothing to release.
             onDispose { }
         } else {
+            val builtAtNanos = System.nanoTime()
             val listener = FrameListener<EditRecipe> {
                 // Called on the render thread. State is written on the main thread only, which is
                 // the one rule Compose's snapshot system asks a listener to follow.
+                frameCounter.incrementAndGet()
                 if (firstFrameSeen.compareAndSet(false, true)) {
+                    // The measurement the 0.9.7 report could not produce: whether a frame ever
+                    // arrived, and how long it took. Written from the render thread because that is
+                    // where the fact is; the trace recorder is thread-safe for exactly this.
+                    val elapsedMillis = (System.nanoTime() - builtAtNanos) / NANOS_PER_MILLI
+                    Trace.info(
+                        PreviewPipeline.TRACE_AREA,
+                        "gl.first_frame",
+                        "after_ms=" + elapsedMillis + ", edits=" +
+                            PreviewPipeline.editSummary(latestRecipe.value),
+                    )
                     mainHandler.post {
                         surfaceLive = true
                         surfaceSilent = false
@@ -318,20 +407,47 @@ fun DevelopPreview(
         }
     }
 
+    val bitmap = loaded?.bitmap
+
     // A context that fails to create on a device that claims GLES 3.0 fails with no callback at
     // all. Without this deadline the app would keep drawing the original photo forever and never
-    // say that the edits are missing.
-    LaunchedEffect(host) {
-        if (host == null) {
+    // say that the edits are missing. It also retries once (see [GlRetryTimeoutMillis]), because the
+    // source hand-over is one-shot: a single dropped post is otherwise permanent.
+    //
+    // KEYED ON THE SOURCE AS WELL AS THE HOST: a surface with no texture cannot draw, so starting the
+    // clock before the photo has decoded would report a working renderer as silent on a device that
+    // is merely slow to decode - and then switch the user's controls off for no reason.
+    LaunchedEffect(host, bitmap) {
+        val active = host ?: return@LaunchedEffect
+        if (bitmap == null) {
             return@LaunchedEffect
         }
         delay(GlFirstFrameTimeoutMillis)
+        if (surfaceLive) {
+            return@LaunchedEffect
+        }
+        Trace.warn(
+            PreviewPipeline.TRACE_AREA,
+            "gl.silent",
+            "no frame after " + GlFirstFrameTimeoutMillis + "ms; reposting the source and recipe",
+        )
+        val image = latestLoaded.value?.let { state ->
+            sourceImageOf(state.bitmap, state.sourceWidth, state.sourceHeight)
+        }
+        if (image != null) {
+            active.setSource(image)
+        }
+        active.submitRecipe(latestRecipe.value)
+        delay(GlRetryTimeoutMillis)
         if (!surfaceLive) {
             surfaceSilent = true
+            Trace.warn(
+                PreviewPipeline.TRACE_AREA,
+                "gl.silent.given_up",
+                "no frame after a retry; the edits cannot be shown on this device",
+            )
         }
     }
-
-    val bitmap = loaded?.bitmap
 
     // The source is uploaded once per decoded bitmap, not once per slider frame: `installSource`
     // re-uploads the texture, and doing that sixty times a second would be the whole frame budget.
@@ -347,18 +463,63 @@ fun DevelopPreview(
     // the picture must not cost a frame. This is what [PreviewPipeline.renderKey] is for.
     val renderKey = PreviewPipeline.renderKey(recipe)
     LaunchedEffect(host, renderKey) {
+        val summary = PreviewPipeline.editSummary(recipe)
         if (host != null) {
+            val framesBefore = frameCounter.get()
             host.submitRecipe(recipe)
+            // The contract the preview depends on, stated as data: what was edited, and a digest of
+            // the uniforms that edit maps to. Two consecutive lines with the same digest mean the
+            // recipe changed and the pipeline did not - the failure this screen was reported for,
+            // and one nothing on the device could previously see.
+            Trace.info(
+                PreviewPipeline.TRACE_AREA,
+                "recipe.submitted",
+                summary + ", uniforms=" +
+                    PreviewPipeline.uniformDigest(PreviewPipeline.toUniforms(recipe)),
+            )
+            // ... and then: did the surface actually draw it? This is the one measurement that
+            // separates "the slider works" from "the slider moves", and it is the sentence the
+            // 0.9.7 report could not support either way.
+            delay(StalledFrameTimeoutMillis)
+            if (frameCounter.get() == framesBefore && !surfaceLive) {
+                Trace.warn(
+                    PreviewPipeline.TRACE_AREA,
+                    "gl.stalled",
+                    "no frame within " + StalledFrameTimeoutMillis + "ms of a recipe change: " +
+                        summary,
+                )
+            } else if (frameCounter.get() == framesBefore) {
+                Trace.warn(
+                    PreviewPipeline.TRACE_AREA,
+                    "gl.stalled",
+                    "the surface is live but drew nothing for " + StalledFrameTimeoutMillis +
+                        "ms after a recipe change: " + summary,
+                )
+            }
+        } else if (edited) {
+            // There is an edit and nowhere to draw it. Either the device has no GLES 3.0 or the
+            // surface could not be built; both are reported above, and this line ties them to the
+            // user's action so a report can say "the drag arrived and was not routed".
+            Trace.warn(
+                PreviewPipeline.TRACE_AREA,
+                "recipe.unrouted",
+                summary + " (no GL surface to render it on)",
+            )
         }
     }
 
-    val rendererNote = when {
-        !edited -> null
-        !glSupported -> RendererUnsupportedNote
-        attempt is HostAttempt.Failed -> attempt.note
-        surfaceSilent && !surfaceLive -> RendererSilentNote
-        else -> null
+    // The one place the screen's controls are switched off. See [DevelopRenderStatus].
+    val renderStatus: DevelopRenderStatus = when {
+        !glSupported -> DevelopRenderStatus.Unavailable(RendererUnsupportedNote)
+        attempt is HostAttempt.Failed -> DevelopRenderStatus.Unavailable(attempt.note)
+        surfaceSilent && !surfaceLive -> DevelopRenderStatus.Unavailable(RendererSilentNote)
+        surfaceLive -> DevelopRenderStatus.Live
+        else -> DevelopRenderStatus.Pending
     }
+    LaunchedEffect(renderStatus) {
+        onRenderStatus(renderStatus)
+    }
+    val rendererNote = (renderStatus as? DevelopRenderStatus.Unavailable)?.reason
 
     Box(
         modifier = modifier
@@ -567,6 +728,36 @@ private sealed interface PreviewState {
 }
 
 /**
+ * Whether this screen can show the edits, as the screen's controls need to know it.
+ *
+ * WHY THE CONTROLS DEPEND ON THIS AT ALL: the 0.9.7 report was not "the picture is missing" - it
+ * was "I am editing the exposure and it is not working, but we are showing it". A slider that moves
+ * and changes nothing is worse than no slider, because it takes the user's time and returns a lie.
+ * So the decision of whether the picture can change is made in one place, reported up, and the
+ * screen switches its controls off (with this reason on screen) rather than leaving them live.
+ *
+ * WHY [Pending] IS NOT [Unavailable]: for the first frame or two the surface has simply not answered
+ * yet, and disabling every control for 2.5 seconds on a working device would be its own bug. Only a
+ * decision that cannot change - no GLES 3.0, a failed build, or a surface that stayed silent through
+ * the retry - turns the controls off.
+ */
+sealed interface DevelopRenderStatus {
+
+    /** No verdict yet: the surface has not drawn, but nothing has failed. Controls stay live. */
+    data object Pending : DevelopRenderStatus
+
+    /** The surface is drawing the edited photo. Controls are live and mean something. */
+    data object Live : DevelopRenderStatus
+
+    /**
+     * The edits cannot be shown on this device.
+     *
+     * @param reason the one short line shown on screen and used to disable the controls.
+     */
+    data class Unavailable(val reason: String) : DevelopRenderStatus
+}
+
+/**
  * The outcome of trying to build the render surface.
  *
  * A value rather than a nullable host, because "there was nothing to render" and "the renderer
@@ -631,16 +822,33 @@ private fun buildSurfaceHost(context: Context): HostAttempt {
         val missing = factory.missingShaders()
         if (missing.isNotEmpty()) {
             Log.w(TAG, "Cannot render the preview, missing shaders: " + missing.joinToString())
+            // The decisive "why not" for the next session report: which shader the APK is missing.
+            Trace.warn(
+                PreviewPipeline.TRACE_AREA,
+                "gl.host.failed",
+                "missing shaders: " + missing.joinToString(),
+            )
             return HostAttempt.Failed(RendererFailedNote)
         }
-        HostAttempt.Ready(
-            GlSurfaceHost(
-                context = context.applicationContext,
-                passFactory = factory,
-            )
+        val built = GlSurfaceHost(
+            context = context.applicationContext,
+            passFactory = factory,
         )
+        Trace.info(
+            PreviewPipeline.TRACE_AREA,
+            "gl.host.ready",
+            "passes_planned=" + factory.plan().size,
+        )
+        HostAttempt.Ready(built)
     } catch (error: RuntimeException) {
         Log.w(TAG, "Could not create the GL preview surface", error)
+        // The class name is what a report can act on: a construction failure and a missing asset
+        // produce the same one-line note on screen and need completely different fixes.
+        Trace.warn(
+            PreviewPipeline.TRACE_AREA,
+            "gl.host.failed",
+            "could not create the surface: " + error.javaClass.name + ": " + error.message,
+        )
         HostAttempt.Failed(RendererFailedNote)
     }
 }

@@ -3,6 +3,8 @@ package app.sightline.feature_develop.gl
 import android.content.Context
 import android.opengl.GLSurfaceView
 import app.sightline.edit.recipe.EditRecipe
+import app.sightline.feature_develop.PreviewPipeline
+import app.sightline.trace.Trace
 
 /**
  * The `View` that owns the preview's EGL context and render thread, and the only thing that creates
@@ -76,12 +78,31 @@ class GlSurfaceHost(
     }
 
     /**
+     * The source most recently handed over, kept so it can be re-posted when the surface comes back.
+     *
+     * WHY THE VIEW KEEPS IT: the hand-over to [RenderHost] is a one-slot mailbox that is *consumed* on
+     * the first frame after it is posted, and a post that arrives while the graph does not yet exist is
+     * dropped. Nothing in the composition ever posts it again - the effect is keyed on the decoded
+     * bitmap, which does not change - so a single dropped post leaves the preview with no texture and
+     * the picture frozen on the decoded bitmap, forever, with no error. Re-posting on attach costs one
+     * texture upload per surface and removes that permanent failure.
+     */
+    private var lastImage: SourceImage? = null
+
+    /**
      * Hands the source to preview. Any thread; safe to call from a composition.
      *
      * Decode off the main thread first ([TextureUploader.decodeSampled]) - this method only posts.
      */
     fun setSource(image: SourceImage) {
+        lastImage = image
         host.setSource(image)
+        Trace.info(
+            PreviewPipeline.TRACE_AREA,
+            "gl.source.posted",
+            image.previewWidth.toString() + "x" + image.previewHeight + " from " +
+                image.fullWidth + "x" + image.fullHeight
+        )
     }
 
     /** Queues [recipe] as the newest thing to show. Any thread; coalesced by the scheduler. */
@@ -116,5 +137,47 @@ class GlSurfaceHost(
     /** Resumes the render thread. The context is recreated and the preview redrawn from scratch. */
     override fun onResume() {
         super.onResume()
+    }
+
+    /**
+     * Starts the surface with the view, and re-posts the source it already has.
+     *
+     * WHY THIS OVERRIDE EXISTS AT ALL: `GLSurfaceView` requires its owner to forward `onResume` and
+     * `onPause`, and this view is hosted by an `AndroidView` inside Compose, where nobody does. The
+     * consequence was documented in `STATE.md` as a known defect - "press Home in Develop and the
+     * image dies" - because the render thread keeps a context that the window has already destroyed. A
+     * `View` is attached and detached exactly when it is shown and hidden, so those two callbacks are
+     * the honest place to forward the lifecycle from, and they need no Activity plumbing.
+     *
+     * The re-post after `super.onAttachedToWindow()` matters for the reason on [lastImage]: attaching
+     * starts a fresh render thread with an empty mailbox, and a recipe submitted before attach has no
+     * texture to draw it on.
+     */
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        onResume()
+        val image = lastImage
+        if (image != null) {
+            host.setSource(image)
+        }
+        Trace.info(
+            PreviewPipeline.TRACE_AREA,
+            "gl.host.attached",
+            "generation=" + host.contextGeneration + ", source_reposted=" + (image != null)
+        )
+    }
+
+    /**
+     * Pauses the render thread with the view, so the context is destroyed deliberately rather than
+     * being torn down underneath a live render thread.
+     *
+     * The order is the reverse of [onAttachedToWindow]: pause first, then let the framework detach. A
+     * paused `GLSurfaceView` keeps its last frame and recreates everything in `onSurfaceCreated` when it
+     * is attached again, which is the path this screen needs to work every time.
+     */
+    override fun onDetachedFromWindow() {
+        Trace.info(PreviewPipeline.TRACE_AREA, "gl.host.detached", null)
+        onPause()
+        super.onDetachedFromWindow()
     }
 }

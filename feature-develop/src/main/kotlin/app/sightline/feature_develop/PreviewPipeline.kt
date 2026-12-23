@@ -25,6 +25,7 @@ import app.sightline.edit.recipe.VignetteEffect
 import app.sightline.feature_develop.gl.PassUniforms
 import app.sightline.feature_develop.gl.RecipeUniforms
 import app.sightline.render.graph.UniformValue
+import java.util.Locale
 
 /**
  * The conductor between the editor's recipe and the preview's pixels.
@@ -551,7 +552,177 @@ object PreviewPipeline {
         else -> null
     }
 
+    // ----------------------------------------------------------------- trace and diagnostics ----
+    //
+    // WHY THESE LIVE HERE, IN THE PURE FILE: the question this screen could not answer for the
+    // 0.9.7 bug report was "did the edit reach the pipeline, and did the pipeline change anything?"
+    // Answering it needs a *statement about a recipe and a uniform list* - two plain values - not a
+    // GL call. Keeping the statements here means the trace lines the next session report is built
+    // from are produced by code a JVM test executes, so a report that says "the uniforms did not
+    // change" is a claim something has checked, not a claim a human typed into a comment.
+
+    /**
+     * The trace area every event from this screen is written under.
+     *
+     * One area for the whole editor - the composable, the host and the pass factory - because a
+     * session report is read as a sequence: "GL wanted -> host built -> first frame -> a slider
+     * changed the recipe -> the uniforms changed -> a frame was drawn". Splitting that across two
+     * areas would make the reader interleave it by hand.
+     */
+    const val TRACE_AREA: String = "develop"
+
+    /**
+     * The longest edit summary a trace line carries before it is truncated.
+     *
+     * WHY A CAP: a drag emits one submission per frame, and the trace ring is bounded. An unbounded
+     * summary of a recipe with nine light fields, eight HSL bands and ten effects is long enough
+     * that a burst of drags would evict the events that matter - the ones from before the drag.
+     */
+    private const val MAX_EDIT_SUMMARY_PARTS: Int = 8
+
+    /**
+     * A short, stable description of what [recipe] actually edits, e.g. `exposure=+0.30,hsl`.
+     *
+     * WHY A SUMMARY AND NOT THE WHOLE RECIPE: a trace line is read by a person looking for the
+     * moment a control stopped working. "exposure=+0.30" answers "did the drag reach the recipe?"
+     * at a glance; a serialised recipe answers it only after being decoded. `none` is returned for
+     * an unedited recipe, so a line that says `none` next to a slider the user moved is itself the
+     * finding: the change never arrived.
+     *
+     * Allocation: one string per call. It is called once per *submitted* recipe - one per drag frame
+     * - which is the same order of work as the uniform mapping the frame already does.
+     */
+    fun editSummary(recipe: EditRecipe): String {
+        val safe = sanitize(recipe)
+        val neutral = NEUTRAL
+        val parts = ArrayList<String>()
+
+        if (safe.crop != neutral.crop) parts.add("crop")
+        if (safe.look != neutral.look) parts.add("look=" + safe.look.id)
+
+        val light = safe.light
+        val base = neutral.light
+        if (light.exposure != base.exposure) parts.add("exposure=" + signed(light.exposure))
+        if (light.contrast != base.contrast) parts.add("contrast=" + signed(light.contrast))
+        if (light.highlights != base.highlights) parts.add("highlights=" + signed(light.highlights))
+        if (light.shadows != base.shadows) parts.add("shadows=" + signed(light.shadows))
+        if (light.whites != base.whites) parts.add("whites=" + signed(light.whites))
+        if (light.blacks != base.blacks) parts.add("blacks=" + signed(light.blacks))
+        if (light.fade != base.fade) parts.add("fade=" + signed(light.fade))
+        if (light.temperature != base.temperature) {
+            parts.add("temperature=" + signed(light.temperature))
+        }
+        if (light.tint != base.tint) parts.add("tint=" + signed(light.tint))
+
+        if (safe.color.hsl != neutral.color.hsl) parts.add("hsl")
+        if (safe.color.curves != neutral.color.curves) parts.add("curves")
+        if (safe.color.grading != neutral.color.grading) parts.add("grading")
+        if (safe.color.calibration != neutral.color.calibration) parts.add("calibration")
+
+        val effects = safe.effects
+        val effectsBase = neutral.effects
+        if (effects.grain != effectsBase.grain) parts.add("grain=" + signed(effects.grain.amount))
+        if (effects.halation != effectsBase.halation) {
+            parts.add("halation=" + signed(effects.halation.amount))
+        }
+        if (effects.glow != effectsBase.glow) parts.add("glow=" + signed(effects.glow.amount))
+        if (effects.leak != effectsBase.leak) parts.add("leak=" + signed(effects.leak.amount))
+        if (effects.scratches != effectsBase.scratches) parts.add("scratches")
+        if (effects.dust != effectsBase.dust) parts.add("dust")
+        if (effects.motion != effectsBase.motion) parts.add("motion=" + signed(effects.motion.amount))
+        if (effects.vignette != effectsBase.vignette) {
+            parts.add("vignette=" + signed(effects.vignette.amount))
+        }
+
+        if (safe.frame != neutral.frame) parts.add("frame")
+
+        if (parts.isEmpty()) return "none"
+        if (parts.size <= MAX_EDIT_SUMMARY_PARTS) return parts.joinToString(",")
+        val shown = parts.subList(0, MAX_EDIT_SUMMARY_PARTS).joinToString(",")
+        return shown + ",+${parts.size - MAX_EDIT_SUMMARY_PARTS}"
+    }
+
+    /**
+     * A one-line digest of [uniforms]: how many passes and uniforms it holds, and a 64-bit fold of
+     * every name and value.
+     *
+     * WHY A DIGEST AND NOT THE UNIFORMS: the question is only ever "did the numbers the shaders
+     * receive change between these two frames?", and a digest makes that answerable from two trace
+     * lines of fixed length. It is the same FNV-1a fold [renderKey] uses over a recipe, applied to
+     * the mapped output instead of the input - so a session report can show, side by side, that the
+     * recipe changed *and* that the uniforms changed, which is exactly the gap the 0.9.7 report fell
+     * into ("we are showing it" - but nobody could say what the pipeline received).
+     *
+     * Deterministic and platform-independent: no identity hashes, no float formatting.
+     */
+    fun uniformDigest(uniforms: List<PassUniforms>): String {
+        var hash = FNV_OFFSET_BASIS
+        var count = 0
+        for (passUniforms in uniforms) {
+            hash = foldText(hash, passUniforms.passName)
+            for ((name, value) in passUniforms.values) {
+                hash = foldText(hash, name)
+                hash = foldValue(hash, value)
+                count++
+            }
+        }
+        return uniforms.size.toString() + " passes, " + count + " uniforms, " +
+            "0x" + java.lang.Long.toHexString(hash)
+    }
+
+    /**
+     * What the preview decided to do with [recipe] on a device that reports [glAvailable], as a
+     * word for a trace line.
+     *
+     * A third statement of [shouldRenderThroughGl] rather than a replacement for it: the predicate
+     * is what the composable branches on, and this says *why* in the one place a report can quote.
+     * The two cannot disagree because this calls the predicate.
+     */
+    fun glDecision(recipe: EditRecipe, glAvailable: Boolean): String = when {
+        !glAvailable -> "skipped:no-gles3"
+        isIdentity(recipe) -> "skipped:identity"
+        else -> "render"
+    }
+
     // ------------------------------------------------------------------------------- internals ----
+
+    /** [value] as a signed, two-decimal number with an ASCII dot on every device. */
+    private fun signed(value: Float): String = String.format(Locale.ROOT, "%+.2f", value)
+
+    /** Folds a string into [hash], one character at a time. See [uniformDigest]. */
+    private fun foldText(hash: Long, text: String): Long {
+        var result = hash
+        for (character in text) {
+            result = (result xor character.code.toLong()) * FNV_PRIME
+        }
+        return result
+    }
+
+    /** Folds one uniform's payload into [hash]. Every variant is folded by its raw bits. */
+    private fun foldValue(hash: Long, value: UniformValue): Long {
+        var result = hash
+        when (value) {
+            is UniformValue.Float1 -> result = foldText(result, value.value.toRawBits().toString())
+            is UniformValue.Float2 -> {
+                result = foldText(result, value.x.toRawBits().toString())
+                result = foldText(result, value.y.toRawBits().toString())
+            }
+            is UniformValue.Float3 -> {
+                result = foldText(result, value.x.toRawBits().toString())
+                result = foldText(result, value.y.toRawBits().toString())
+                result = foldText(result, value.z.toRawBits().toString())
+            }
+            is UniformValue.Float4 -> {
+                result = foldText(result, value.x.toRawBits().toString())
+                result = foldText(result, value.y.toRawBits().toString())
+                result = foldText(result, value.z.toRawBits().toString())
+                result = foldText(result, value.w.toRawBits().toString())
+            }
+            is UniformValue.Int1 -> result = foldText(result, value.value.toString())
+            is UniformValue.Sampler2D -> result = foldText(result, value.textureUnit.toString())
+        }
+        return result
+    }
 
     /**
      * Clamps [value] into [min]..[max], replacing NaN and the infinities with [neutral].
