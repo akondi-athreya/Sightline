@@ -11,6 +11,9 @@ import app.sightline.library.FileStat
 import app.sightline.library.ShotStore
 import java.io.File
 import java.nio.file.Files
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -42,6 +45,10 @@ import org.junit.Test
  * on is here, but a shell that wired the same functions up to the wrong button would still pass.
  * `CaptureFlowTest` on a device is the other half of that guard.
  */
+// Robolectric, because the wiring touches Uri and Bitmap: a plain JVM test gets Android's
+// stub jar, whose methods throw "not mocked" instead of running.
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class LibraryWiringTest {
 
     /**
