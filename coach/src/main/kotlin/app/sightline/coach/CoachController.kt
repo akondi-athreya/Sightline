@@ -361,6 +361,14 @@ class CoachController(
     /** The verb currently on screen, or null when no caption is up. */
     private var currentVerb: GuidanceVerb? = null
 
+    /**
+     * Holds the frame on screen while the scene is still. Reset on every scan, because a new scan
+     * is a new decision: the user asked for a different frame, so the old one must not be held.
+     * Without this the finder re-solved on every frame and the box crept across the screen after
+     * the user had stopped moving - the 0.9.7 session shows it drifting four times in six seconds.
+     */
+    private val frameStabilizer = AestheticFrameStabilizer()
+
     /** The last guidance state, kept so [snapshot] can publish the frame's live position. */
     private var lastGuidance: GuidanceState? = null
 

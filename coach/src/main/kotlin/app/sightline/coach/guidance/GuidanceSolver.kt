@@ -381,14 +381,20 @@ class GuidanceSolver(
         val scene = anchor ?: blended.also { anchor = it }
 
         // The frame rides the scene, so its displacement is the subject's displacement.
-        val frameCx = frame.target.cx + (blended.cx - scene.cx)
-        val frameCy = frame.target.cy + (blended.cy - scene.cy)
+        //
+        // WHY the RAW subject and not the smoothed one: the box is a thing the user drags across
+        // the screen with their hand, so it must track the hand. Smoothing it made the box trail
+        // the scene by several frames, which reads as the box moving "very slowly" and made it
+        // impossible to place deliberately. The EMA stays for the VERB decision below, where a
+        // still instruction is worth the lag; position gets none.
+        val frameCx = frame.target.cx + (frame.subject.cx - scene.cx)
+        val frameCy = frame.target.cy + (frame.subject.cy - scene.cy)
         frameCentre = frameCx to frameCy
 
         // The same displacement applied to the rect, so the UI can draw where the frame is now
         // rather than where it was chosen.
-        val shiftX = blended.cx - scene.cx
-        val shiftY = blended.cy - scene.cy
+        val shiftX = frame.subject.cx - scene.cx
+        val shiftY = frame.subject.cy - scene.cy
         liveFrame = NormRect(
             left = frame.target.left + shiftX,
             top = frame.target.top + shiftY,

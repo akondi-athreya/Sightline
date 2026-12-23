@@ -96,12 +96,15 @@ sealed interface AestheticResult {
  *    term saturates for every frame that puts the anchor on a grid point. The stated tie-break
  *    is aspect order, then tightest, then grid placement - never the widest crop, which is how
  *    the old generator drifted into bands.
- * 7. **Scored on composition, never on size.** Placement, headroom, tangency, negative space,
- *    saliency retention and clipping, reusing [CompositionTerms] - its functions and its
- *    weights, so this finder and the rest of the coach cannot drift apart on what "good" means.
- *    There is deliberately no term that rewards a bigger or a smaller frame: the UX spec is
- *    explicit that the size comes from the analysis, and any size band would be wrong on some
- *    scene.
+ * 7. **Scored on the photograph, not only on its geometry.** Placement, headroom, tangency,
+ *    negative space, saliency retention and clipping, reusing [CompositionTerms] - its
+ *    functions and its weights, so this finder and the rest of the coach cannot drift apart on
+ *    what "good" means - plus the three frame-quality terms added for the 0.9.7 session:
+ *    [CompositionTerms.sceneShare], [CompositionTerms.subjectContainment] and
+ *    [CompositionTerms.contentFill]. See [score] for why geometry alone was not enough.
+ * 8. **Settled.** A frame, once chosen, does not drift while the scene is still: see
+ *    [AestheticFrameStabilizer] and [findStable]. [find] stays a pure function of the scene;
+ *    the state that "held still" needs lives in an object the caller owns.
  *
  * The finder is stateless and thread safe: it holds no caches and mutates nothing.
  */
@@ -212,6 +215,20 @@ object AestheticFinder {
     )
 
     /**
+     * How far the anchor must move, in normalised picture units, before a published frame is
+     * allowed to move at all. 1.5% of the picture.
+     *
+     * WHY 1.5%: on the recorded session's 720-pixel analysis buffer it is about 11 px, and on a
+     * 1080-wide preview about 16 px - small enough that a movement below it reads as the box
+     * being pinned rather than floating, and large enough that a deliberate pan clears it in a
+     * single frame (a slow pan sweeps 2-3% of the frame per frame, a quick one far more). It is
+     * also an order of magnitude above the per-frame wobble of a re-detected subject box, which
+     * is a few tenths of a percent, so tremor cannot accumulate into a creep: 1.5% is the
+     * distance at which the scene has genuinely changed, not merely been re-measured.
+     */
+    const val SETTLE_THRESHOLD: Float = 0.015f
+
+    /**
      * The aesthetic frame for [features], anchored on [subject] when one is given.
      *
      * @param features the scene as the analyser measured it. Its [SceneFeatures.frameAspect] is
@@ -221,15 +238,68 @@ object AestheticFinder {
      *   camera can see is the part that can be composed. When null, [SceneFeatures.subjectBounds]
      *   is used if it is usable, and the salient region if not.
      */
-    fun find(features: SceneFeatures, subject: NormRect?): AestheticResult {
-        val anchor = anchorFor(features, subject) ?: return AestheticResult.NothingWorthFraming
-        val scored = candidates(features, anchor)
-        if (scored.isEmpty()) return AestheticResult.NothingWorthFraming
-        val best = scored.first()
-        if (best.score < MIN_WORTH_SCORE) return AestheticResult.NothingWorthFraming
+    fun find(features: SceneFeatures, subject: NormRect?): AestheticResult =
+        solve(features, subject).result
+
+    /**
+     * The aesthetic frame for [features], held still by [stabilizer].
+     *
+     * This is the entry point the live camera uses, and [find] is the one a single scan uses.
+     * The difference is the drift: the finder re-solves from scratch on every frame, so a subject
+     * whose detected box wobbles by a fraction of a percent produces a slightly different anchor
+     * and therefore a slightly different frame - the frame follows the smoothed subject, the
+     * smoothing never settles, and the box crawls across the screen after the user has stopped
+     * moving ("it is being moved very slowly").
+     *
+     * WHY the state is here, in a caller-owned object, and not inside [AestheticFinder]: the
+     * finder is a pure function of the scene, deliberately - it is shared, called from more than
+     * one place and tested by equality of two calls - and a mutable "last published frame" field
+     * inside it would make it neither thread safe nor deterministic. "Has the scene moved since
+     * the last publish" is a property of the SESSION, not of the scene, so it belongs to
+     * something the session owns. The rule itself is one line of [AestheticFrameStabilizer], and
+     * the anchor it is measured on is the anchor the finder actually used - including the
+     * projected one for a subject cut by the picture edge - which is why the wiring lives here
+     * rather than in the caller.
+     *
+     * @param stabilizer one per scan; see [AestheticFrameStabilizer].
+     */
+    fun findStable(
+        features: SceneFeatures,
+        subject: NormRect?,
+        stabilizer: AestheticFrameStabilizer
+    ): AestheticResult {
+        val solved = solve(features, subject)
+        val found = solved.result
+        val anchor = solved.anchor
+        if (found !is AestheticResult.Found || anchor == null) {
+            // A refusal clears the held frame: the next frame found is a new decision, not a
+            // continuation of one the user has already stopped seeing.
+            stabilizer.reset()
+            return found
+        }
         return AestheticResult.Found(
-            best = best,
-            alternatives = scored.drop(1).take(MAX_ALTERNATIVES)
+            best = stabilizer.stabilise(anchor.x, anchor.y, found.best),
+            alternatives = found.alternatives
+        )
+    }
+
+    /** The finder's answer together with the anchor it was anchored on, for [findStable]. */
+    private data class Solved(val anchor: Anchor?, val result: AestheticResult)
+
+    /** The body of [find]: anchor, search, score, decide. */
+    private fun solve(features: SceneFeatures, subject: NormRect?): Solved {
+        val anchor = anchorFor(features, subject)
+            ?: return Solved(null, AestheticResult.NothingWorthFraming)
+        val scored = candidates(features, anchor)
+        if (scored.isEmpty()) return Solved(anchor, AestheticResult.NothingWorthFraming)
+        val best = scored.first()
+        if (best.score < MIN_WORTH_SCORE) return Solved(anchor, AestheticResult.NothingWorthFraming)
+        return Solved(
+            anchor = anchor,
+            result = AestheticResult.Found(
+                best = best,
+                alternatives = scored.drop(1).take(MAX_ALTERNATIVES)
+            )
         )
     }
 
@@ -498,12 +568,35 @@ object AestheticFinder {
      *
      * ## The terms and their weights
      *
-     * Reused verbatim from [CompositionTerms], so this finder cannot disagree with the rest of
-     * the coach about what a good composition is: [CompositionTerms.subjectPlacement] (0.26, the
-     * product thesis: dead centre must lose), [CompositionTerms.edgeTangency] (0.20, a subject
-     * touching the frame edge is a mistake, not a preference),
-     * [CompositionTerms.headroom] (0.12), [CompositionTerms.negativeSpaceBalance] (0.12),
-     * [CompositionTerms.saliencyCoverage] (0.10) and [CompositionTerms.clipping] (0.10).
+     * Reused from [CompositionTerms], so this finder cannot disagree with the rest of the coach
+     * about what a good composition is: [CompositionTerms.subjectPlacement] (0.26, the product
+     * thesis: dead centre must lose), [CompositionTerms.edgeTangency] (0.20, a subject touching
+     * the frame edge is a mistake, not a preference), [CompositionTerms.headroom] (0.12),
+     * [CompositionTerms.negativeSpaceBalance] (0.12), [CompositionTerms.saliencyCoverage] (0.10)
+     * and [CompositionTerms.clipping] (0.10).
+     *
+     * ## The three terms added for the 0.9.7 session
+     *
+     * The six above all judge the GEOMETRY of the crop: where the subject sits in it, how much
+     * air surrounds it, whether an edge cuts it. On the owner's phone that set of judgements
+     * converged, reliably, on a frame 0.55 x 0.73 of the picture - and every one of the six was
+     * satisfied by it, because a crop that contains most of the scene has the subject well
+     * inside its edges, generous headroom, balanced side space and full saliency retention. The
+     * frame was geometrically impeccable and was not a photograph, which is what "the pictures
+     * were not aesthetic as I see" means. So three terms judge the PICTURE:
+     *
+     *  - [CompositionTerms.sceneShare] (0.16) - how much of the scene the crop keeps. A frame is
+     *    a decision about what to leave out; a crop that keeps most of the picture is the
+     *    snapshot the user would have taken unaided.
+     *  - [CompositionTerms.subjectContainment] (0.15) - whether the subject survived intact.
+     *    Cutting through the body is the one failure a viewer reads instantly as a mistake.
+     *  - [CompositionTerms.contentFill] (0.11) - whether the crop is about the subject or about
+     *    the background around it.
+     *
+     * They are weighted to beat the drift toward the biggest legal crop (0.16 + 0.15 + 0.11 =
+     * 0.42 of the renormalised sum, against 0.26 for placement) without being able to override a
+     * real compositional defect on their own, and none of them is a rejection: a scene that
+     * genuinely needs a wide frame still gets one, it just has to earn it.
      *
      * [CompositionTerms.horizon] is the one term deliberately left out. It is a property of the
      * scene, identical for every candidate, so it cannot change which frame wins - including it
@@ -535,6 +628,9 @@ object AestheticFinder {
             features.clippedHighlights,
             features.clippedShadows
         )
+        val share = CompositionTerms.sceneShare(rect, box)
+        val containment = CompositionTerms.subjectContainment(rect, box)
+        val fill = CompositionTerms.contentFill(rect, box, features.usableSaliency)
 
         val rules = listOf(
             Rule.PLACEMENT to placement,
@@ -542,7 +638,10 @@ object AestheticFinder {
             Rule.HEADROOM to headroom,
             Rule.SPACE to space,
             Rule.SALIENCY to saliency,
-            Rule.CLIPPING to clipping
+            Rule.CLIPPING to clipping,
+            Rule.SCENE_SHARE to share,
+            Rule.CONTAINMENT to containment,
+            Rule.CONTENT_FILL to fill
         )
         var total = 0f
         var weight = 0f
@@ -638,6 +737,22 @@ object AestheticFinder {
             Rule.CLIPPING ->
                 "scene is ${fmt(features.clippedHighlights)} blown and " +
                     "${fmt(features.clippedShadows)} crushed"
+            Rule.SCENE_SHARE ->
+                "the frame is ${fmt(rect.area)} of the picture's area, against an ideal of " +
+                    "${fmt(CompositionTerms.idealSceneShare(anchor.box))} for this subject"
+            Rule.CONTAINMENT -> {
+                val subjectArea = anchor.box.area
+                val kept = if (subjectArea <= 0f) Float.NaN
+                else rect.intersectionArea(anchor.box) / subjectArea
+                "keeps ${fmt(kept)} of the subject whole"
+            }
+            Rule.CONTENT_FILL -> {
+                val content = features.usableSubject ?: features.usableSaliency
+                val cropArea = rect.area
+                val subjectFill = if (content == null || cropArea <= 0f) Float.NaN
+                else rect.intersectionArea(content) / cropArea
+                "the subject fills ${fmt(subjectFill)} of the frame"
+            }
         }
         val aspect = declaredAspectLabel(rect, features.safeFrameAspect)
         val size = "${fmt(rect.width)} x ${fmt(rect.height)} of the picture"
@@ -778,7 +893,105 @@ object AestheticFinder {
         HEADROOM("headroom", CompositionTerms.WEIGHT_HEADROOM),
         SPACE("negative-space balance", CompositionTerms.WEIGHT_NEGATIVE_SPACE),
         SALIENCY("saliency retention", CompositionTerms.WEIGHT_SALIENCY),
-        CLIPPING("clipping", CompositionTerms.WEIGHT_CLIPPING)
+        CLIPPING("clipping", CompositionTerms.WEIGHT_CLIPPING),
+        SCENE_SHARE("scene share", CompositionTerms.WEIGHT_SCENE_SHARE),
+        CONTAINMENT("subject containment", CompositionTerms.WEIGHT_SUBJECT_CONTAINMENT),
+        CONTENT_FILL("subject fill", CompositionTerms.WEIGHT_CONTENT_FILL)
+    }
+}
+
+/**
+ * Holds a published frame still while the scene is still.
+ *
+ * ## The fault this exists for
+ *
+ * On the owner's phone the drawn box crept: `from target=0.36,0.13,0.91,0.86`, then
+ * `0.34,0.10,0.89,0.84`, then `0.31,0.05,0.86,0.79`, then `0.24,0.13,0.79,0.86` - a box sliding
+ * slowly across the screen while the user held the phone as still as a hand can hold it. The
+ * cause is structural, not a bug in one term: the finder re-solves on every frame from a
+ * subject box that is re-detected every frame, so a detection that moves by a fifth of a
+ * percent produces a different anchor, a different winning candidate and a frame that has
+ * moved. Smoothed subject tracking does not fix it, because smoothing never converges - it
+ * approaches the mean of a signal that keeps moving.
+ *
+ * ## The rule
+ *
+ * Once a frame has been published, a new frame is published only when the anchor has moved at
+ * least [AestheticFinder.SETTLE_THRESHOLD] (1.5% of the picture) from the anchor the published
+ * frame was chosen on. Below that, the SAME [AestheticCandidate] object is returned - not a
+ * re-derived rect that happens to be close, the identical object - so the frame is byte-for-byte
+ * still ("the same scene held still must produce the same box within a pixel or two, not a box
+ * that crawls").
+ *
+ * WHY the held anchor is not updated while the frame is held: the threshold has to accumulate.
+ * If every jittery frame re-recorded the anchor, a subject drifting steadily at half the
+ * threshold per frame would never trip it and the box would crawl anyway - which is the original
+ * bug, reached from the other side.
+ *
+ * WHY this does not break "the box travels with the scene": the threshold is smaller than any
+ * pan the user makes on purpose, so the first frame of a real pan releases it, and the new
+ * candidate is anchored on the new anchor - the frame then moves by exactly the scene's
+ * displacement, as the spec requires. What it stops is the sub-threshold part, which is the part
+ * that is noise.
+ *
+ * Not thread safe: one instance per scan, touched only from the frame loop. It holds no lock
+ * because a lock here would be a lie - the state is per-session by construction.
+ */
+class AestheticFrameStabilizer(
+    private val threshold: Float = AestheticFinder.SETTLE_THRESHOLD
+) {
+
+    /** The frame currently on screen, or null before the first publish. */
+    var published: AestheticCandidate? = null
+        private set
+
+    private var publishedAnchorX: Float = 0f
+    private var publishedAnchorY: Float = 0f
+
+    /**
+     * The frame to draw for this anchor: [candidate] if the scene has moved, otherwise the frame
+     * already on screen.
+     *
+     * @param anchorX the anchor the finder used for this frame, in normalised picture units.
+     * @param anchorY the same on the other axis.
+     * @param candidate the frame the finder just chose.
+     */
+    fun stabilise(
+        anchorX: Float,
+        anchorY: Float,
+        candidate: AestheticCandidate
+    ): AestheticCandidate {
+        val held = published
+        if (held != null && !hasMoved(anchorX, anchorY)) return held
+        published = candidate
+        publishedAnchorX = anchorX
+        publishedAnchorY = anchorY
+        return candidate
+    }
+
+    /** Forgets the held frame, so the next one is a fresh decision. */
+    fun reset() {
+        published = null
+        publishedAnchorX = 0f
+        publishedAnchorY = 0f
+    }
+
+    /**
+     * True when the anchor has moved at least [threshold] from the published one, on either
+     * axis.
+     *
+     * The larger of the two axes rather than the Euclidean distance, because the two disagree in
+     * exactly the case that matters: a box sliding sideways by 1.4% and down by 1.4% has moved
+     * 2% on screen - clearly visible - while its Euclidean displacement from the published anchor
+     * is only 1.98%, and a per-axis reading of either one alone is 1.4%. Taking the maximum is
+     * the conservative reading: any axis that has moved further than the threshold has moved
+     * enough to be seen.
+     */
+    private fun hasMoved(anchorX: Float, anchorY: Float): Boolean {
+        val dx = abs(anchorX - publishedAnchorX)
+        val dy = abs(anchorY - publishedAnchorY)
+        if (!dx.isFinite() || !dy.isFinite()) return true
+        return max(dx, dy) >= threshold
     }
 }
 

@@ -7,13 +7,23 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * The seven photographic composition terms, each a pure function of a candidate crop and the
- * scene, each returning a score in 0..1 where 1 is "a good photograph" and 0 is "reject".
+ * The photographic composition terms, each a pure function of a candidate crop and the scene,
+ * each returning a score in 0..1 where 1 is "a good photograph" and 0 is "reject".
  *
- * WHY these seven and why these weights: a crop can fail in a small number of ways that a
- * photographer fixes by moving, and each of those ways maps to one term. The weights encode
- * two different jobs, and it is worth being explicit about the split because it is easy to
- * misread a weighted sum:
+ * Ten terms in three groups. The first seven are the shared set: [combine] sums them, they
+ * total 1.0, and both [FrameScorer] and [AestheticFinder] use them. The last three
+ * ([sceneShare], [subjectContainment], [contentFill]) exist because the first seven judge a
+ * crop's GEOMETRY - where the subject sits, how much air it has, whether an edge cuts it - and
+ * geometry alone cannot tell a photograph from a snapshot: a crop that contains the whole
+ * scene satisfies every one of them and is the snapshot the owner rejected ("the pictures were
+ * not aesthetic as I see"). Those three judge the PICTURE: how much of the scene the crop
+ * keeps, whether the subject survived intact, and whether the crop is about the subject or
+ * about the background. They are finder-only, and [totalWeight] deliberately does not include
+ * them, so [FrameScorer]'s arithmetic and its "sums to 1.0" contract are untouched.
+ *
+ * WHY these weights: a crop can fail in a small number of ways that a photographer fixes by
+ * moving, and each of those ways maps to one term. The weights encode two different jobs, and
+ * it is worth being explicit about the split because it is easy to misread a weighted sum:
  *
  *  - Terms that discriminate BETWEEN crops (0.80 in total): [subjectPlacement] 0.26,
  *    [edgeTangency] 0.20, [headroom] 0.12, [negativeSpaceBalance] 0.12,
@@ -77,6 +87,46 @@ object CompositionTerms {
      * decision, never to make one.
      */
     const val WEIGHT_SALIENCY = 0.10f
+
+    /**
+     * The size preference: how much of the picture a deliberate frame should keep.
+     *
+     * WHY 0.16, and why a term rather than a rule: the recorded session settled on a frame
+     * 0.55 x 0.73 of the picture - 40% of its area, most of its height - because no term in
+     * the set had any opinion about size, so the largest crop that survived the other terms
+     * won. A size BAND would be the wrong fix (the spec forbids one, and a fixed band is wrong
+     * on some scene); a preference can be outvoted by a real defect, which is what a
+     * preference should be able to be. 0.16 is heavy enough to beat the sum of what the older
+     * terms leave between the recorded 40%-area frame and the frame the size preference wants
+     * for that scene (30% of the picture), and light enough that a frame which cuts the subject
+     * still loses on [WEIGHT_SUBJECT_CONTAINMENT] + [WEIGHT_EDGE_TANGENCY] rather than being
+     * forced into a size it cannot have.
+     */
+    const val WEIGHT_SCENE_SHARE = 0.16f
+
+    /**
+     * The subject's survival: a crop that cuts through the body is not a slightly worse crop.
+     *
+     * WHY 0.15, just under [WEIGHT_EDGE_TANGENCY]: cutting the subject is the same class of
+     * failure as clipping it against the edge, and the two must agree on how fatal it is -
+     * tangency measures the CLEARANCE of a subject that is inside, this measures what happens
+     * when it is not. It is a hair lower because [edgeTangency] already returns 0 for a crop
+     * that loses part of the subject, so the two stack; 0.15 keeps the stack decisive without
+     * letting a single term outvote the placement thesis on its own.
+     */
+    const val WEIGHT_SUBJECT_CONTAINMENT = 0.15f
+
+    /**
+     * Whether the picture is about the subject or about the background.
+     *
+     * WHY 0.11, below [WEIGHT_SALIENCY]: the two measure related things (this one uses the
+     * subject box, [saliencyCoverage] uses the saliency box) and saliency maps are the less
+     * trustworthy of the two signals, so the subject-based measure carries the larger share of
+     * the pair while neither is allowed to decide a frame alone. It is above zero because a
+     * crop that is 95% empty pavement around a distant figure is exactly the failure the owner
+     * described, and no other term in the set notices it.
+     */
+    const val WEIGHT_CONTENT_FILL = 0.11f
 
     /** Score returned when a term has nothing to say about this scene. */
     const val NEUTRAL = 0.5f
@@ -152,6 +202,108 @@ object CompositionTerms {
 
     /** Spread of the placement Gaussian, in frame units; see [subjectPlacement]. */
     const val PLACEMENT_SIGMA = 0.15f
+
+    /**
+     * How much bigger than the subject a deliberate frame is, in area.
+     *
+     * WHY 2.5: the frame is the subject plus air. A subject covering 40% of its frame has air on
+     * all four sides without being marooned, and 40% is the share a portrait photographer
+     * actually works with - the classic head-and-shoulders crop is roughly a face at 30-40% of
+     * the frame. 2.5 is therefore the factor that turns "the subject" into "the photograph of
+     * the subject", and it is the number that makes the size preference a property of the SCENE
+     * rather than a constant: a person filling the picture asks for a big frame, a small figure
+     * asks for a small one, and neither is forced into a size the other needs.
+     *
+     * WHY the ideal is clamped by [SCENE_SHARE_MIN] and [SCENE_SHARE_MAX] rather than used raw:
+     * the owner's spec gives an absolute band - roughly a quarter to a half of the picture for a
+     * scene with a clear subject - and a factor alone would ask for a 90%-area frame around a
+     * subject that fills the picture, which is the snapshot the whole change exists to prevent.
+     */
+    const val SCENE_AIR_FACTOR = 2.5f
+
+    /**
+     * Smallest crop area, as a fraction of the picture, that [sceneShare] ever asks for.
+     *
+     * WHY 10%: a frame of a tenth of the picture is a face or a pair of hands - a real photograph,
+     * and the point below which "a frame around the scene" stops being about the scene. A subject
+     * small enough to want less than this still gets a frame of this size, because a smaller one
+     * would be mostly air, which [contentFill] already punishes.
+     */
+    const val SCENE_SHARE_MIN = 0.10f
+
+    /**
+     * Largest crop area, as a fraction of the picture, that [sceneShare] ever asks for.
+     *
+     * WHY 50%: the owner's spec puts the upper end of "a fraction of the scene" at half the
+     * picture. Past that the frame contains the scene instead of selecting from it - the 40%-area
+     * frame that prompted this work was already reading as a snapshot to the person holding the
+     * phone, and a frame at half the picture is the limit of what can still be aimed at.
+     */
+    const val SCENE_SHARE_MAX = 0.50f
+
+    /**
+     * How far a crop may fall below the ideal area before [sceneShare] reaches zero, as a ratio.
+     *
+     * WHY 0.6: at 60% of the ideal area a crop has become a detail of the subject - a face rather
+     * than a portrait - which is a legitimate photograph but not the one being asked for, so the
+     * preference fades out there rather than at the ideal itself. The low side is deliberately
+     * more forgiving than the high side (which reaches zero at twice the ideal): over-cropping is
+     * a compositional choice, under-cropping is the failure this term was added to fix.
+     */
+    const val SCENE_SHARE_UNDERSIZE_FLOOR = 0.6f
+
+    /**
+     * How far a crop may exceed the ideal area before [sceneShare] reaches zero, as a ratio.
+     *
+     * WHY 2.0: a crop twice the ideal area is twice as much scene as the subject needs - the
+     * subject is down to 20% of the frame and the photograph has become a picture of the
+     * surroundings. Beyond that the term has nothing more to say and the crop has to justify
+     * itself on the composition terms alone.
+     */
+    const val SCENE_SHARE_OVERSIZE_CEILING = 2.0f
+
+    /**
+     * How far inside the subject box its "core" sits, as a fraction of the box.
+     *
+     * WHY 15%: on a person, 15% of the box on each side is inside the silhouette - it excludes
+     * the space around the head and the gap under the arms, so the core is the head and torso.
+     * That is the part whose loss reads as a mistake; losing the outer 15% is a crop that trims
+     * the edge of a shoulder or a foot, which photographers do on purpose.
+     */
+    const val SUBJECT_CORE_INSET = 0.15f
+
+    /**
+     * Share of the subject box a crop keeps when [subjectContainment] stops distinguishing.
+     *
+     * WHY 0.15 and not 0: the term must be able to rank two bad crops (the one that keeps a
+     * third of the body above the one that keeps a sliver) - a hard zero destroys that gradient
+     * and, because the finder renormalises by the weights it used, a zero here would also
+     * silently reweight every other term.
+     */
+    const val CORE_CUT_FLOOR = 0.15f
+
+    /**
+     * Share of the crop the subject must occupy before [contentFill] gives full credit.
+     *
+     * WHY 15%, and why this is a floor rather than a target: this term exists to catch a crop
+     * that is mostly background, not to have an opinion about the size a frame should be - that
+     * is [sceneShare]'s job, and giving both terms a size preference would be one rule counted
+     * twice, letting the pair outvote the composition terms between them. 15% is where a crop
+     * stops reading as "a picture of a place with someone in it": at the size [sceneShare] asks
+     * for, the subject fills about 40% of its frame, so this floor only bites on a crop four or
+     * five times bigger than the one being asked for - exactly the failure it is here to name.
+     */
+    const val CONTENT_FILL_IDEAL = 0.15f
+
+    /**
+     * Share of the crop the subject may occupy before [contentFill] reaches 0.
+     *
+     * WHY 5%: a subject covering a twentieth of the crop is the "distant figure in an empty
+     * square" shot, and the score should be near zero there - but not exactly zero, because a
+     * deliberate wide shot of a tiny figure in a landscape is a real photograph and the term
+     * must not be able to veto it on its own.
+     */
+    const val CONTENT_FILL_MIN = 0.05f
 
     private const val THIRD_ONE = 1f / 3f
     private const val THIRD_TWO = 2f / 3f
@@ -397,9 +549,150 @@ object CompositionTerms {
         return clamp01(kept * fillFactor * retention)
     }
 
+    // ---- 8. scene share -----------------------------------------------------------------
+
+    /**
+     * The ideal crop area for [subject], in fractions of the picture; see [sceneShare].
+     *
+     * Exposed because it is the number a log or a review needs in order to say why a frame was
+     * the size it was, and because the test that pins the size preference states it directly
+     * rather than re-deriving the arithmetic.
+     *
+     * @return [subject]'s area times [SCENE_AIR_FACTOR], clamped to the owner's band
+     *   ([SCENE_SHARE_MIN]..[SCENE_SHARE_MAX]), or [Float.NaN] when the subject is unusable.
+     */
+    fun idealSceneShare(subject: NormRect?): Float {
+        if (subject == null) return Float.NaN
+        val area = subject.area
+        if (!area.isFinite() || area <= 0f) return Float.NaN
+        return (area * SCENE_AIR_FACTOR).coerceIn(SCENE_SHARE_MIN, SCENE_SHARE_MAX)
+    }
+
+    /**
+     * How much of the picture the crop keeps, scored as a preference for a deliberate size.
+     *
+     * PHOTOGRAPHIC REASON: a frame that contains most of the scene is not a composition - it is
+     * the snapshot the user would have taken anyway, and the owner's verdict on exactly that
+     * ("the pictures were not aesthetic as I see") is what this term answers. A frame is a
+     * decision about what to LEAVE OUT, so a good frame is a fraction of the picture: for a
+     * scene with a clear subject, roughly a quarter to a half of its area, and within that band
+     * the size that leaves the subject with air around it - [idealSceneShare].
+     *
+     * The response is a triangle in the RATIO of the crop's area to that ideal: 1.0 at the
+     * ideal, falling to 0 at [SCENE_SHARE_UNDERSIZE_FLOOR] of it (a detail of the subject) and
+     * at [SCENE_SHARE_OVERSIZE_CEILING] times it (a picture of the surroundings). A ratio rather
+     * than an absolute area because the same 30%-area frame is a portrait of a person filling a
+     * third of the picture and a distant figure in a landscape: the size that is deliberate
+     * depends on how big the subject is, and a fixed ideal either over-crops the big subject or
+     * under-crops the small one. This is why the term is a preference and not a rule - it states
+     * the size it wants and lets the composition terms argue.
+     *
+     * Abstains without a subject: "a fraction of the scene" is only meaningful relative to the
+     * thing the scene is a picture of. With only a salient region, how much of the picture the
+     * crop keeps is a question for [saliencyCoverage], which measures retention of that region
+     * directly.
+     */
+    fun sceneShare(crop: NormRect, subject: NormRect?): Float {
+        if (subject == null) return NEUTRAL
+        if (!crop.isUpright) return 0f
+        val area = crop.area
+        if (!area.isFinite() || area <= 0f) return 0f
+        val ideal = idealSceneShare(subject)
+        if (!ideal.isFinite() || ideal <= 0f) return NEUTRAL
+        val ratio = area / ideal
+        if (!ratio.isFinite()) return 0f
+        return when {
+            ratio <= SCENE_SHARE_UNDERSIZE_FLOOR -> 0f
+            ratio <= 1f -> clamp01(
+                (ratio - SCENE_SHARE_UNDERSIZE_FLOOR) / (1f - SCENE_SHARE_UNDERSIZE_FLOOR)
+            )
+            else -> clamp01(
+                (SCENE_SHARE_OVERSIZE_CEILING - ratio) / (SCENE_SHARE_OVERSIZE_CEILING - 1f)
+            )
+        }
+    }
+
+    // ---- 9. subject containment ---------------------------------------------------------
+
+    /**
+     * Whether the crop keeps the subject whole, and keeps its core.
+     *
+     * PHOTOGRAPHIC REASON: a crop that cuts through the subject's body is not a slightly worse
+     * photograph, it is an unusable one - a person sliced at the waist reads as a mistake in a
+     * way a person with tight headroom does not. The measure is therefore led by the subject's
+     * CORE - the box inset by [SUBJECT_CORE_INSET] on each side, i.e. the head and torso - and
+     * only secondarily by how much of the whole box survives:
+     *
+     *  - [coreKept], how much of the core the crop holds. A crop that cuts the body in half loses
+     *    half the core; a crop that keeps the head and torso is legible whatever it does to the
+     *    feet, and a detail crop of a face keeps the core entirely - which is why this, and not
+     *    the raw area, has to lead: a face crop and a waist-up slice both keep about two thirds
+     *    of the box, and only one of them is a photograph.
+     *  - [kept], how much of the box survives, as a gentler secondary factor, so that a crop
+     *    which keeps the core and also the whole body outranks one that keeps only the core.
+     *
+     * The secondary factor is floored at [CORE_CUT_FLOOR] rather than driven to zero so that two
+     * bad crops can still be ranked against each other.
+     */
+    fun subjectContainment(crop: NormRect, subject: NormRect?): Float {
+        if (subject == null) return NEUTRAL
+        if (!crop.isUpright) return 0f
+        val subjectArea = subject.area
+        if (subjectArea <= 0f) return NEUTRAL
+        val kept = clamp01(crop.intersectionArea(subject) / subjectArea)
+        if (kept <= 0f) return 0f
+        val core = inset(subject, SUBJECT_CORE_INSET)
+        val coreKept = if (core.area <= 0f) kept else clamp01(crop.intersectionArea(core) / core.area)
+        return clamp01(coreKept * (CORE_CUT_FLOOR + (1f - CORE_CUT_FLOOR) * kept))
+    }
+
+    // ---- 10. content fill ---------------------------------------------------------------
+
+    /**
+     * How much of the crop is the subject, rather than background.
+     *
+     * PHOTOGRAPHIC REASON: a frame whose content is mostly background is a photograph of a
+     * place, not of the thing in it - the classic auto-crop failure of a small subject marooned
+     * in a large frame. The measurement is the share of the CROP's area covered by the subject
+     * box, or by the salient region when there is no subject (a lit doorway is the subject of
+     * its own picture), ramped from [CONTENT_FILL_MIN] to [CONTENT_FILL_IDEAL] and then held at
+     * 1.0 - see the constants for why it saturates instead of rewarding an ever-tighter crop.
+     *
+     * Deliberately not a size preference: a term that rewarded the subject filling ever more of
+     * the crop would be [sceneShare] counted twice, and the two would then be able to outvote
+     * the composition terms between them.
+     *
+     * Complements [sceneShare] rather than repeating it: [sceneShare] prefers a crop that is a
+     * fraction of the picture, this prefers that fraction to be full of subject. Together they
+     * are what turns "the biggest crop that scores well" into "a frame around the subject".
+     */
+    fun contentFill(crop: NormRect, subject: NormRect?, saliency: NormRect?): Float {
+        if (!crop.isUpright) return 0f
+        val cropArea = crop.area
+        if (!cropArea.isFinite() || cropArea <= 0f) return 0f
+        val content = subject ?: saliency
+        if (content == null) return NEUTRAL
+        if (content.area <= 0f) return NEUTRAL
+        val fill = clamp01(crop.intersectionArea(content) / cropArea)
+        return clamp01(
+            (fill - CONTENT_FILL_MIN) / (CONTENT_FILL_IDEAL - CONTENT_FILL_MIN)
+        )
+    }
+
     // ---- combination --------------------------------------------------------------------
 
-    /** The weighted sum of the seven terms, in 0..1. */
+    /**
+     * [box] inset by [by] on each side, or a zero-area rect at its centre when it is too small
+     * to inset (a box narrower than twice [by] has no core, and the caller falls back).
+     */
+    private fun inset(box: NormRect, by: Float): NormRect {
+        val dx = box.width * by
+        val dy = box.height * by
+        if (dx <= 0f || dy <= 0f) return NormRect(box.cx, box.cy, box.cx, box.cy)
+        return NormRect(box.left + dx, box.top + dy, box.right - dx, box.bottom - dy)
+    }
+
+    /** The weighted sum of the seven shared terms, in 0..1. */
     fun combine(terms: TermScores): Float = clamp01(
         terms.subjectPlacement * WEIGHT_SUBJECT_PLACEMENT +
             terms.headroom * WEIGHT_HEADROOM +
@@ -410,7 +703,13 @@ object CompositionTerms {
             terms.saliencyCoverage * WEIGHT_SALIENCY
     )
 
-    /** Sum of all seven weights; 1.0 by construction, asserted in the tests. */
+    /**
+     * Sum of the seven SHARED weights; 1.0 by construction, asserted in the tests.
+     *
+     * The three frame-quality weights are deliberately not summed here: this function exists so
+     * [combine]'s arithmetic can be proven to cover exactly the terms it sums, and widening it
+     * to include terms [combine] does not use would make that proof false.
+     */
     fun totalWeight(): Float = WEIGHT_SUBJECT_PLACEMENT + WEIGHT_HEADROOM +
         WEIGHT_NEGATIVE_SPACE + WEIGHT_EDGE_TANGENCY + WEIGHT_HORIZON +
         WEIGHT_CLIPPING + WEIGHT_SALIENCY
