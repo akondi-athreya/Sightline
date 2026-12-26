@@ -16,10 +16,15 @@ It prints, per image: the crop our finder would choose, the crop the model would
 choose, and whether they agree. It also prints the Spearman correlation between the
 two rankings over all candidates.
 
-## Step 2 — the training run (Colab, free tier)
+## Step 2 — the training run
 
-`colab_aesthetic_ranker.ipynb` trains a small ranker on GAICD — 3,336 images and
-288,069 human-rated crops — and exports an int8 `.tflite` of a few MB.
+`mac_aesthetic_ranker.ipynb` is the one to run on a laptop: the backbone is frozen and its
+features are computed once, so the slow part happens a single time and the head trains in
+seconds. It uses the `mps` backend on Apple Silicon and the CPU anywhere else.
+`colab_aesthetic_ranker.ipynb` trains the backbone end to end and needs a GPU.
+
+Both download GAICD themselves: 1,236 images, 111,240 annotated crops, mean opinion
+scores 1-5, with 4,387 rows carrying a -2.00 sentinel that must be filtered out.
 
 Order of work:
 1. Open colab.research.google.com, New notebook, Runtime -> T4 GPU.
