@@ -7,6 +7,7 @@ import app.sightline.coach.guidance.GuidanceSolver
 import app.sightline.coach.guidance.GuidanceState
 import app.sightline.coach.guidance.GuidanceVerb
 import app.sightline.coach.guidance.NormRect
+import app.sightline.trace.Trace
 import app.sightline.coach.score.AestheticFinder
 import app.sightline.coach.score.AestheticResult
 import app.sightline.coach.score.FrameScorer

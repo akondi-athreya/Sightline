@@ -15,6 +15,9 @@ android {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    // The guidance solver traces the measured subject box so the next session report can
+    // measure the detector's jitter - the number that was missing when the frame flickered.
+    implementation(project(":trace"))
     testImplementation(libs.junit)
 
     // MediaPipe Tasks Vision: the subject detector, used by detect/MediaPipeSubjectDetector.kt.
