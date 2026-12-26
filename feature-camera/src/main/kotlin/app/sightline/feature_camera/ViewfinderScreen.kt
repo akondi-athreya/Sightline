@@ -1580,9 +1580,19 @@ private fun Modifier.zoomPinch(
  * than a 55% scrim. And six separately-pilled stops read as six controls, not as one row.
  *
  * A single 72% pill fixes both: one scrim, one silhouette, one object on the picture. The active stop
- * is then carried by *value* - a filled white pill with black text - which is legible on any scene and
- * needs no second colour, and a 1 dp rule separates the stops from the flip so the flip reads as a
- * different kind of action inside the same cluster rather than as a seventh stop.
+ * is then carried by *value* - a filled white circle with black text - which is legible on any scene
+ * and needs no second colour, and a 1 dp rule separates the stops from the flip so the flip reads as
+ * a different kind of action inside the same cluster rather than as a seventh stop.
+ *
+ * ## WHY the stops are 48 dp squares inside the pill
+ *
+ * The pill is 48 dp tall ([Components.lensPill]) and a stop fills it exactly, so the active circle is
+ * the height of the container it sits in and the row's width is fixed rather than label-driven. Four
+ * stops, an off-ladder readout, the rule and the flip come to 297 dp inside the 352 dp the pill has
+ * on a 392 dp screen - see `LayoutCollisionTest`, which is where that budget is asserted. The worst
+ * case needs 337 dp of screen: below that (a 320 dp phone, while a pinch is between two stops) the
+ * fifth 48 dp pill does not fit and the row's clip would take the flip's rim. That is the price of a
+ * stop whose width no longer follows its label, and it is recorded in the test rather than hidden.
  *
  * ## What the row says
  *
@@ -1666,7 +1676,19 @@ private fun LensStopsRow(
 }
 
 /**
- * One lens stop: muted text at rest, the active one as a filled white pill with black text.
+ * One lens stop: muted text at rest, the active one as a filled white CIRCLE with black text.
+ *
+ * ## WHY the shape is a square box and not a pill
+ *
+ * The stop used to be `heightIn(min = MinTouchTarget)` with a horizontal padding, so its width
+ * followed the label: the active "2x" stop measured about 40 dp by 48 dp and, clipped to
+ * `Radius.pill`, read as an oval rather than the circle the design calls for - the owner's "it is
+ * not in a circle shape. It is a kind of a rectangle, oval shape". A stop is now one fixed square,
+ * `Components.lensStop` on BOTH axes, clipped to [CircleShape]. Equal width and height is the whole
+ * of the fix: a circle cannot be anything else, whatever the label is. The square is the 48 dp
+ * touch target, so the visible circle and the tappable area are the same object, and it is exactly
+ * as tall as the pill that contains it ([Components.lensPill]) - a stop that was taller than its own
+ * pill would be clipped by the row's `clip(shape)`.
  *
  * ## WHY the active stop is white and not the accent
  *
@@ -1683,10 +1705,7 @@ private fun LensStopsRow(
  * crossfade reads as the selection settling. The duration is `MotionSelectionMs`, and the colour is
  * lerped from the inactive tint to the pill's black so the text does not blink between two colours.
  *
- * The target is 48 dp tall even though the label is 13 sp, because this row sits over the picture and a
- * miss here changes the zoom of a photograph the user did not mean to change.
- *
- * @param active true for the stop the lens is at: that one is drawn in the filled pill.
+ * @param active true for the stop the lens is at: that one is drawn in the filled circle.
  */
 @Composable
 private fun LensStop(
@@ -1696,7 +1715,9 @@ private fun LensStop(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(Radius.pill)
+    // A circle, not a stadium: `size` pins both axes to one figure, so no label length can turn it
+    // back into the oval that was reported. See the KDoc above.
+    val shape = CircleShape
     val selected by animateFloatAsState(
         targetValue = if (active) 1f else 0f,
         animationSpec = tween(durationMillis = SightlineTokens.MotionSelectionMs),
@@ -1710,7 +1731,7 @@ private fun LensStop(
     val tint = lerp(inactiveTint, SightlineColors.Void, selected)
     Box(
         modifier = modifier
-            .heightIn(min = MinTouchTarget)
+            .size(Components.lensStop)
             .clip(shape)
             .background(SightlineColors.OnChrome.copy(alpha = selected), shape)
             .clickable(
@@ -1719,7 +1740,10 @@ private fun LensStop(
                 onClickLabel = label,
                 onClick = onClick,
             )
-            .padding(horizontal = Space.sm),
+            // A quarter of the label's room kept back from the rim, so a two-character ratio never
+            // touches the circle's edge. The box is a fixed square, so this is padding inside it and
+            // not a width: it cannot change the shape.
+            .padding(horizontal = Space.xs),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -1727,6 +1751,7 @@ private fun LensStop(
             style = SightlineType.ModeLabel,
             color = tint,
             maxLines = 1,
+            textAlign = TextAlign.Center,
         )
     }
 }

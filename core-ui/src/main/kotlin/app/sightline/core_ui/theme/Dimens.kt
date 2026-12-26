@@ -320,7 +320,15 @@ object SightlineTokens {
     /** The app's minimum interactive size. */
     const val MinTouchTargetDp = IconButtonTargetDp
 
-    /** One lens stop inside the pill: 48 dp tall, so the row is tappable without aiming. */
+    /**
+     * One lens stop inside the pill: a 48 dp square, drawn as a circle.
+     *
+     * WHY a square and not a width: 0.9.8 sized a stop by its height alone and let its width follow
+     * the label, so the active stop - the one that carries the filled shape - came out 40 dp wide
+     * and 48 dp tall under `RadiusPillDp`. A 40 x 48 stadium is an oval, which is what the owner
+     * reported seeing. One value for both axes is the only way the shape stays a circle at every
+     * label, and 48 dp is also the touch target, so the circle IS the target.
+     */
     const val LensStopTargetDp = 48f
 
     /**
@@ -339,6 +347,19 @@ object SightlineTokens {
         FrameHandleTargetDp,
         ShutterTouchTargetDp,
     )
+
+    // ---- The debug strip ---------------------------------------------------------------------
+    //
+    // WHY these are tokens: the strip is drawn by `MainActivity` over a viewfinder layout the
+    // activity does not own, so the only way the two can be shown not to collide is for the height
+    // and the gap they are both reasoned about with to be one pair of numbers. `LayoutCollisionTest`
+    // computes the strip's rect from these and the viewfinder's bands from theirs.
+
+    /** The debug strip's height: one row of full-size touch targets. */
+    const val DebugStripHeightDp = MinTouchTargetDp
+
+    /** The gap between the top bar's bottom edge and the debug strip. */
+    const val DebugStripGapDp = SpaceSm
 
     // ---- Motion ----------------------------------------------------------------------------
     //
@@ -441,10 +462,17 @@ object Components {
     val edgePadding = SightlineTokens.EdgePaddingDp.dp
     val shutterClearance = SightlineTokens.ShutterClearanceDp.dp
 
+    /** One lens stop: a square target drawn as a circle. */
+    val lensStop = SightlineTokens.LensStopTargetDp.dp
+
     /** The lens-stop pill and the library tile. */
     val lensPill = SightlineTokens.LensPillHeightDp.dp
     val lensPillInset = SightlineTokens.LensPillInsetDp.dp
     val pillPadding = SightlineTokens.PillPaddingDp.dp
     val libraryThumbTile = SightlineTokens.LibraryThumbTileDp.dp
     val chevronWidth = SightlineTokens.ChevronWidthDp.dp
+
+    /** The debug-build strip drawn over the preview stage by `MainActivity`. */
+    val debugStrip = SightlineTokens.DebugStripHeightDp.dp
+    val debugStripGap = SightlineTokens.DebugStripGapDp.dp
 }
