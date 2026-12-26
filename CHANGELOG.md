@@ -4,6 +4,37 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.8 — 2026-12-26
+
+The build with the new UI and the fixed frame logic.
+
+**UI — rebuilt from research**
+- The shutter is the only large white mass; everything else is a 24 dp glyph at 70% white.
+- One scrim pill for the lens stops (the old loose text measured ~1.3:1 on a bright sky).
+- Five ordered type steps; three motions, none over 300 ms; every spacing value on the 4 dp grid.
+
+**Frame logic**
+- **The box follows the hand.** Its position had its own filter: alpha 1.0 when the user is
+  moving (settles in one frame instead of seven), 0.08 when still (absorbs the detector's
+  jitter). Measured: a 10% step went 7 frames → 1; panning lag 9.3% → 0%.
+- **The frame is smaller and better composed** — 39.9% of the picture → 32.9% on the traced
+  scene. Three new terms score the photograph: scene share, subject containment (on the
+  subject's core, so a face crop beats a waist-up slice), content fill.
+- A successful capture no longer logs "gave up": the guard counted ARMED → CAPTURING as the
+  give-up edge, so every automatic photo was followed 1 ms later by a warning.
+
+**Editor**
+- The recipe is mapped against the image that exists (grain, halation and glow were computed
+  for a 1x1 image at scale 1.0).
+- Five sliders that moved a uniform and no pixel — curve, look, leak, scratches, dust — are
+  off the screen rather than pretending.
+- The preview's source hand-over was one-shot (a dropped post froze the bitmap forever) and
+  nothing forwarded the surface lifecycle (a resume killed the GL context).
+
+**Not included**
+- The trained aesthetic ranker. Two training runs scored SRCC 0.20 and -0.02 against human
+  ratings — chance level. It is not wired in; the rules-based finder is what runs.
+
 ## 0.9.7 — 2026-12-23
 
 The build where the yellow frame is finally a frame.
