@@ -72,9 +72,11 @@ data class GuidanceFrame(
  * The two are not the same measurement and must not be expected to agree
  * instant by instant.
  *
- * - [liveFrame] is where the box is DRAWN. It is built from a velocity-aware
- *   position filter, so it follows a deliberate hand movement within one frame
- *   and absorbs the detector's jitter while the phone is still.
+ * - [liveFrame] is where the box is DRAWN. It is built from the position filter - a dead
+ *   band that holds the box completely still while the detector wobbles, and a latch that
+ *   follows the measurement exactly once the subject has really moved - so it follows a
+ *   deliberate hand movement within one frame and does not move at all while the phone is
+ *   still. See the "Position filter" section of [GuidanceSolver].
  * - [deltaCx], [deltaCy] and [verb] are what the solver DECIDES. They are built
  *   from the slower exponential average described above, because a decision has
  *   to be stable: a fast signal would let a percent of detector noise cross the
@@ -139,9 +141,11 @@ data class GuidanceState(
      * buffer while the picture slid underneath it - which reads as "the box does not pan".
      *
      * This is the field an overlay draws, and it is the FAST one: it comes from the solver's
-     * velocity-aware position filter, so it is where the subject is rather than where the
-     * decision filter has caught up to. Do not substitute [deltaCx] for it when drawing - see
-     * the invariant above for why the two disagree on purpose.
+     * position filter, so it is where the subject is rather than where the decision filter has
+     * caught up to. It is ALSO the stable one: while the phone is still it does not move at
+     * all, because the filter holds the drawn position until the detector's measurement has
+     * left a dead band wider than its own jitter. Do not substitute [deltaCx] for it when
+     * drawing - see the invariant above for why the two disagree on purpose.
      */
     val liveFrame: NormRect? = null,
 )

@@ -343,6 +343,9 @@ class CoachController(
             zoomAvailable = config.zoomAvailable,
             clock = { frameClockMs },
             maxSafeZoom = config.maxSafeZoom,
+            // Without this the subject-box trace the solver emits goes into a null sink and
+            // the next report still cannot measure the detector's jitter.
+            onTrace = { event, detail -> Trace.info(Trace.AREA_COACH, event, detail) },
         )
 
     /** The current state. */

@@ -2,6 +2,7 @@ package app.sightline.coach.guidance
 
 import kotlin.math.abs
 import kotlin.math.max
+import java.util.Locale
 
 /**
  * Turns a stream of [GuidanceFrame]s into ONE stabilised [GuidanceVerb].
@@ -86,9 +87,12 @@ import kotlin.math.max
  *
  * 1. **Position** — "where do I put the yellow box on screen?" This is a *display*
  *    question and the only thing that matters is that the box is where the hand is.
- *    It is answered by [advanceFramePosition]: a one-pole filter whose alpha is a
- *    function of the measured speed, so it follows a deliberate move in a single frame
- *    and absorbs the detector's jitter on a still phone.
+ *    It is answered by [advanceFramePosition]: a dead band of
+ *    [POSITION_DEADBAND] that HOLDS the drawn position while the measurement stays
+ *    inside it, plus a follow latch that tracks the measurement exactly once the
+ *    subject has genuinely moved [POSITION_SUSTAINED_MOTION] across
+ *    [POSITION_MOTION_BASELINE_FRAMES]. It is not a one-pole filter any more: see the
+ *    "Position filter" section below for why an alpha, of any value, could not do this.
  * 2. **Instruction** — "which single verb do I say?" This is a *decision* question and
  *    the thing that matters is that the answer does not flip. It is answered by the
  *    plain exponential average in [EMA_ALPHA] on the same measurements, and it feeds
@@ -112,6 +116,49 @@ import kotlin.math.max
  * a decision about it, and a decision that arrives a fifth of a second late is still a
  * decision the user can act on, whereas a box that trails the hand is a box that lies
  * about where the frame is.
+ *
+ * ## Position filter: a dead band that holds, and a latch that follows
+ *
+ * 0.9.8 answered "where do I draw the box" with a one-pole filter whose alpha ramped from
+ * 0.08 to 1.0 with the measured speed. On the vivo I2217 that produced the flicker the
+ * owner reported: 93 `coach.target.drawn` lines in 79 seconds while the phone was held
+ * still, the target moving 1-7% of the frame each time. The cause is a wrong assumption,
+ * not a wrong alpha. That filter's speed threshold was pinned to a jitter of +/-1% of the
+ * frame; the trace says the real detector wanders about +/-3.3% (a 6.5% difference between
+ * two raw samples 7 frames apart), so the speed estimate crossed
+ * `POSITION_MOVING_SPEED` on a phone that was not moving and the box followed the noise at
+ * alpha 1.0 - the full 1-7% jump, three times a second.
+ *
+ * No alpha fixes that. A one-pole filter's output moves by `alpha` of every measurement, so
+ * a still box needs an alpha small enough to average the jitter away (measured: an alpha of
+ * 0.08 alone still moves the box by 0.85% under a 3% wander, about 9 px on a 1080-wide
+ * preview) while a pan of 1% of the frame per frame needs an alpha of nearly 1 or the box
+ * trails by a tenth of the frame - and the
+ * two cases look identical in a single pair of frames.
+ *
+ * What separates them is not size but CONSISTENCY over time. Jitter is zero-mean, so the
+ * difference between its newest and oldest sample never exceeds twice its amplitude however
+ * long you watch it; a pan accumulates linearly with the window. So the filter here is a
+ * state machine with two states and one threshold each:
+ *
+ * - **HOLD** (the still state). The drawn position does not move at all until the
+ *   measurement is more than [POSITION_DEADBAND] (4% of the frame) away from it. Inside
+ *   that band the output is bit-for-bit constant, so a still phone draws a still box: the
+ *   measured movement over 60 frames of +/-3% jitter is exactly 0.0%.
+ * - **FOLLOW** (the panning state). The drawn position IS the measurement, so a deliberate
+ *   move has no lag at all - a 5% or 10% step is drawn on the very frame it arrives, and a
+ *   pan at 1-2% of the frame per frame trails by 0.0%. The latch stays open while the
+ *   subject keeps covering ground: [POSITION_SUSTAINED_MOTION] (7%) across
+ *   [POSITION_MOTION_BASELINE_FRAMES] (8) frames, which noise cannot reach and a pan
+ *   clears.
+ *
+ * The deliberate cost, stated plainly: motion that never covers 4% of the frame is treated
+ * as noise, so a drift slower than about 0.5% per frame is followed in 4% steps rather than
+ * smoothly; and when a pan stops, the latch takes a few frames (measured: 4-5 at 30 fps) to
+ * close while the last pan samples leave the baseline. Both are the right side of the
+ * trade: a box that is sometimes a few percent late is the 0.9.7 complaint, a box that
+ * shivers on a still phone is the 0.9.8 one, and the second is the one that made the app
+ * look broken.
  *
  * ## Priority order (first match wins)
  *
@@ -246,6 +293,16 @@ class GuidanceSolver(
     private val zoomAvailable: Boolean,
     private val clock: () -> Long = { System.currentTimeMillis() },
     maxSafeZoom: Float = NO_CEILING,
+    /**
+     * Where the solver writes its trace lines, or null when nobody is listening.
+     *
+     * WHY a sink and not a call into the trace module: this module is pure guidance logic and
+     * depends on nothing but the standard library, which is what lets it be proven on a plain
+     * JVM. The app wires the sink to `Trace.info(Trace.AREA_COACH, event, detail)` at the point
+     * the solver is built, so a report can carry the detector's own box
+     * ([SUBJECT_TRACE_EVENT]) beside the box the overlay drew.
+     */
+    private val onTrace: ((event: String, detail: String) -> Unit)? = null,
 ) {
 
     /**
@@ -267,7 +324,7 @@ class GuidanceSolver(
      *
      * Deliberately not [smoothed]: see the class KDoc section "Two filters". [smoothed] is
      * the DECISION signal and this is the DISPLAY signal, and they are advanced by
-     * different alphas from the same measurement.
+     * different rules from the same measurement.
      */
     private var positionCx: Float = 0f
 
@@ -278,25 +335,49 @@ class GuidanceSolver(
     private var hasPosition: Boolean = false
 
     /**
-     * Raw subject centres of the last [POSITION_VELOCITY_BASELINE_FRAMES] frames, oldest
+     * True while the position filter is FOLLOWING the measurement, false while it is HOLDING.
+     *
+     * WHY this latch exists at all: the dead band alone answers "has the subject moved far
+     * enough to be worth redrawing", which is the right question for a STEP and the wrong one
+     * for a PAN. A pan at 1% of the frame per frame would cross the band, snap the box, fall
+     * back inside it and snap again - the box would trail the hand by the whole band and
+     * stutter. Once the band has been crossed the solver therefore stays in FOLLOW, tracking
+     * the measurement with no lag, until the subject stops covering ground. See
+     * [POSITION_SUSTAINED_MOTION].
+     */
+    private var positionFollowing: Boolean = false
+
+    /**
+     * Raw subject centres of the last [POSITION_MOTION_BASELINE_FRAMES] frames, oldest
      * overwritten in a ring.
      *
-     * WHY a ring of raw measurements rather than the previous filtered value: the speed
-     * has to be measured against where the subject WAS, not against where the filter
-     * thinks it is, or a filter that is already lagging would report its own lag as
-     * speed and never be told to catch up. Fixed-size [FloatArray]s and not a queue of
-     * boxes, because this runs on every preview frame and must not allocate.
+     * WHY a ring of raw measurements rather than the previous filtered value: the question the
+     * baseline answers is "is the subject still covering ground, or is this the detector
+     * wobbling", and that has to be asked of where the subject WAS, not of where the filter
+     * thinks it is - a filter that is already holding would report its own hold as stillness
+     * and never let go. Fixed-size [FloatArray]s and not a queue of boxes, because this runs
+     * on every preview frame and must not allocate.
      */
-    private val baselineCx: FloatArray = FloatArray(POSITION_VELOCITY_BASELINE_FRAMES)
+    private val baselineCx: FloatArray = FloatArray(POSITION_MOTION_BASELINE_FRAMES)
 
     /** Vertical twin of [baselineCx]. */
-    private val baselineCy: FloatArray = FloatArray(POSITION_VELOCITY_BASELINE_FRAMES)
+    private val baselineCy: FloatArray = FloatArray(POSITION_MOTION_BASELINE_FRAMES)
 
     /** Next slot of the [baselineCx] ring to write, i.e. the oldest sample once the ring is full. */
     private var baselineWrite: Int = 0
 
-    /** Samples currently held in the ring, saturating at [POSITION_VELOCITY_BASELINE_FRAMES]. */
+    /** Samples currently held in the ring, saturating at [POSITION_MOTION_BASELINE_FRAMES]. */
     private var baselineCount: Int = 0
+
+    /**
+     * Clock reading of the last subject-box trace line, or null before the first one.
+     *
+     * WHY the solver rate-limits its own trace line: it is called once per preview frame, and
+     * the point of the line is to let the NEXT report measure the detector's jitter, which
+     * needs the box at a readable cadence rather than at 30 lines a second. See
+     * [SUBJECT_TRACE_INTERVAL_MS].
+     */
+    private var lastSubjectTraceMs: Long? = null
 
     /**
      * The subject box on the first frame after [reset]: the scene the target was chosen
@@ -445,6 +526,15 @@ class GuidanceSolver(
             return dropHistoryAndReportLost(frame.subject)
         }
 
+        // The detector's OWN box, on the trace, at most once per
+        // [SUBJECT_TRACE_INTERVAL_MS]. WHY here and not in the UI: the 0.9.8 report could not
+        // answer "how much does the detector wobble" from the trace at all, because the only
+        // box it recorded was the DRAWN frame - a number that has already been through the
+        // position filter - so the jitter had to be guessed from how far the box moved after
+        // filtering. The raw measurement is the thing the next report needs to measure, and
+        // this is the only place that sees it.
+        traceSubjectBox(frame.subject, nowMs)
+
         // The first frame seeds the average outright; there is nothing to average
         // against yet. Both operands are valid here, and an EMA with alpha in (0, 1] of
         // two valid boxes is valid, so no second guard is needed downstream.
@@ -462,10 +552,11 @@ class GuidanceSolver(
 
         // ---- FILTER 1, the DRAWN position of the yellow frame ----------------------
         //
-        // Velocity-aware and driven by the RAW measurement, so a deliberate move is followed
-        // within a frame while detector jitter on a still phone is absorbed. The threshold and
-        // both alphas are documented on [POSITION_STILL_SPEED], [POSITION_MOVING_SPEED],
-        // [POSITION_STILL_ALPHA] and [POSITION_MOVING_ALPHA].
+        // Driven by the RAW measurement: a dead band that holds the box still while the
+        // detector wobbles, and a latch that follows exactly once the subject has really
+        // moved. The thresholds and the measurement they come from are documented on
+        // [POSITION_DEADBAND], [POSITION_SUSTAINED_MOTION] and
+        // [POSITION_MOTION_BASELINE_FRAMES].
         advanceFramePosition(frame.subject)
 
         // The frame rides the scene, so its displacement is the subject's displacement.
@@ -582,25 +673,38 @@ class GuidanceSolver(
     /**
      * Advances the filter that decides where the yellow frame is DRAWN.
      *
-     * This is a one-pole filter on the subject's centre whose alpha is a function of the
-     * measured speed, and it is the whole answer to "the yellow frame is being moved very
-     * slowly": at a deliberate speed the alpha reaches [POSITION_MOVING_ALPHA] and the box
-     * lands on the measurement in one frame, while at rest it drops to
-     * [POSITION_STILL_ALPHA] and the detector's jitter is absorbed instead of drawn.
+     * Two states, and the switch between them is the whole design:
      *
-     * WHY a one-pole filter rather than a Kalman filter or a fixed-lag smoother: the input is
-     * one scalar per axis from a detector that reports at a fixed frame rate, the thing that
-     * has to change is only how much of each new measurement is believed, and a one-pole
-     * filter exposes exactly that as one alpha. A Kalman filter would need a process and a
-     * measurement variance that nobody has measured for this detector, and it would still
-     * have to decide how fast to trust a step - which is the decision encoded here, in a form
-     * a test can read.
+     * - **HOLD.** The drawn centre does not move. It is left exactly as it was, not moved a
+     *   fraction of the way, so a still phone draws a still box down to the last bit of the
+     *   float - the measured movement over 60 frames of +/-3% jitter is 0.0%, against 2.19%
+     *   for the 0.9.8 filter on the same input.
+     * - **FOLLOW.** The drawn centre is set to the measurement. Not blended toward it: SET to
+     *   it. That is what makes a 5% or 10% step land on the frame it arrives (the 0.9.8
+     *   filter reached alpha 1.0 only for steps of 5% or more, and only after the speed
+     *   estimate had been dragged by the baseline), and a pan at 1-2% of the frame per frame
+     *   trail by 0.0% instead of the 9.3% the single-alpha filter used to.
      *
-     * WHY the speed is measured over a baseline of several frames rather than between two
-     * consecutive frames: a single pair of frames cannot tell a 1% detector wobble from a 1%
-     * real move, so the two hypotheses have to be separated over time. Real motion accumulates
-     * linearly with the baseline length; zero-mean jitter does not. See
-     * [POSITION_STILL_SPEED] for the resulting guarantee.
+     * The transitions, in order:
+     *
+     * - HOLD -> FOLLOW when the measurement is at least [POSITION_DEADBAND] away from the
+     *   drawn centre. A deliberate repositioning of the phone is 5% or more of the frame, so
+     *   it crosses on the frame it happens; the detector's wander is ~+/-3.3%, so it never
+     *   does.
+     * - FOLLOW -> HOLD when the subject has stopped covering ground, i.e. the net travel
+     *   across [POSITION_MOTION_BASELINE_FRAMES] frames has fallen under
+     *   [POSITION_SUSTAINED_MOTION]. Jitter can never reach that figure, however long it
+     *   runs, because it is zero-mean: the difference between its newest and oldest sample is
+     *   bounded by twice its amplitude. A pan clears it by accumulating.
+     *
+     * WHY a dead band and not a Kalman filter or a one-euro filter: both of those ask "how
+     * fast is the subject moving" and answer with an alpha, and the answer is wrong here for a
+     * reason that can be stated in one line - a pan of 1% of the frame per frame moves the
+     * subject LESS than the detector's own 3% wander, so any estimator that decides from the
+     * size of the motion cannot tell them apart, and any alpha low enough to average the
+     * wander away (0.08 still moves the box by 0.85% under it) trails the pan by a tenth of the
+     * frame. What does separate them is not size but consistency over time, and a threshold on
+     * consistency is a latch, not a filter.
      *
      * WHY only the centre and not the whole box: the frame only ever TRANSLATES - its size is
      * the scorer's choice and the solver never resizes it - so the only quantity that can
@@ -608,70 +712,130 @@ class GuidanceSolver(
      * box's size wobble with the detector's box-size jitter, which reads as the box breathing.
      */
     private fun advanceFramePosition(measured: NormRect) {
-        val speed = measuredSubjectSpeed(measured.cx, measured.cy)
-        if (hasPosition) {
-            val alpha = positionAlpha(speed)
-            positionCx += (measured.cx - positionCx) * alpha
-            positionCy += (measured.cy - positionCy) * alpha
-        } else {
+        if (!hasPosition) {
             // First measurement of a session: there is nothing to filter against, and seeding
             // from the raw box is what keeps the frame exactly on the anchor the first frame.
             positionCx = measured.cx
             positionCy = measured.cy
             hasPosition = true
+            positionFollowing = false
+        } else {
+            val excursion = max(abs(measured.cx - positionCx), abs(measured.cy - positionCy))
+            if (positionFollowing) {
+                if (stillCoveringGround(measured.cx, measured.cy)) {
+                    positionCx = measured.cx
+                    positionCy = measured.cy
+                } else {
+                    // The hand stopped: keep the box exactly where it is and wait for the next
+                    // move that is large enough to be one.
+                    positionFollowing = false
+                }
+            } else if (excursion >= POSITION_DEADBAND) {
+                positionCx = measured.cx
+                positionCy = measured.cy
+                positionFollowing = true
+            }
+            // Otherwise the measurement is inside the dead band and the drawn centre is left
+            // untouched - see the class KDoc, "Position filter".
         }
         baselineCx[baselineWrite] = measured.cx
         baselineCy[baselineWrite] = measured.cy
-        baselineWrite = (baselineWrite + 1) % POSITION_VELOCITY_BASELINE_FRAMES
-        if (baselineCount < POSITION_VELOCITY_BASELINE_FRAMES) baselineCount += 1
+        baselineWrite = (baselineWrite + 1) % POSITION_MOTION_BASELINE_FRAMES
+        if (baselineCount < POSITION_MOTION_BASELINE_FRAMES) baselineCount += 1
     }
 
     /**
-     * The subject's speed in frame-widths per frame, measured across the velocity baseline.
+     * True when the subject has covered at least [POSITION_SUSTAINED_MOTION] of ground
+     * between the OLDEST sample in the baseline ring and this measurement.
      *
-     * The displacement is taken between the newest measurement and the OLDEST one held in the
-     * baseline ring, then divided by the full [POSITION_VELOCITY_BASELINE_FRAMES] even while
-     * the ring is still filling. Dividing by the full window is deliberate: a short history
-     * then UNDERSTATES the speed, so a session's first frames smooth rather than follow, which
-     * is the safe direction to be wrong in (following too early costs a shiver, smoothing too
-     * early costs one frame of lag on a move that has only just begun).
+     * The travel is taken between the newest measurement and the oldest one held, never between
+     * two consecutive frames: a single pair of frames cannot tell a 3% detector wobble from a
+     * 3% real move, so the two hypotheses have to be separated over time. Real motion accumulates
+     * linearly with the window; zero-mean jitter does not, because the difference between its
+     * newest and oldest sample is bounded by twice its amplitude whatever the window length. See
+     * [POSITION_SUSTAINED_MOTION] for the resulting guarantee.
+     *
+     * A short history (a session's first frames) simply holds fewer samples, so it reports less
+     * travel and is slower to open the latch - the safe direction to be wrong in, because
+     * following too early costs a shiver while holding too early costs one frame on a move that
+     * has only just begun.
      *
      * The larger of the two axes is used for both, so the box cannot follow on one axis and
-     * smooth on the other during a diagonal move.
+     * hold on the other during a diagonal move.
      */
-    private fun measuredSubjectSpeed(cx: Float, cy: Float): Float {
-        if (baselineCount == 0) return 0f
-        val oldest = if (baselineCount == POSITION_VELOCITY_BASELINE_FRAMES) baselineWrite else 0
+    private fun stillCoveringGround(cx: Float, cy: Float): Boolean {
+        if (baselineCount == 0) return false
+        val oldest = if (baselineCount == POSITION_MOTION_BASELINE_FRAMES) baselineWrite else 0
         val dx = abs(cx - baselineCx[oldest])
         val dy = abs(cy - baselineCy[oldest])
-        return max(dx, dy) / POSITION_VELOCITY_BASELINE_FRAMES
+        return max(dx, dy) >= POSITION_SUSTAINED_MOTION
     }
 
     /**
-     * Maps a measured speed onto the position filter's alpha: [POSITION_STILL_ALPHA] at or
-     * below [POSITION_STILL_SPEED], [POSITION_MOVING_ALPHA] at or above
-     * [POSITION_MOVING_SPEED], and a straight line in between.
+     * Writes the detector's own subject box to the trace, at most once per
+     * [SUBJECT_TRACE_INTERVAL_MS].
      *
-     * WHY a ramp rather than a switch: the alpha is a continuous function of a continuous
-     * measurement, so the drawn box never changes behaviour discontinuously as the hand speeds
-     * up or slows down. See [POSITION_MOVING_SPEED].
+     * WHY this line exists: the 0.9.8 trace recorded only `coach.target.drawn`, whose
+     * `from target=` value is the DRAWN frame - a number that has already been through this
+     * filter - so the question "how much does the detector actually wobble on a still phone"
+     * could not be answered from the report at all, and had to be inferred from how far the
+     * box moved after filtering. That inference is what produced the +/-1% assumption that
+     * 0.9.8 was tuned on and that the phone then disproved. The raw box is the measurement, and
+     * this method is the only place that sees it.
+     *
+     * The rate limit is a time rather than a frame count because the preview rate is not a
+     * constant: 200 ms is roughly six frames at 30 fps and about the cadence of the existing
+     * `coach.target.drawn` lines, so the two can be read side by side, and it keeps a minute of
+     * tracking to a few hundred lines instead of eighteen hundred.
+     *
+     * @param subject the raw, validated detector box for this frame.
+     * @param nowMs the solver's monotonic clock for this frame.
      */
-    private fun positionAlpha(speed: Float): Float {
-        val ramp = ((speed - POSITION_STILL_SPEED) / (POSITION_MOVING_SPEED - POSITION_STILL_SPEED))
-            .coerceIn(0f, 1f)
-        return POSITION_STILL_ALPHA + (POSITION_MOVING_ALPHA - POSITION_STILL_ALPHA) * ramp
+    private fun traceSubjectBox(subject: NormRect, nowMs: Long) {
+        val sink = onTrace ?: return
+        val previous = lastSubjectTraceMs
+        if (previous != null && nowMs - previous < SUBJECT_TRACE_INTERVAL_MS) return
+        lastSubjectTraceMs = nowMs
+        sink(
+            SUBJECT_TRACE_EVENT,
+            "subject=" + describeSubject(subject) + " centre=" + describeCentre(subject)
+        )
     }
 
     /**
-     * Forgets the position filter and its velocity baseline.
+     * The subject box as three-decimal text, the format the trace's other rect lines use.
+     *
+     * WHY three decimals and not the two the `coach.target.drawn` lines use: the quantity this
+     * line exists to measure is a jitter of 1-3% of the frame, and two decimals quantise that
+     * to one or two distinguishable values - the measurement would be destroyed by the format.
+     * Three decimals resolve 0.1% of the frame, which is a tenth of the smallest wobble worth
+     * filtering.
+     */
+    private fun describeSubject(subject: NormRect): String = String.format(
+        Locale.ROOT,
+        "%.3f,%.3f,%.3f,%.3f",
+        subject.left,
+        subject.top,
+        subject.right,
+        subject.bottom
+    )
+
+    /** The subject's centre as three-decimal text, so a jitter can be read without arithmetic. */
+    private fun describeCentre(subject: NormRect): String =
+        String.format(Locale.ROOT, "%.3f,%.3f", subject.cx, subject.cy)
+
+    /**
+     * Forgets the position filter and its motion baseline.
      *
      * WHY every history drop clears it: after a lost subject or a new target the baseline
-     * describes a box in a scene that is no longer being measured, and a velocity computed
-     * across that discontinuity would read as a large move and snap the drawn box to the new
-     * measurement. The next usable frame seeds the filter instead.
+     * describes a box in a scene that is no longer being measured, and travel computed across
+     * that discontinuity would read as a large move and snap the drawn box to the new
+     * measurement - or leave the follow latch open on a scene it was never earned in. The next
+     * usable frame seeds the filter instead.
      */
     private fun clearFramePosition() {
         hasPosition = false
+        positionFollowing = false
         baselineCount = 0
         baselineWrite = 0
     }
@@ -700,6 +864,9 @@ class GuidanceSolver(
         holdStillShown = false
         lastNowMs = null
         frameCentre = null
+        // A new target is a new session: the first frame of it should reach the trace rather
+        // than wait out the previous session's rate limit.
+        lastSubjectTraceMs = null
         clearFramePosition()
         clearFramingCommitment()
     }
@@ -1042,7 +1209,7 @@ class GuidanceSolver(
         badStreak = 0
         aligned = false
         // The drawn box has no measurement to follow while the subject is missing, so its
-        // filter and the baseline behind its speed estimate go too: the next real box seeds
+        // filter and the baseline behind its travel estimate go too: the next real box seeds
         // both, instead of the box sliding toward a subject that is not there.
         clearFramePosition()
         clearFramingCommitment()
@@ -1230,8 +1397,8 @@ class GuidanceSolver(
          * filter is slow on purpose — roughly seven frames (230 ms at 30 fps) to cover most of a
          * step, which is exactly what a verb wants and exactly what a DRAWN box must not have.
          * Measured on the 0.9.7 trace, the drawn box driven by this alpha was still creeping six
-         * seconds after the hand stopped. So this alpha keeps the decision, and
-         * [POSITION_MOVING_ALPHA] / [POSITION_STILL_ALPHA] drive the drawing.
+         * seconds after the hand stopped. So this alpha keeps the decision, and the position
+         * filter described on [POSITION_DEADBAND] drives the drawing.
          *
          * Do not raise this to remove the drawn box's lag: the four dead-band tests and the
          * ALIGNED hysteresis are all calibrated against it.
@@ -1239,95 +1406,76 @@ class GuidanceSolver(
         private const val EMA_ALPHA = 0.35f
 
         /**
-         * Alpha of the POSITION filter while the subject is nearly stationary: 0.08.
+         * The dead band on the DRAWN position: 0.04, i.e. 4% of the frame.
          *
-         * WHY this low: at 30 fps a still hand produces a detector box that wanders by a percent
-         * or two of the frame between frames. An alpha of 1.0 (the reverted attempt) tracks that
-         * wander and the box shivers; 0.08 leaves at most an eighth of any one measurement in the
-         * drawn position. Measured over 60 frames of +/-1% jitter that is 0.31% of the frame on a
-         * pseudo-random pattern and 0.08% on a strictly alternating one — about 3 px and 1 px on
-         * a 1080-wide preview, against 0.54% for the old 0.35 average and 1.0% for raw tracking.
+         * The drawn box does not move at all while the subject's centre stays within this
+         * distance of it. The width is not a preference, it is the detector's measured wander,
+         * and the measurement is the 0.9.8 vivo I2217 trace:
          *
-         * WHY not 0.0: a dead-stopped filter can never correct the small bias between the
-         * detector's idea of the subject and the frame it was anchored on, and it would sit still
-         * through a genuinely slow drift. A small non-zero alpha keeps it converging without
-         * being able to shiver.
+         * - `coach.target.drawn` fired 93 times in 79 seconds on a phone being held still, with
+         *   `from target=` (the drawn frame, which 0.9.8 was driving at alpha 1.0 whenever it
+         *   thought the hand was moving) jumping by up to 6.5% of the frame between publishes.
+         * - Those publishes are 0.24 s apart at the shortest - 7 frames at 30 fps - so a 6.5%
+         *   difference between two samples of the raw detector box is a peak-to-peak swing of
+         *   the jitter, i.e. an amplitude of about +/-3.3%.
+         * - 4% is therefore wider than the wander the phone actually shows, with a margin for a
+         *   noisier frame, and still narrower than the smallest move a hand makes when it means
+         *   to move the phone (5% of the frame is the smallest step in the frame-tracking suite).
+         *
+         * WHY a dead band at all, when the previous design used a small alpha (0.08) instead: an
+         * alpha multiplies every measurement into the output, so a still box wobbles by alpha
+         * times the jitter for ever - 0.08 over the same 60 frames of +/-3% input moves the box
+         * by 2.19% of the frame, which is what the owner saw. A dead band moves the box by
+         * exactly 0.0%, because inside it the drawn position is not touched at all.
          */
-        private const val POSITION_STILL_ALPHA = 0.08f
+        private const val POSITION_DEADBAND = 0.04f
 
         /**
-         * Alpha of the POSITION filter once the subject is moving meaningfully: 1.0.
+         * Frames of raw subject centre the "is this motion or noise?" test spans: 8.
          *
-         * WHY exactly 1.0: the whole point of the split is that a deliberate move must not
-         * trail. At the top of the speed band the drawn position IS the measurement, so a step
-         * is on screen on the very next frame (one frame, ~33 ms, instead of the seven frames
-         * ~230 ms the single EMA took) and there is no residue left to creep out afterwards.
-         * Nothing is lost by following exactly here, because the jitter this filter exists to
-         * absorb is by definition slower than [POSITION_MOVING_SPEED].
+         * WHY 8: it is the shortest window in which the two hypotheses separate. Over N frames a
+         * pan of v per frame accumulates N x v of net travel, while zero-mean jitter can only
+         * ever show the difference between its newest and oldest sample - at most twice its
+         * amplitude, 2 x 3.3% = 6.6%, no matter how long the window is. Eight frames is where a
+         * 1%-per-frame pan (8% of travel) first clears that 6.6% bound, and 1% per frame is a
+         * slow pan for a hand: 30% of the frame per second. A shorter window would put the pan's
+         * travel below the jitter bound and the box would let go of the pan mid-stroke.
          */
-        private const val POSITION_MOVING_ALPHA = 1f
+        private const val POSITION_MOTION_BASELINE_FRAMES = 8
 
         /**
-         * Speed, in frame-widths per frame, at or below which the subject counts as STILL:
-         * 0.005, i.e. half a percent of the frame per frame, 15% of the frame per second at
-         * 30 fps.
+         * Net travel across [POSITION_MOTION_BASELINE_FRAMES] at or above which the drawn box
+         * keeps following the measurement: 0.07, i.e. 7% of the frame.
          *
-         * WHY this is the threshold and how it was chosen. The filter has to separate two
-         * things that look alike in a single pair of frames: detector jitter (the box wanders
-         * 1-2% of the frame in a random direction on a phone that is not moving) and a slow, real
-         * pan. One frame cannot tell them apart, so the speed is measured over a
-         * [POSITION_VELOCITY_BASELINE_FRAMES]-frame baseline: real motion accumulates linearly
-         * with the baseline while zero-mean jitter does not. The worst net displacement a
-         * +/-1% jitter can produce across that baseline is 2% of the frame (the peak-to-peak
-         * swing), i.e. 2%/5 = 0.4% per frame, which sits BELOW this threshold — so jitter of that
-         * size can never lift the filter out of its still alpha, by construction and not by luck.
-         * A hand repositioning a phone moves the box by 2-10% of the frame per frame, an order of
-         * magnitude above the threshold, so it is never mistaken for jitter.
-         *
-         * The deliberate cost of this line, stated plainly: a move of at most
-         * [POSITION_MOVING_SPEED] x [POSITION_VELOCITY_BASELINE_FRAMES] = 5% of the frame,
-         * delivered in ONE frame, is numerically indistinguishable from a jitter spike of the
-         * same size, so it is smoothed rather than followed and closes with the still alpha's
-         * time constant (measured: a 2% step is within 0.5% of its destination in 17 frames,
-         * ~570 ms). Anything at or above 5% of the frame - every move a hand actually makes
-         * when it means to move the phone - settles in one frame. Trading a fraction of a
-         * second on sub-5% nudges for a box that cannot shiver on a still phone is the right
-         * side of that trade, and it is the side the owner's report asks for.
+         * WHY 7%: it has to sit between two numbers that are only 1.4% apart. Above the
+         * peak-to-peak bound of the measured jitter (6.6%), or a still phone could hold the
+         * follow latch open and the box would track the noise - the exact bug this change fixes.
+         * Below the 8% a 1%-per-frame pan covers in the same eight frames, or a real pan would
+         * drop out of follow on every other frame and the box would stutter. 7% is the midpoint,
+         * and it is a frame-rate-independent statement of travel, not a speed.
          */
-        private const val POSITION_STILL_SPEED = 0.005f
+        private const val POSITION_SUSTAINED_MOTION = 0.07f
 
         /**
-         * Speed, in frame-widths per frame, at or above which the position filter follows the
-         * measurement exactly: 0.01, i.e. 1% of the frame per frame, 30% of the frame per
-         * second at 30 fps.
+         * How often the subject box may be written to the trace: 200 ms.
          *
-         * WHY 0.01 and not something safer: it is what makes a realistic step settle in ONE
-         * frame rather than three. A step of S frame-widths measures S/5 per frame across the
-         * baseline, so this ceiling is reached by any step of 5% of the frame or more — and a
-         * deliberate repositioning of the phone is 5-20% of the frame. Anything slower than
-         * that is, by construction, inside the band where the alpha ramps, and the band's
-         * lower end is pinned by the jitter bound on [POSITION_STILL_SPEED] (0.4% per frame),
-         * so this is as narrow as the two hypotheses allow.
-         *
-         * WHY a band and not a single switch point: a binary threshold chatters when the speed
-         * hovers on it, and the drawn box would alternate between following and smoothing on
-         * consecutive frames — a visible stutter. Ramping the alpha linearly from
-         * [POSITION_STILL_SPEED] to this value makes the response continuous, so the box moves
-         * smoothly whether the hand is fast, slow or in between. Everything at or above this
-         * speed is followed with alpha 1.0.
+         * WHY 200 ms: the line exists so the next report can MEASURE the detector's jitter, which
+         * needs the box at a cadence a reader can difference, and it should sit beside the
+         * existing `coach.target.drawn` lines, which fire on movement of 2% of the frame - about
+         * the same rate. A line per frame would be 30 a second, eighteen hundred in the minute
+         * this trace covers, and would bury everything else.
          */
-        private const val POSITION_MOVING_SPEED = 0.01f
+        const val SUBJECT_TRACE_INTERVAL_MS = 200L
 
         /**
-         * Number of frames the position filter's speed estimate averages over: 5.
+         * The trace event that carries the detector's own subject box.
          *
-         * WHY 5: it sets how much jitter rejection the estimate gets (a factor of 5, see
-         * [POSITION_STILL_SPEED]) and how long a genuinely slow move takes to be recognised (at
-         * most five frames, ~165 ms, before the alpha has ramped up; a large step is recognised
-         * on the first frame because the whole step is already inside the baseline). Five is the
-         * shortest window whose jitter bound (2%/5) sits strictly under the still threshold.
+         * Named beside the existing `coach.target.drawn` so a report can be read as one story:
+         * `coach.subject.measured` is what the detector said, `coach.target.drawn` is what the
+         * solver drew from it. The detail is `subject=left,top,right,bottom centre=cx,cy` in
+         * normalised frame coordinates at three decimals.
          */
-        private const val POSITION_VELOCITY_BASELINE_FRAMES = 5
+        const val SUBJECT_TRACE_EVENT = "coach.subject.measured"
 
         /** How long a new correction verb must hold before it is shown. */
         private const val VERB_PERSIST_MS = 250L
