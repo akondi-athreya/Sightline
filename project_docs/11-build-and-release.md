@@ -50,7 +50,7 @@ also builds and publishes the release APK.
 
 ## Test suite
 
-87 test files across the modules. The coach module alone has 291 tests. Pure JVM tests are
+87 test files across the modules. The coach module alone has 297 @Test methods. Pure JVM tests are
 the bulk; a few are Robolectric (`MediaStoreWriter`, `CameraPermissionState`,
 `LibraryWiringTest`).
 
