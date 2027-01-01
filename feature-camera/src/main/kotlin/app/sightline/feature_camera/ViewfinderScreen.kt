@@ -10,6 +10,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -29,8 +33,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -284,6 +289,7 @@ internal fun CameraLayout(
     Box(Modifier.fillMaxSize()) {
         picture()
         BottomShade(Modifier.align(Alignment.BottomCenter))
+        TopShade(Modifier.align(Alignment.TopCenter))
         Box(Modifier.fillMaxSize().navigationBarsPadding()) {
             CueWords(
                 cue,
@@ -402,17 +408,36 @@ private fun CameraPicture(
 @Composable
 private fun BottomShade(modifier: Modifier) {
     Box(
-        modifier
-            .fillMaxWidth()
-            .fillMaxHeight(0.38f)
-            .background(
+        modifier.fillMaxSize().drawBehind {
+            // Measured from the bottom like the words are, so it reaches them on every screen.
+            fun up(dp: Int) = (1f - dp.dp.toPx() / size.height).coerceIn(0f, 1f)
+            val end = maxOf(PREVIEW_HEIGHT, up(125))
+            drawRect(
                 Brush.verticalGradient(
-                    0f to Color.Transparent,
-                    0.45f to Hand.Night.copy(alpha = 0.5f),
-                    (0.38f - (1f - PREVIEW_HEIGHT)) / 0.38f to Hand.Night,
-                    1f to Hand.Night,
+                    up(330) to Color.Transparent,
+                    up(225) to Hand.Night.copy(alpha = 0.55f),
+                    minOf(up(150), end) to Hand.Night.copy(alpha = 0.7f),
+                    end to Hand.Night,
                 ),
-            ),
+            )
+        },
+    )
+}
+
+/** The same at the top, softer: "More" and the clock would vanish on a white wall. */
+@Composable
+private fun TopShade(modifier: Modifier) {
+    val bar = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    Box(
+        modifier.fillMaxWidth().height(bar + 110.dp).drawBehind {
+            drawRect(
+                Brush.verticalGradient(
+                    0f to Hand.Night.copy(alpha = 0.62f),
+                    (bar + 44.dp).toPx() / size.height to Hand.Night.copy(alpha = 0.5f),
+                    1f to Color.Transparent,
+                ),
+            )
+        },
     )
 }
 

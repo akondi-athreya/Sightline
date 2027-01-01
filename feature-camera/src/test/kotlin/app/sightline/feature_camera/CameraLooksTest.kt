@@ -68,6 +68,23 @@ class CameraLooksTest {
     }
 
     @Test
+    fun `words are readable on a white wall`() {
+        val white = Bitmap.createBitmap(300, 400, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.WHITE) }
+        for ((name, qualifiers) in SCREENS + ("phone" to PHONE)) {
+            val shot = screen("white-$name", qualifiers) { Stage(remember { mutableStateOf(LoopState(cue = Cue.HOLD)) }, white) }
+            val dp = shot.width / qualifiers.substringAfter('w').substringBefore("dp").toFloat()
+            // Just left of "More", and just right of the top of the big word.
+            val spots = mapOf("more" to (shot.width - 84 * dp to 24 * dp), "word" to (shot.width - 30 * dp to shot.height - 205 * dp))
+            for ((what, at) in spots) {
+                val level = (shot.getPixel(at.first.toInt(), at.second.toInt()) and 255) / 255.0
+                val light = Math.pow((level + 0.055) / 1.055, 2.4)
+                val contrast = 1.05 / (light + 0.05)
+                assertTrue("$what on $name: $contrast", contrast >= 3.0)
+            }
+        }
+    }
+
+    @Test
     fun `every word fits on every screen`() {
         for ((name, qualifiers) in SCREENS) {
             for (cue in listOf(Cue.RIGHT, Cue.TRY_ELSEWHERE)) {
@@ -110,8 +127,8 @@ class CameraLooksTest {
     private fun Stage(state: LoopState) = Stage(remember { mutableStateOf(state) })
 
     @Composable
-    private fun Stage(loop: State<LoopState>) {
-        val photo = remember { picture() }
+    private fun Stage(loop: State<LoopState>, behind: Bitmap? = null) {
+        val photo = remember { behind ?: picture() }
         val state = loop.value
         CameraLayout(state.cue, null, "1x", true, {}, {}, {}, {}) {
             Box(Modifier.fillMaxWidth().fillMaxHeight(PREVIEW_HEIGHT)) {

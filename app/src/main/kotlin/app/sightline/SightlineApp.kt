@@ -10,6 +10,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
@@ -228,8 +229,10 @@ fun SightlineApp(
                 maxLines = 2,
                 modifier = Modifier
                     .align(Alignment.TopStart)
+                    .fillMaxWidth()
+                    .background(Hand.Night)
                     .statusBarsPadding()
-                    .padding(start = 24.dp, top = 12.dp, end = 96.dp)
+                    .padding(horizontal = 24.dp, vertical = 12.dp)
                     .semantics { liveRegion = LiveRegionMode.Polite },
             )
         }
