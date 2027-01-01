@@ -187,14 +187,12 @@ class WalkTest {
     private fun backToCamera() {
         for (i in 1..4) {
             // Seen twice: the camera also shows for a moment before a slow share sheet slides over it.
-            var screen = Walk.words()
-            Walk.waitUntil("a screen that stays", 60_000) {
-                val last = screen
+            if (Walk.sees("Take the photo now")) {
                 SystemClock.sleep(1_500)
-                screen = Walk.words()
-                screen.isNotEmpty() && screen == last
+                if (Walk.sees("Take the photo now")) return
             }
-            if (Walk.sees("Take the photo now")) return
+            Walk.waitUntil("any screen", 60_000) { Walk.words().isNotEmpty() }
+            val screen = Walk.words()
             Walk.back()
             Walk.waitUntil("an answer to Back", 60_000) { Walk.words().let { it.isNotEmpty() && it != screen } }
         }
