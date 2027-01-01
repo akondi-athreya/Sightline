@@ -183,17 +183,20 @@ class WalkTest {
         }
     }
 
+    /** A slow phone answers Back late, and a second press then leaves the app: press once, and wait for an answer. */
     private fun backToCamera() {
         for (i in 1..4) {
             // Seen twice: the camera also shows for a moment before a slow share sheet slides over it.
-            if (Walk.sees("Take the photo now")) {
+            var screen = Walk.words()
+            Walk.waitUntil("a screen that stays", 60_000) {
+                val last = screen
                 SystemClock.sleep(1_500)
-                if (Walk.sees("Take the photo now")) return
+                screen = Walk.words()
+                screen.isNotEmpty() && screen == last
             }
+            if (Walk.sees("Take the photo now")) return
             Walk.back()
-            // Not too eager: one press too many leaves the app.
-            val end = SystemClock.uptimeMillis() + 20_000
-            while (SystemClock.uptimeMillis() < end && !Walk.sees("Take the photo now")) SystemClock.sleep(300)
+            Walk.waitUntil("an answer to Back", 60_000) { Walk.words().let { it.isNotEmpty() && it != screen } }
         }
         Walk.waitFor("Take the photo now")
     }

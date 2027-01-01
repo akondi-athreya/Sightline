@@ -16,7 +16,7 @@ if [ "$sdk" -ge 29 ] && [ "$sdk" -lt 34 ]; then adb shell wm size 720x1600; adb 
 adb shell settings put global hide_error_dialogs 1
 # A phone that has just started is busy with itself.
 for i in $(seq 1 12); do
-  load=$(adb shell cat /proc/loadavg | cut -d. -f1); echo "load $load"; [ "${load:-0}" -lt 4 ] && break; sleep 10
+  load=$(adb shell dumpsys cpuinfo | grep -m1 '^Load' | sed 's/[^0-9]*\([0-9]*\).*/\1/'); echo "load $load"; [ "${load:-0}" -lt 4 ] && break; sleep 10
 done
 adb logcat -G 16M
 adb logcat -c
