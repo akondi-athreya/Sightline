@@ -1,0 +1,101 @@
+package app.sightline.coach.find
+
+import android.content.Context
+import app.sightline.coach.detect.DetectRect
+import app.sightline.coach.loop.SceneView
+import app.sightline.trace.Trace
+import org.tensorflow.lite.Interpreter
+import java.io.Closeable
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+
+/**
+ * The trained model that rates how good each box would look as a photo (frame-picking model,
+ * trained on GAICD; see project_docs). Works offline, on the caller's thread.
+ */
+class CropModel(private val context: Context) : CropRanker, Closeable {
+
+    private var interpreter: Interpreter? = null
+    private var broken = false
+    private val picture = floats(3 * SIDE * SIDE)
+    private val places = floats(BATCH * 4)
+    private val ratings = floats(BATCH)
+
+    override fun rate(scene: SceneView, boxes: List<DetectRect>): FloatArray? {
+        if (boxes.isEmpty()) return FloatArray(0)
+        val pixels = scene.colour(SIDE) ?: return null
+        val model = interpreter ?: create() ?: return null
+        CropModelInput.picture(pixels, picture.asFloatBuffer())
+        val out = FloatArray(boxes.size)
+        for (start in boxes.indices step BATCH) {
+            val places = places.asFloatBuffer()
+            for (i in 0 until BATCH) {
+                val box = boxes[minOf(start + i, boxes.lastIndex)]
+                places.put(box.left).put(box.top).put(box.right).put(box.bottom)
+            }
+            val inputs = arrayOfNulls<Any>(2)
+            inputs[pictureInput] = picture.also { it.rewind() }
+            inputs[1 - pictureInput] = this.places.also { it.rewind() }
+            ratings.rewind()
+            model.runForMultipleInputsOutputs(inputs, mapOf(0 to ratings))
+            val rated = ratings.also { it.rewind() }.asFloatBuffer()
+            for (i in start until minOf(start + BATCH, boxes.size)) out[i] = rated.get(i - start)
+        }
+        return out
+    }
+
+    /** Which input takes the picture; the converter doesn't promise an order. */
+    private var pictureInput = 0
+
+    private fun create(): Interpreter? {
+        if (broken) return null
+        try {
+            val model = context.assets.openFd(MODEL).use { asset ->
+                FileInputStream(asset.fileDescriptor).use {
+                    it.channel.map(FileChannel.MapMode.READ_ONLY, asset.startOffset, asset.declaredLength)
+                }
+            }
+            val made = Interpreter(model, Interpreter.Options().setNumThreads(THREADS))
+            pictureInput = if (made.getInputTensor(0).shape().size == 4) 0 else 1
+            interpreter = made
+            return made
+        } catch (failure: RuntimeException) {
+            Trace.error(Trace.AREA_COACH, "ranker.unavailable", failure)
+        } catch (failure: java.io.IOException) {
+            Trace.error(Trace.AREA_COACH, "ranker.unavailable", failure)
+        } catch (failure: LinkageError) {
+            Trace.error(Trace.AREA_COACH, "ranker.unavailable", failure)
+        }
+        broken = true
+        return null
+    }
+
+    override fun close() {
+        interpreter?.close()
+        interpreter = null
+    }
+
+    private fun floats(count: Int): ByteBuffer = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder())
+
+    companion object {
+        const val MODEL = "crop_ranker.tflite"
+        const val SIDE = 256
+        const val BATCH = 64
+        private const val THREADS = 4
+    }
+}
+
+/** The picture the way the model was trained on it: red, green and blue planes, normalised. */
+internal object CropModelInput {
+    private val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
+    private val SPREAD = floatArrayOf(0.229f, 0.224f, 0.225f)
+
+    fun picture(pixels: IntArray, out: java.nio.FloatBuffer) {
+        for (channel in 0..2) {
+            val shift = 16 - 8 * channel
+            for (pixel in pixels) out.put(((pixel shr shift and 0xFF) / 255f - MEAN[channel]) / SPREAD[channel])
+        }
+    }
+}

@@ -7,6 +7,8 @@ android {
     namespace = "app.sightline.coach"
     compileSdk = 36
     defaultConfig { minSdk = 28 }
+    // The model is read straight from the APK, which only works when it is stored unpacked.
+    androidResources { noCompress += "tflite" }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -37,6 +39,7 @@ dependencies {
     //
     // No ML Kit fallback detector is declared here. The detector set is MediaPipe only.
     implementation(libs.mediapipe.tasks.vision)
+    implementation(libs.litert)
 }
 
 kotlin {

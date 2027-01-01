@@ -1,0 +1,103 @@
+package app.sightline.coach.loop
+
+import app.sightline.coach.detect.DetectRect
+import app.sightline.coach.scene.GrayImage
+import app.sightline.coach.scene.ScenePicture
+import app.sightline.coach.scene.SceneShift
+
+/** The photo shapes the app offers, as width / height of an upright photo. */
+enum class FrameShape(val label: String, val ratio: Float) {
+    THREE_FOUR("3:4", 3f / 4f),
+    FOUR_FIVE("4:5", 4f / 5f),
+    SQUARE("1:1", 1f),
+    NINE_SIXTEEN("9:16", 9f / 16f),
+}
+
+/** What a [FrameFinder] may look at. Everything is upright and unmirrored. */
+interface SceneView {
+    val gray: GrayImage
+
+    /** A person in the picture, if one was seen. */
+    val subject: DetectRect?
+
+    /** The whole picture in colour, squeezed to [size] x [size], packed 0xRRGGBB; null without colour. */
+    fun colour(size: Int): IntArray? = null
+}
+
+/**
+ * @property visible the part of the picture that is on screen.
+ * @property shape the shape the user asked for, or null to let the finder choose.
+ */
+data class FindRequest(val visible: DetectRect, val shape: FrameShape?)
+
+/** Chooses the part of a scene that makes the best photo, or null when nothing is good enough. */
+fun interface FrameFinder {
+    fun find(scene: SceneView, request: FindRequest): DetectRect?
+}
+
+/** One camera frame for the loop. */
+class LoopFrame(
+    val picture: ScenePicture,
+    val timeMs: Long,
+    /** The lens zoom the camera reports. */
+    val zoom: Float,
+    val scene: SceneView,
+    /** How far the picture should have moved since the last frame by the motion sensor, if known. */
+    val sensed: SceneShift? = null,
+)
+
+enum class LoopPhase {
+    /** Waiting for the phone to be held still, then looking for a photo. */
+    SEARCHING,
+
+    /** A box is on screen and the user is bringing it to the middle. */
+    GUIDING,
+
+    /** The box is in the middle: the lens zooms in and the picture settles. */
+    LOCKED,
+
+    /** The shutter was pressed and the photo is being saved. */
+    CAPTURING,
+
+    /** Done with this scene; waiting for the phone to point somewhere new. */
+    RESTING,
+}
+
+/** The one word on screen. Directions are as the user sees them, also on the mirrored selfie view. */
+enum class Cue { NONE, LEFT, RIGHT, UP, DOWN, NEARLY, HOLD, GOT_IT, TRY_ELSEWHERE, TOO_DARK, TRY_AGAIN }
+
+/**
+ * @property box the chosen photo in the upright picture of the latest frame. It may hang over the edge.
+ * @property boxId changes each time a new box is found, so the drawing animation runs once per box.
+ */
+data class LoopState(
+    val phase: LoopPhase = LoopPhase.SEARCHING,
+    val box: DetectRect? = null,
+    val cue: Cue = Cue.NONE,
+    val boxId: Int = 0,
+)
+
+sealed interface LoopEffect {
+    data class SetZoom(val ratio: Float) : LoopEffect
+
+    /**
+     * Take exactly one photo and save the part inside [box].
+     *
+     * @property seen the picture [box] was measured on, so the photo can be lined up with it exactly.
+     */
+    class Capture(val box: DetectRect, val seen: GrayImage) : LoopEffect
+}
+
+/**
+ * @property maxSharpZoom past this the sensor has no more real detail (docs/ZOOM_LIMITS.md).
+ * @property mirrored true for the selfie camera, whose preview is a mirror.
+ */
+data class LoopConfig(
+    val visible: DetectRect = DetectRect.FULL,
+    val mirrored: Boolean = false,
+    val minZoom: Float = 1f,
+    val maxZoom: Float = 1f,
+    val maxSharpZoom: Float = Float.POSITIVE_INFINITY,
+    val shape: FrameShape? = null,
+    val autoScan: Boolean = true,
+)

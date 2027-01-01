@@ -64,6 +64,8 @@ val hasReleaseSigning = releaseSigningInputs != null
 
 android {
     namespace = "app.sightline"
+    // CropModel maps its model straight from the APK, which only works when it is stored unpacked.
+    androidResources { noCompress += "tflite" }
     compileSdk = 36
 
     defaultConfig {

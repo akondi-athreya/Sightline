@@ -26,6 +26,8 @@ robolectric = "4.18.1"
 androidxTestCore = "1.6.1"
 androidxTestRunner = "1.6.2"
 mediapipe = "1.5.0"
+# The 1.4 line: the plain Interpreter, CPU only, half the size of 2.x. 16 KB page aligned.
+litert = "1.4.2"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -51,6 +53,8 @@ camera-view = { group = "androidx.camera", name = "camera-view", version.ref = "
 # Single source of truth for the MediaPipe version, because it dictates the app's minSdk: the
 # tasks-core AAR declares minSdkVersion 28 and the manifest merge fails below that.
 mediapipe-tasks-vision = { group = "com.google.mediapipe", name = "tasks-vision", version.ref = "mediapipe" }
+
+litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
 
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 
