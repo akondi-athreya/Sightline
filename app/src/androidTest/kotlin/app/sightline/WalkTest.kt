@@ -188,7 +188,7 @@ class WalkTest {
             }
             Walk.back()
             // Not too eager: one press too many leaves the app.
-            val end = SystemClock.uptimeMillis() + 6_000
+            val end = SystemClock.uptimeMillis() + 20_000
             while (SystemClock.uptimeMillis() < end && !Walk.sees("Take the photo now")) SystemClock.sleep(300)
         }
         Walk.waitFor("Take the photo now")

@@ -11,7 +11,8 @@ adb install -r -t app/build/outputs/apk/debug/app-debug.apk || exit 1
 adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk || exit 1
 # A computer that draws the screen in software is not a phone: fewer pixels for the slower ones, and
 # no "isn't responding" boxes about the system itself. A frozen Sightline is still looked for below.
-if [ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" -lt 34 ]; then adb shell wm size 720x1600; adb shell wm density 320; fi
+sdk=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
+if [ "$sdk" -ge 29 ] && [ "$sdk" -lt 34 ]; then adb shell wm size 720x1600; adb shell wm density 320; fi
 adb shell settings put global hide_error_dialogs 1
 # A phone that has just started is busy with itself.
 for i in $(seq 1 12); do
