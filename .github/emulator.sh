@@ -9,6 +9,10 @@ mkdir -p "$OUT"
 
 adb install -r -t app/build/outputs/apk/debug/app-debug.apk || exit 1
 adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk || exit 1
+# A computer that draws the screen in software is not a phone: fewer pixels for the slower ones, and
+# no "isn't responding" boxes about the system itself. A frozen Sightline is still looked for below.
+if [ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" -lt 34 ]; then adb shell wm size 720x1600; adb shell wm density 320; fi
+adb shell settings put global hide_error_dialogs 1
 adb logcat -G 16M
 adb logcat -c
 for test in WalkTest SidewaysTest SelfTestInstrumentedTest; do
@@ -34,7 +38,7 @@ timeout 60 adb logcat -d -v threadtime > "$OUT/logcat.txt"
 timeout 60 adb logcat -c
 
 # Random taps and swipes: nothing may crash or freeze.
-timeout 400 adb shell monkey -p "$APP" -s 7 --throttle 120 --pct-syskeys 0 --pct-rotation 0 -v 2000 > "$OUT/monkey.txt" 2>&1
+timeout 600 adb shell monkey -p "$APP" -s 7 --throttle 120 --pct-syskeys 0 --pct-rotation 0 -v 2000 > "$OUT/monkey.txt" 2>&1
 echo "== random taps"; grep -E "CRASH|ANR|NOT RESPONDING|Short Msg|Long Msg|Events injected|finished|aborted|^// +at " "$OUT/monkey.txt" | head -40
 
 timeout 60 adb logcat -d -v threadtime > "$OUT/logcat-taps.txt"
@@ -55,6 +59,7 @@ echo "== camera log"; grep -E " (CXCP|CameraX|ImageCapture|CaptureSession|Camera
 echo "== frames"; head -40 "$OUT/gfxinfo.txt"
 
 if ! grep -q "Monkey finished" "$OUT/monkey.txt"; then echo "RANDOM TAPS FAILED" >> "$OUT/instrument.txt"; fi
+if grep -q "ANR in app.sightline" "$OUT/logcat.txt" "$OUT/logcat-taps.txt"; then echo "RANDOM TAPS FAILED: Sightline froze" >> "$OUT/instrument.txt"; fi
 if grep -q 'RANDOM TAPS FAILED\|FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || [ "$(grep -c 'OK (' "$OUT/instrument.txt")" -ne 3 ]; then
   echo "EMULATOR CHECK FAILED"
   exit 1

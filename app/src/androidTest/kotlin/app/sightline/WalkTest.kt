@@ -181,9 +181,13 @@ class WalkTest {
 
     private fun backToCamera() {
         for (i in 1..4) {
-            if (Walk.sees("Take the photo now")) return
+            // Seen twice: the camera also shows for a moment before a slow share sheet slides over it.
+            if (Walk.sees("Take the photo now")) {
+                SystemClock.sleep(1_500)
+                if (Walk.sees("Take the photo now")) return
+            }
             Walk.back()
-            SystemClock.sleep(1_000)
+            SystemClock.sleep(1_500)
         }
         Walk.waitFor("Take the photo now")
     }

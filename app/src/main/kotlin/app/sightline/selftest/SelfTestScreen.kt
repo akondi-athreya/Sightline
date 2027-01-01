@@ -64,7 +64,7 @@ private const val ENTRY_LABEL = "Self-test"
 private const val SESSION_ENTRY_LABEL = "Send report"
 
 /**
- * What the user is told after tapping "Save session report".
+ * What the user is told after tapping "Send report".
  *
  * Phrased as an instruction, not a status: the point of the button is that the file leaves the
  * phone, and a user who is told "report written" will not necessarily send it.
@@ -163,7 +163,7 @@ fun SelfTestScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Button(onClick = startRun, enabled = !running) {
-                Text(if (running) "Running..." else "Run self-test")
+                Text(if (running) "Running..." else "Run")
             }
             Spacer(Modifier.width(12.dp))
             // The one-tap export. Deliberately next to the run button and not behind a menu: the
@@ -187,7 +187,7 @@ fun SelfTestScreen(
                 },
                 enabled = !sharing,
             ) {
-                Text(if (sharing) "Preparing..." else "Save session report")
+                Text(if (sharing) "Preparing..." else "Send report")
             }
             Spacer(Modifier.width(12.dp))
             TextButton(onClick = onClose) {
@@ -203,7 +203,7 @@ fun SelfTestScreen(
         )
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "Save session report sends what the app did since it was opened, with the " +
+            text = "Send report sends what the app did since it was opened, with the " +
                 "phone's details and the last self-test if one has run. Nothing else is included.",
             style = MaterialTheme.typography.bodySmall,
         )

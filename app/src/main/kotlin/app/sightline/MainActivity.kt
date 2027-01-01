@@ -8,6 +8,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -221,7 +222,9 @@ private fun SightlineRoot() {
     val scope = rememberCoroutineScope()
     if (BuildConfig.DEBUG && selfTestOpen) {
         BackHandler { selfTestOpen = false }
-        SelfTestScreen(onClose = { selfTestOpen = false }, modifier = Modifier.systemBarsPadding())
+        androidx.compose.material3.Surface(Modifier.fillMaxSize()) {
+            SelfTestScreen(onClose = { selfTestOpen = false }, modifier = Modifier.systemBarsPadding())
+        }
         return
     }
     SightlineApp(testItems = { driver ->
