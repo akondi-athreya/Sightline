@@ -74,7 +74,7 @@ enum class LoopPhase {
 }
 
 /** The one word on screen. Directions are as the user sees them, also on the mirrored selfie view. */
-enum class Cue { NONE, LEFT, RIGHT, UP, DOWN, NEARLY, HOLD, GOT_IT, TRY_ELSEWHERE, TOO_DARK, TRY_AGAIN, TOO_HOT }
+enum class Cue { NONE, LEFT, RIGHT, UP, DOWN, NEARLY, HOLD, GOT_IT, TRY_ELSEWHERE, TOO_DARK, TRY_AGAIN, TOO_HOT, MOVE_ON }
 
 /**
  * @property box the chosen photo in the upright picture of the latest frame. It may hang over the edge.

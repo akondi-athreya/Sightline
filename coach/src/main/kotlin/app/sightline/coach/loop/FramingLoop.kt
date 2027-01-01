@@ -424,6 +424,12 @@ class FramingLoop(
             restZoomAt = null
             finished?.let { tracker.begin(it, frame.zoom, anywhere = true) }
         }
+        // Someone who keeps pointing at the photo they just got may think the app has stopped.
+        if (rest == Rest.SHOT) {
+            val waited = now - phaseSince
+            val cue = if (waited in MOVE_ON_FROM_MS..MOVE_ON_UNTIL_MS) Cue.MOVE_ON else Cue.NONE
+            if (cue != state.cue) state = state.copy(cue = cue)
+        }
         if (rest == Rest.NOTHING && now - phaseSince > NOTHING_MS) {
             // The place is the same but the scene may not be. Keep the words up while looking.
             val cue = state.cue
@@ -500,6 +506,8 @@ class FramingLoop(
         private const val SHOW_RESULT_MS = 1_400L
         private const val ZOOM_BACK_MS = 600L
         private const val NOTHING_MS = 4_000L
+        private const val MOVE_ON_FROM_MS = 4_000L
+        private const val MOVE_ON_UNTIL_MS = 10_000L
         private const val NEW_SCENE_AT = 0.3f
         private const val SAME_LOOK_WITHIN = 0.2f
         private const val OTHER_ANGLE_AT = 0.15f

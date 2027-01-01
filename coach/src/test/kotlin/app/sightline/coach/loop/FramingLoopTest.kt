@@ -59,6 +59,19 @@ class FramingLoopTest {
     }
 
     @Test
+    fun `someone who stays at the photo they got is asked to move on, for a while`() {
+        val hands = FakeHands(4)
+        while (hands.saved == 0) hands.play(0.1f)
+        hands.play(3f)
+        assertEquals(Cue.NONE, hands.loop.state.cue)
+        hands.play(3f)
+        assertEquals(Cue.MOVE_ON, hands.loop.state.cue)
+        hands.play(6f)
+        assertEquals(Cue.NONE, hands.loop.state.cue)
+        assertEquals(1, hands.saved)
+    }
+
+    @Test
     fun `it never zooms past what the sensor can show sharply`() {
         val hands = FakeHands(5, maxSharpZoom = 1.2f).play(8f)
         assertEquals(1.2f, hands.zooms.max(), 1e-4f)
