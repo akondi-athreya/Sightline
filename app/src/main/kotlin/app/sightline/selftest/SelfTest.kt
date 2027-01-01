@@ -452,8 +452,9 @@ class SelfTest(
             val started = SystemClock.elapsedRealtime()
             model.rate(TestPicture, TestPicture.BOXES)
             val took = SystemClock.elapsedRealtime() - started
-            val off = first.indices.maxOf { abs(first[it] - TestPicture.RATINGS[it]) }
-            val said = first.joinToString { String.format(Locale.ROOT, "%.3f", it) }
+            val ratings = (first.framing + first.worth).toList()
+            val off = ratings.indices.maxOf { abs(ratings[it] - TestPicture.RATINGS[it]) }
+            val said = ratings.joinToString { String.format(Locale.ROOT, "%.3f", it) }
             return if (off < 0.02f) {
                 CheckOutcome.pass("same ratings as in training ($said), $took ms")
             } else {
@@ -481,11 +482,10 @@ class SelfTest(
         val gray = GrayImage.fromLuma(frame.luma, frame.width, frame.height, frame.rotationDegrees)
             ?: return CheckOutcome.fail("the camera picture could not be read")
         if (frame.colour(CropModel.SIDE) == null) {
-            return CheckOutcome.fail("the camera picture came without colour, which both models need")
+            return CheckOutcome.fail("the camera picture came without colour, which the models need")
         }
         val people = PersonFinder(appContext)
         val model = CropModel(appContext)
-        val judge = app.sightline.coach.find.SceneModel(appContext)
         try {
             val scene = object : SceneView {
                 override val gray = gray
@@ -499,14 +499,14 @@ class SelfTest(
             val started = SystemClock.elapsedRealtime()
             val box = finder.find(scene, request)
             val took = SystemClock.elapsedRealtime() - started
-            val rating = judge.rate(scene) ?: return CheckOutcome.fail("the scene model could not be opened or run")
-            return CheckOutcome.pass("looked in $took ms, person=$person, box=${box ?: "nothing good here"}, scene=$rating")
+            val worth = model.rate(scene, listOf(DetectRect(0f, 0f, 1f, 1f)))?.worth?.first()
+                ?: return CheckOutcome.fail("the photo model could not be opened or run")
+            return CheckOutcome.pass("looked in $took ms, person=$person, box=${box ?: "nothing good here"}, worth=$worth")
         } catch (failure: RuntimeException) {
             return CheckOutcome.fail("looking failed: " + failure.javaClass.name + ": " + failure.message)
         } finally {
             people.close()
             model.close()
-            judge.close()
         }
     }
 
@@ -975,7 +975,7 @@ private fun runOnMainBlocking(block: () -> Unit) {
     latch.await(5, TimeUnit.SECONDS)
 }
 
-/** A made-up picture and how the trained model rates three boxes of it on a computer. */
+/** A made-up picture and how the trained model rates three boxes of it on a computer: framing, then worth. */
 private object TestPicture : SceneView {
     override val gray = GrayImage(64, 64, FloatArray(64 * 64))
     override val subject: DetectRect? = null
@@ -992,5 +992,5 @@ private object TestPicture : SceneView {
         DetectRect(0.1f, 0.1f, 0.7f, 0.7f),
         DetectRect(0.3f, 0.4f, 0.9f, 1f),
     )
-    val RATINGS = floatArrayOf(0.6716f, -0.3853f, -1.3515f)
+    val RATINGS = floatArrayOf(0.4749f, -0.6170f, -1.4684f, -0.1529f, -0.4518f, -1.1839f)
 }

@@ -20,7 +20,7 @@ import org.junit.Test
  *
  * Runs only when RATED_PHOTOS names a folder with the data set's `annotations` and `small`, its
  * photos as raw 256 x 256 RGB named photo_WIDTHxHEIGHT.rgb, and RATED_MODEL a command that runs the
- * model: it reads count, picture and boxes, and answers one rating per box, all big-endian floats.
+ * model: it reads count, picture and boxes, and answers two per box, framing and worth, all big-endian floats.
  */
 class RatedPhotosTest {
     private class Rated(val box: DetectRect, val score: Float)
@@ -40,7 +40,8 @@ class RatedPhotosTest {
                 for (value in picture.array()) send.writeFloat(value)
                 for (b in places) for (v in listOf(b.left, b.top, b.right, b.bottom)) send.writeFloat(v)
                 send.flush()
-                FloatArray(places.size) { answer.readFloat() }
+                val both = Array(places.size) { floatArrayOf(answer.readFloat(), answer.readFloat()) }
+                Ratings(FloatArray(places.size) { both[it][0] }, FloatArray(places.size) { both[it][1] })
             }
         }
         val whole = DetectRect(0f, 0f, 1f, 1f)
@@ -67,7 +68,7 @@ class RatedPhotosTest {
             val found = SceneFrameFinder(ranker).find(scene, request)
             val ratings = ranker.rate(scene, boxes)!!
             if (found == null) refused++
-            val chosen = found ?: boxes[boxes.indices.maxByOrNull { ratings[it] }!!]
+            val chosen = found ?: boxes[boxes.indices.maxByOrNull { ratings.framing[it] }!!]
             val biggest = boxes.maxOf { it.width * it.height }.let { area ->
                 boxes.filter { it.width * it.height > area * 0.98f }.minByOrNull { kotlin.math.hypot(it.cx - 0.5f, it.cy - 0.5f) }!!
             }

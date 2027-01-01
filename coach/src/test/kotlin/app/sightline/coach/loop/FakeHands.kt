@@ -41,6 +41,9 @@ class FakeHands(
     /** False for a person who ignores the words. */
     var follows = true
     var looks = 0
+
+    /** What the last look was told to stay away from. */
+    var avoided: List<DetectRect> = emptyList()
     var places = listOf(-0.12f to 0.10f, 0.12f to -0.08f, 0f to 0.12f, 0.1f to 0.05f)
     private var answer: (Int) -> DetectRect? = { n ->
         val (dx, dy) = places[(seed + n) % places.size]
@@ -56,7 +59,10 @@ class FakeHands(
             maxZoom = maxZoom,
             maxSharpZoom = maxSharpZoom,
         ),
-    ) { _, _ -> answer(looks++) }
+    ) { _, request ->
+        avoided = request.avoid
+        answer(looks++)
+    }
 
     val tries = ArrayList<LoopEffect.Capture>()
     var saved = 0

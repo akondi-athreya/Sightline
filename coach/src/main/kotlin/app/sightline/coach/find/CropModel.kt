@@ -12,8 +12,9 @@ import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 
 /**
- * The trained model that rates how good each box would look as a photo (frame-picking model,
- * trained on GAICD; see project_docs). Works offline, on the caller's thread.
+ * The trained model that looks at a picture once and says two things about each box: how well it is
+ * framed, and whether it is worth a photo at all (see project_docs/04). Works offline, on the
+ * caller's thread.
  */
 class CropModel(private val context: Context) : CropRanker, Closeable {
 
@@ -21,18 +22,18 @@ class CropModel(private val context: Context) : CropRanker, Closeable {
     private var broken = false
     private val picture = floats(3 * SIDE * SIDE)
     private val places = floats(BATCH * 4)
-    private val ratings = floats(BATCH)
+    private val ratings = floats(BATCH * 2)
 
-    override fun rate(scene: SceneView, boxes: List<DetectRect>): FloatArray? {
-        if (boxes.isEmpty()) return FloatArray(0)
+    override fun rate(scene: SceneView, boxes: List<DetectRect>): Ratings? {
+        if (boxes.isEmpty()) return Ratings(FloatArray(0), FloatArray(0))
         val pixels = scene.colour(SIDE) ?: return null
         val model = interpreter ?: create() ?: return null
         return CropModelInput.bothWays(pixels, boxes) { fill, places -> run(model, fill, places) }
     }
 
-    private fun run(model: Interpreter, fill: (java.nio.FloatBuffer) -> Unit, boxes: List<DetectRect>): FloatArray {
+    private fun run(model: Interpreter, fill: (java.nio.FloatBuffer) -> Unit, boxes: List<DetectRect>): Ratings {
         fill(picture.asFloatBuffer())
-        val out = FloatArray(boxes.size)
+        val out = Ratings(FloatArray(boxes.size), FloatArray(boxes.size))
         for (start in boxes.indices step BATCH) {
             val places = places.asFloatBuffer()
             for (i in 0 until BATCH) {
@@ -45,7 +46,10 @@ class CropModel(private val context: Context) : CropRanker, Closeable {
             ratings.rewind()
             model.runForMultipleInputsOutputs(inputs, mapOf(0 to ratings))
             val rated = ratings.also { it.rewind() }.asFloatBuffer()
-            for (i in start until minOf(start + BATCH, boxes.size)) out[i] = rated.get(i - start)
+            for (i in start until minOf(start + BATCH, boxes.size)) {
+                out.framing[i] = rated.get(2 * (i - start))
+                out.worth[i] = rated.get(2 * (i - start) + 1)
+            }
         }
         return out
     }
@@ -84,9 +88,10 @@ class CropModel(private val context: Context) : CropRanker, Closeable {
     private fun floats(count: Int): ByteBuffer = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder())
 
     companion object {
-        const val MODEL = "crop_ranker.tflite"
+        const val MODEL = "frame_picker.tflite"
         const val SIDE = 256
-        const val BATCH = 64
+        /** As many boxes as [FrameCandidates] ever makes, so one look at the picture is enough. */
+        const val BATCH = 400
         private const val THREADS = 4
     }
 }
@@ -114,10 +119,13 @@ internal object CropModelInput {
     fun bothWays(
         pixels: IntArray,
         boxes: List<DetectRect>,
-        rate: (fill: (java.nio.FloatBuffer) -> Unit, boxes: List<DetectRect>) -> FloatArray,
-    ): FloatArray {
+        rate: (fill: (java.nio.FloatBuffer) -> Unit, boxes: List<DetectRect>) -> Ratings,
+    ): Ratings {
         val straight = rate({ picture(pixels, false, it) }, boxes)
         val mirrored = rate({ picture(pixels, true, it) }, boxes.map { DetectRect(1f - it.right, it.top, 1f - it.left, it.bottom) })
-        return FloatArray(boxes.size) { (straight[it] + mirrored[it]) / 2f }
+        return Ratings(
+            FloatArray(boxes.size) { (straight.framing[it] + mirrored.framing[it]) / 2f },
+            FloatArray(boxes.size) { (straight.worth[it] + mirrored.worth[it]) / 2f },
+        )
     }
 }
