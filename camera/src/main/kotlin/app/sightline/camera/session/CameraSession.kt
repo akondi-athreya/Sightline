@@ -334,7 +334,8 @@ class CameraSession(
             return zoomState.minZoomRatio..zoomState.maxZoomRatio
         }
 
-    private val lifecycleOwner = PatientLifecycle(host)
+    /** Made on first use, which is on the main thread; a session may be built on any thread. */
+    private val lifecycleOwner by lazy(LazyThreadSafetyMode.NONE) { PatientLifecycle(host) }
 
     private val lifecycleObserver: DefaultLifecycleObserver = object : DefaultLifecycleObserver {
         override fun onDestroy(owner: LifecycleOwner) {

@@ -38,7 +38,7 @@ echo "== self-test"; cat "$OUT"/files/selftest/* 2>/dev/null | cut -c1-600 | hea
 echo "== walk"; grep "SightlineWalk" "$OUT/logcat.txt" | cut -c1-300
 echo "== events"; grep -v "analysis.frame" "$OUT/files/walk/events.txt" 2>/dev/null | cut -c1-300 | tail -250
 echo "== app log"; grep -E "AndroidRuntime|SightlineLib|SightlineSelf|FATAL|ANR in app.sightline" "$OUT/logcat.txt" | cut -c1-400 | tail -80
-echo "== camera log"; grep -E " (CXCP|CameraX|ImageCapture|CaptureSession|Camera3-|EmulatedCamera|CameraService|TakePicture)[^ ]* *:| [EW] [^ ]*[Cc]amera" "$OUT/logcat.txt" | cut -c1-330 | grep -v "^.*SightlineCapture.*	at" | head -260
+echo "== camera log"; grep -E " (CXCP|CameraX|ImageCapture|CaptureSession|Camera3-|EmulatedCamera|CameraService|TakePicture)[^ ]* *:| [EW] [^ ]*[Cc]amera" "$OUT/logcat.txt" | cut -c1-330 | grep -v "^.*SightlineCapture.*	at" | grep -v "UseCaseCameraState\|RequestControlImpl\|UseCase \|resolveSpecs" | tail -200
 echo "== frames"; head -40 "$OUT/gfxinfo.txt"
 
 if grep -q 'FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || [ "$(grep -c 'OK (' "$OUT/instrument.txt")" -ne 2 ]; then

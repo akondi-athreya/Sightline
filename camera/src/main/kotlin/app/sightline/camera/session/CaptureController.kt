@@ -449,6 +449,9 @@ class CaptureController(
             fun deliver(outcome: SaveOutcome) {
                 if (continuation.isActive) {
                     continuation.resume(outcome)
+                } else if (outcome.error != null && outputFile.length() == 0L) {
+                    // Nobody waits any more and nothing was written.
+                    outputFile.delete()
                 } else {
                     // The continuation is no longer active, so nobody will read this outcome. The
                     // file is KEPT: CameraX has just written a complete JPEG, and deleting it here
