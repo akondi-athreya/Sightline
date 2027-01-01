@@ -62,6 +62,10 @@ internal object Walk {
         }
     }
 
+    fun shell(command: String) {
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command)).use { it.readBytes() }
+    }
+
     fun back() {
         automation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
         SystemClock.sleep(700)

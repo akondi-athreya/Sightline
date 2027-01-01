@@ -125,7 +125,6 @@ private fun Camera(
             scaleType = PreviewView.ScaleType.FILL_CENTER
             // Drawn with the rest of the screen, so the grey can be painted over it.
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            keepScreenOn = true
         }
     }
     val session = remember(preview, owner) { CameraSession(context, owner, preview) }
@@ -193,6 +192,8 @@ private fun Camera(
     }
 
     val loop = driver.state.collectAsState()
+    val forgotten by driver.forgotten.collectAsState()
+    LaunchedEffect(forgotten) { preview.keepScreenOn = !forgotten }
     val ratio by session.zoomRatio.collectAsState()
 
     fun zoomTo(to: Float) {

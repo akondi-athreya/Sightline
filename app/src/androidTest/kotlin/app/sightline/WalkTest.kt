@@ -50,6 +50,15 @@ class WalkTest {
             SystemClock.sleep(1_500)
             Walk.picture("06-grid")
 
+            // A hot phone stops looking for photos until it has cooled down.
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                Walk.shell("cmd thermalservice override-status 3")
+                Walk.waitFor("Cooling down")
+                Walk.picture("06-hot")
+                Walk.shell("cmd thermalservice reset")
+                Walk.waitUntil("the words to go", 10_000) { !Walk.sees("Cooling down") }
+            }
+
             // Out of the app right after the shutter, and back: no photo lost, and the camera returns.
             val leaving = photos()
             Walk.press("Take the photo now", thenWait = 0)

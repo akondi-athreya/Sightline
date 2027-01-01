@@ -12,6 +12,7 @@ import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.detect.PersonFinder
 import app.sightline.coach.find.CropModel
 import app.sightline.coach.find.SceneFrameFinder
+import app.sightline.coach.loop.Cue
 import app.sightline.coach.loop.FrameShape
 import app.sightline.coach.loop.FramingLoop
 import app.sightline.coach.loop.LoopConfig
@@ -44,12 +45,19 @@ class LoopDriver(
     private val main = Handler(Looper.getMainLooper())
     private val asks = ConcurrentLinkedQueue<(FramingLoop) -> List<LoopEffect>>()
     private val motion = MotionSensor(context)
+    private val strain = PhoneStrain(context)
+    private val pacing = Pacing()
     private val people = PersonFinder(context)
     private val model = CropModel(context)
     private val loop = FramingLoop(LoopConfig(), SceneFrameFinder(model))
 
     private val mutableState = MutableStateFlow(LoopState())
     val state: StateFlow<LoopState> = mutableState.asStateFlow()
+
+    private val mutableForgotten = MutableStateFlow(false)
+
+    /** True when nobody has used the camera for minutes, so the screen need not be kept on. */
+    val forgotten: StateFlow<Boolean> = mutableForgotten.asStateFlow()
 
     /** Shape of the area the preview fills, width / height. */
     @Volatile
@@ -72,15 +80,19 @@ class LoopDriver(
     private var config: LoopConfig? = null
     private var lastTimeMs = 0L
     private var wasActive = true
+    private var paused = false
 
     fun start() {
         motion.start()
+        strain.start()
         session.setAnalyzer(::onFrame)
     }
 
     fun stop() {
         session.setAnalyzer(null)
         motion.stop()
+        strain.stop()
+        mutableForgotten.value = false
         asks.add { it.reset(); emptyList() }
         mutableState.value = LoopState(boxId = mutableState.value.boxId)
     }
@@ -122,7 +134,11 @@ class LoopDriver(
 
     private fun onFrame(frame: AnalysisFrame): Unit = synchronized(frameLock) {
         if (closed) return
-        while (true) carryOut((asks.poll() ?: break)(loop))
+        while (true) {
+            val ask = asks.poll() ?: break
+            pacing.busy(frame.timestampMs)
+            carryOut(ask(loop))
+        }
         if (!active) {
             if (wasActive) {
                 loop.reset()
@@ -132,6 +148,20 @@ class LoopDriver(
             return
         }
         wasActive = true
+
+        val todo = pacing.next(frame.timestampMs, loop.state.phase, loop.state.boxId, strain.now)
+        mutableForgotten.value = pacing.isForgotten(frame.timestampMs)
+        if (todo == Pacing.Do.SKIP) return
+        if (todo == Pacing.Do.PAUSE) {
+            if (!paused) {
+                Trace.warn(Trace.AREA_COACH, "loop.paused", "the phone is hot")
+                loop.reset()
+            }
+            paused = true
+            mutableState.value = loop.state.copy(cue = Cue.TOO_HOT)
+            return
+        }
+        paused = false
 
         val gray = GrayImage.fromLuma(frame.luma, frame.width, frame.height, frame.rotationDegrees) ?: return
         val front = isFront()

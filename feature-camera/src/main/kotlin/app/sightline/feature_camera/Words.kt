@@ -29,6 +29,7 @@ internal fun Cue.words(): String = when (this) {
     Cue.TRY_ELSEWHERE -> "Try another spot"
     Cue.TOO_DARK -> "Too dark here"
     Cue.TRY_AGAIN -> "Oops, try again"
+    Cue.TOO_HOT -> "Cooling down"
 }
 
 /** Clockwise degrees from pointing right, or null for words that aren't a direction. */
