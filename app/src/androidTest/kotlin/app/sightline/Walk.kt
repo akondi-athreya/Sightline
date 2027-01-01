@@ -119,6 +119,9 @@ internal object Walk {
             out.add(node)
             for (i in 0 until node.childCount) add(node.getChild(i))
         }
+        // Android hands out remembered screens, and a missed event leaves an old one there for good. Setting
+        // the service info again makes it forget them, on every version.
+        automation.serviceInfo = automation.serviceInfo
         add(automation.rootInActiveWindow)
         return out
     }

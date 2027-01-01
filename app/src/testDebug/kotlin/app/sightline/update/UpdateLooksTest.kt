@@ -26,13 +26,13 @@ class UpdateLooksTest {
             300, "0.9.12", URL("https://github.com/x.apk"), 58_167_063, "0".repeat(64),
             listOf("Flip is on the camera screen, next to More.", "The wide lens works, also on phones that offer it as a camera of its own: tap the zoom."),
         )
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        val view = activity.findViewById<View>(android.R.id.content)
         val steps = listOf(
             Updates.Step.Offer, Updates.Step.NeedsPermission, Updates.Step.Loading(0.42f), Updates.Step.Installing, Updates.Step.Failed,
         )
         for ((i, one) in steps.withIndex()) {
+            val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
             activity.setContent { UpdatePanel(version, one, {}, {}) }
+            val view = activity.findViewById<View>(android.R.id.content)
             repeat(10) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50)) }
             val shot = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
             view.draw(Canvas(shot))
