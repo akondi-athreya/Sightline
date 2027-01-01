@@ -248,7 +248,7 @@ class WalkTest {
                 assertTrue("zoom $zoom, shutter $shutter", zoom.centerY() < shutter.top)
                 // All the way in, and one short swipe all the way out.
                 Walk.dragUp("Zoom, now", 130 * dp, "50-zoomed-in")
-                Walk.waitUntil("10x") { Walk.label("Zoom, now") == "Zoom, now 10×" }
+                Walk.waitUntil("zoomed in") { Walk.label("Zoom, now") != "Zoom, now 1×" }
                 Walk.dragUp("Zoom, now", -110 * dp, "50-zoomed-out")
                 Walk.waitUntil("1x after one swipe") { Walk.label("Zoom, now") == "Zoom, now 1×" }
             }

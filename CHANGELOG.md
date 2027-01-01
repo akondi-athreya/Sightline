@@ -11,6 +11,7 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 - Tap twice again and you get a different suggestion.
 - No white border around your last photo.
 
+On Android 9 the app could never ask to save to the gallery, so photos stayed inside the app; now it asks.
 "Next spot?" shows when you stay at a photo you just took. One new model (`frame_picker.tflite`) replaces two,
 and EfficientDet-Lite0 finds people and things. Measured on a computer only so far: project_docs/04.
 

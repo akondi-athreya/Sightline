@@ -763,7 +763,7 @@ private const val CAPTURE_TAG = "SightlineCapture"
  * storage and a message that says so. The log line names the cause so the failure is diagnosable
  * rather than mysterious.
  */
-private class ActivityLegacyWritePermissionRequester(
+internal class ActivityLegacyWritePermissionRequester(
     private val context: Context,
 ) : LegacyWritePermissionRequester {
 
@@ -824,9 +824,11 @@ private class ActivityLegacyWritePermissionRequester(
  * crash with `InstantiationException` at exactly the moment the prompt is on screen. The channel
  * therefore lives in the companion, which is safe because only one capture can be waiting on a
  * prompt at a time - the shutter is serialised by the viewfinder.
+ *
+ * Not private: Android throws on a fragment class that is not public, and the prompt never shows.
  */
 @Suppress("DEPRECATION")
-private class LegacyWritePermissionPromptFragment : Fragment() {
+internal class LegacyWritePermissionPromptFragment : Fragment() {
 
     override fun onStart() {
         super.onStart()
