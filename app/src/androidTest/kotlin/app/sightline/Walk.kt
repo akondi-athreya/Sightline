@@ -72,6 +72,12 @@ internal object Walk {
         }
     }
 
+    fun swipeLeft() {
+        val screen = context.resources.displayMetrics
+        shell("input swipe ${screen.widthPixels * 8 / 10} ${screen.heightPixels / 2} ${screen.widthPixels * 2 / 10} ${screen.heightPixels / 2} 200")
+        SystemClock.sleep(1_500)
+    }
+
     fun shell(command: String) {
         android.os.ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command)).use { it.readBytes() }
     }

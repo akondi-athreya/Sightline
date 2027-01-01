@@ -4,6 +4,17 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.10 — 2027-01-01
+
+What the first try on a real phone asked for.
+- "Flip" is on the camera screen, next to "More".
+- The wide lens works, also on phones that offer it as a camera of its own: tap the zoom.
+- Flash, shape and grid are remembered when the app is closed.
+- Swipe from photo to photo.
+- "Cooling down" only when the phone is close to shutting things off; before that it just looks less often.
+- A second model (idealo's NIMA, Apache 2.0) turns down scenes that aren't worth a photo. Tapping still
+  gives a box anywhere.
+
 ## 0.9.9 — 2027-01-01
 
 The first test app of v1: almost everything inside is new.

@@ -485,6 +485,7 @@ class SelfTest(
         }
         val people = PersonFinder(appContext)
         val model = CropModel(appContext)
+        val judge = app.sightline.coach.find.SceneModel(appContext)
         try {
             val scene = object : SceneView {
                 override val gray = gray
@@ -498,12 +499,14 @@ class SelfTest(
             val started = SystemClock.elapsedRealtime()
             val box = finder.find(scene, request)
             val took = SystemClock.elapsedRealtime() - started
-            return CheckOutcome.pass("looked in $took ms, person=$person, box=${box ?: "nothing good here"}")
+            val rating = judge.rate(scene) ?: return CheckOutcome.fail("the scene model could not be opened or run")
+            return CheckOutcome.pass("looked in $took ms, person=$person, box=${box ?: "nothing good here"}, scene=$rating")
         } catch (failure: RuntimeException) {
             return CheckOutcome.fail("looking failed: " + failure.javaClass.name + ": " + failure.message)
         } finally {
             people.close()
             model.close()
+            judge.close()
         }
     }
 

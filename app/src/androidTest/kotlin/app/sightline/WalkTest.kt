@@ -64,7 +64,7 @@ class WalkTest {
 
             // A hot phone stops looking for photos until it has cooled down.
             if (android.os.Build.VERSION.SDK_INT >= 29) {
-                Walk.shell("cmd thermalservice override-status 3")
+                Walk.shell("cmd thermalservice override-status 4")
                 Walk.waitFor("Cooling down")
                 Walk.picture("06-hot")
                 Walk.shell("cmd thermalservice reset")
@@ -94,6 +94,8 @@ class WalkTest {
             Walk.waitFor("Edit")
             SystemClock.sleep(1_000)
             Walk.picture("09-one-photo")
+            Walk.swipeLeft()
+            Walk.picture("09-swiped")
             Walk.press("Edit")
             Walk.waitFor("Golden")
             Walk.press("Golden")
@@ -157,13 +159,13 @@ class WalkTest {
             if (Walk.sees("Zoom, now")) Walk.press("Zoom, now", thenWait = 1_500)
             Walk.picture("23-zoomed")
 
-            more("Use the selfie camera")
+            Walk.press("Flip the camera", thenWait = 1_500)
             SystemClock.sleep(6_000)
             Walk.picture("24-selfie")
             val before = photos()
             Walk.press("Take the photo now")
             Walk.waitUntil("a selfie in storage", 45_000) { photos() > before }
-            more("Use the back camera")
+            Walk.press("Flip the camera", thenWait = 1_500)
             SystemClock.sleep(3_000)
             Walk.picture("25-back-camera")
 

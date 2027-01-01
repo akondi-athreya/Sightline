@@ -33,8 +33,9 @@ interface SceneView {
 /**
  * @property visible the part of the picture that is on screen.
  * @property shape the shape the user asked for, or null to let the finder choose.
+ * @property asked the user tapped for a photo here, so a plain scene still gets its best box.
  */
-data class FindRequest(val visible: DetectRect, val shape: FrameShape?)
+data class FindRequest(val visible: DetectRect, val shape: FrameShape?, val asked: Boolean = false)
 
 /**
  * Chooses the part of a scene that makes the best photo, or null when nothing is good enough.

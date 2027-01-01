@@ -19,7 +19,7 @@ fun interface CropRanker {
  *
  * Without a ranker the rules alone still frame people.
  */
-class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
+class SceneFrameFinder(private val ranker: CropRanker? = null, private val judge: SceneJudge? = null) : FrameFinder {
 
     override fun find(scene: SceneView, request: FindRequest): DetectRect? {
         val person = scene.subject?.clamped()
@@ -29,6 +29,7 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
         val pictureAspect = if (scene.turns % 2 == 0) scene.gray.aspect else 1f / scene.gray.aspect
         val boxes = FrameCandidates.all(request, pictureAspect).map { it.rotatedQuarterTurns(scene.turns) }
         if (boxes.isEmpty()) return null
+        if (person == null && !request.asked && !isWorthIt(scene)) return null
         val ratings = try {
             ranker?.rate(scene, boxes)?.takeIf { it.size == boxes.size }
         } catch (failure: RuntimeException) {
@@ -48,6 +49,17 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
         return boxes[best].rotatedQuarterTurns(-scene.turns)
     }
 
+    private fun isWorthIt(scene: SceneView): Boolean {
+        val rating = try {
+            judge?.rate(scene)
+        } catch (failure: RuntimeException) {
+            Trace.error(Trace.AREA_COACH, "judge.failed", failure, "every scene is good enough")
+            null
+        } ?: return true
+        Trace.info(Trace.AREA_COACH, "scene.rated", String.format(Locale.ROOT, "%.2f, needs %.2f", rating, WORTH_A_PHOTO))
+        return rating >= WORTH_A_PHOTO
+    }
+
     private fun total(box: DetectRect, rating: Float?, person: DetectRect?): Float {
         var sum = (rating ?: 0f) + SIZE_WEIGHT * ln(box.width * box.height)
         if (person != null) sum += PERSON_WEIGHT * PersonRules.score(box, person)
@@ -57,6 +69,12 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
     companion object {
         /** Below this rating a scene without people gets "Try another spot" instead of a poor box. */
         const val GOOD_ENOUGH = -0.35f
+
+        /**
+         * Turns down a plain doorway from the first real phone (4.03) and a flat wall (3.88); three of
+         * four photos by photographers pass, and someone who taps gets a box anyway.
+         */
+        const val WORTH_A_PHOTO = 4.1f
 
         private const val FILLS = 0.95f
         private const val PERSON_WEIGHT = 2f

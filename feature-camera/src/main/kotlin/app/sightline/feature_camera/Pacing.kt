@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.os.Build
 import android.os.PowerManager
 import app.sightline.coach.loop.LoopPhase
+import app.sightline.trace.Trace
 
 /** How much work the phone can take right now. */
 internal enum class Strain {
@@ -85,7 +86,10 @@ internal class PhoneStrain(private val context: Context) {
         }
 
     private val onHeat: Any? =
-        if (Build.VERSION.SDK_INT >= 29) PowerManager.OnThermalStatusChangedListener { heat = it } else null
+        if (Build.VERSION.SDK_INT >= 29) PowerManager.OnThermalStatusChangedListener {
+            heat = it
+            Trace.info(Trace.AREA_COACH, "phone.heat", "$it of 6")
+        } else null
 
     private val onSaver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -117,8 +121,11 @@ internal class PhoneStrain(private val context: Context) {
     }
 
     private companion object {
-        /** PowerManager.THERMAL_STATUS_MODERATE and THERMAL_STATUS_SEVERE. */
+        /**
+         * PowerManager.THERMAL_STATUS_MODERATE and THERMAL_STATUS_CRITICAL. Not SEVERE, one lower: a
+         * real phone said that after two photos, and working more slowly is answer enough.
+         */
         const val WARM = 2
-        const val HOT = 3
+        const val HOT = 4
     }
 }

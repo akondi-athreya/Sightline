@@ -16,6 +16,7 @@ import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.detect.PersonFinder
 import app.sightline.coach.find.CropModel
 import app.sightline.coach.find.SceneFrameFinder
+import app.sightline.coach.find.SceneModel
 import app.sightline.coach.loop.Cue
 import app.sightline.coach.loop.FrameShape
 import app.sightline.coach.loop.FramingLoop
@@ -54,7 +55,8 @@ class LoopDriver(
     private val pacing = Pacing()
     private val people = PersonFinder(context)
     private val model = CropModel(context)
-    private val loop = FramingLoop(LoopConfig(), SceneFrameFinder(model))
+    private val judge = SceneModel(context)
+    private val loop = FramingLoop(LoopConfig(), SceneFrameFinder(model, judge))
 
     private val mutableState = MutableStateFlow(LoopState())
     val state: StateFlow<LoopState> = mutableState.asStateFlow()
@@ -119,8 +121,12 @@ class LoopDriver(
         synchronized(frameLock) {
             people.close()
             model.close()
+            judge.close()
         }
     }
+
+    /** Another lens: nothing seen so far still holds. */
+    fun otherLens() = ask { it.reset(); emptyList() }
 
     fun look() = ask { it.look(); emptyList() }
 
@@ -220,6 +226,7 @@ class LoopDriver(
         val from = SystemClock.elapsedRealtime()
         people.find(scene)
         model.rate(scene, listOf(DetectRect.FULL))
+        judge.rate(scene)
         Trace.info(Trace.AREA_COACH, "models.ready", (SystemClock.elapsedRealtime() - from).toString() + " ms")
     }
 

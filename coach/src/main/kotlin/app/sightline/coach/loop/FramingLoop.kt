@@ -190,7 +190,7 @@ class FramingLoop(
         }
         finished = null
 
-        val box = finder.find(frame.scene, FindRequest(config.visible, config.shape))
+        val box = finder.find(frame.scene, FindRequest(config.visible, config.shape, asked = lookNow))
         if (box != null && box.hasFiniteCoordinates() && box.width > 0f && box.height > 0f) {
             lookNow = false
             failedLooks = 0

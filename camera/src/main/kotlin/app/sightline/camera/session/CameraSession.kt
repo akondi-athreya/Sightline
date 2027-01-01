@@ -201,6 +201,22 @@ class CameraSession(
     @Volatile
     private var lensFacing: Int = initialLensFacing
 
+    private var wideLens: WideLens? = null
+    private var mainReach: Float? = null
+
+    @Volatile
+    private var wide: Boolean = false
+
+    /** True while the wide lens is in use instead of the main one. */
+    val isWide: Boolean get() = wide && lensFacing == CameraSelector.LENS_FACING_BACK
+
+    /**
+     * The zoom of the phone's separate wide lens compared with the main one, such as 0.6. Null when
+     * there is none, or when the main camera reaches it by zooming out.
+     */
+    val wideRatio: Float?
+        get() = wideLens?.ratio?.takeIf { lensFacing == CameraSelector.LENS_FACING_BACK && (wide || (zoomRange?.start ?: 1f) > 0.95f) }
+
     @Volatile
     private var running: Boolean = false
 
@@ -484,6 +500,27 @@ class CameraSession(
         return setLensFacing(next)
     }
 
+    /** Changes between the main back lens and the wide one; false, on the main lens, when it can't. */
+    suspend fun setWide(on: Boolean): Boolean {
+        if (on == isWide && running) return true
+        if (on && wideLens == null) return false
+        val attempt = tryBeginTransition(forStart = false) ?: return false
+        try {
+            wide = on
+            if (bindLocked(attempt)) return true
+            wide = false
+            if (on) {
+                // Listed, but not for us: never offer it again, and go on with the main lens.
+                Trace.warn(Trace.AREA_CAMERA, "lens.wide.failed", "back to the main lens")
+                wideLens = null
+            }
+        } finally {
+            endTransition()
+        }
+        start()
+        return false
+    }
+
     /**
      * Rebinds to the requested lens, using `CameraSelector.LENS_FACING_BACK` or
      * `CameraSelector.LENS_FACING_FRONT`.
@@ -528,6 +565,7 @@ class CameraSession(
         }
         try {
             lensFacing = facing
+            wide = false
             if (bindLocked(attempt)) {
                 Trace.info(Trace.AREA_CAMERA, "lens.switched", "facing=" + facingName(facing))
                 return true
@@ -873,7 +911,9 @@ class CameraSession(
     private suspend fun bindUseCases(provider: ProcessCameraProvider, attempt: Long): BindResult {
         val facing = lensFacing
         val selector = try {
-            CameraSelector.Builder().requireLensFacing(facing).build()
+            if (facing == CameraSelector.LENS_FACING_BACK && !wide) wideLens = WideLens.find(provider)
+            wideLens?.takeIf { wide && facing == CameraSelector.LENS_FACING_BACK }?.selector()
+                ?: CameraSelector.Builder().requireLensFacing(facing).build()
         } catch (illegalArgument: IllegalArgumentException) {
             Log.w(TAG, "Invalid camera selector for lens facing $facing", illegalArgument)
             Trace.error(
@@ -959,7 +999,9 @@ class CameraSession(
                 previewUseCase = preview
                 imageCaptureUseCase = imageCapture
                 boundCamera = camera
-                lensReach = lensReachOf(camera.cameraInfo)
+                val reach = lensReachOf(camera.cameraInfo)
+                if (!isWide) mainReach = reach
+                lensReach = if (isWide) wideLens?.ratio?.let { mainReach?.times(it) } else reach
                 picturesUseSensorClock = sharesSensorClock(camera.cameraInfo)
                 // The pipeline is built here, inside the lock, so it can never be published behind
                 // a teardown that has already cleared the binding: either this block wins and the

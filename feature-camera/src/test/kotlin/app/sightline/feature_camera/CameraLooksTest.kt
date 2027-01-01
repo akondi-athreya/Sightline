@@ -135,7 +135,7 @@ class CameraLooksTest {
     private fun Stage(loop: State<LoopState>, behind: Bitmap? = null, turns: Int = 0) {
         val photo = remember { behind ?: picture() }
         val state = loop.value
-        CameraLayout(state.cue, null, "1x", true, {}, {}, {}, {}, turns) {
+        CameraLayout(state.cue, null, "1x", true, {}, {}, {}, {}, {}, turns) {
             Box(Modifier.fillMaxWidth().fillMaxHeight(PREVIEW_HEIGHT)) {
                 Image(photo.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 Spotlight(loop, { loop.value.box }, false, Modifier.fillMaxSize())

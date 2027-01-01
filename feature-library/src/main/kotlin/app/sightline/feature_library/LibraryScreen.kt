@@ -29,6 +29,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -85,7 +89,9 @@ fun LibraryScreen(
     Box(modifier.fillMaxSize().background(Hand.Night)) {
         if (open != null) {
             OnePhoto(
+                shots = (state as LibraryState.Ready).shots,
                 shot = open,
+                onShow = { openId = it.id },
                 onClose = { openId = null },
                 onEdit = { onEdit(open.id) },
                 onShare = { onShare(File(openPathOf(open))) },
@@ -165,16 +171,23 @@ private fun Cell(shot: LibraryShot, cache: ThumbnailCache<String, Bitmap>, longE
 }
 
 @Composable
-private fun OnePhoto(shot: LibraryShot, onClose: () -> Unit, onEdit: () -> Unit, onShare: () -> Unit, onDelete: () -> Unit) {
+private fun OnePhoto(shots: List<LibraryShot>, shot: LibraryShot, onShow: (LibraryShot) -> Unit, onClose: () -> Unit, onEdit: () -> Unit, onShare: () -> Unit, onDelete: () -> Unit) {
     var asking by remember { mutableStateOf(false) }
     BackHandler { if (asking) asking = false else onClose() }
-    val path = openPathOf(shot)
-    val picture by produceState<Bitmap?>(null, path) { value = LibraryThumbnailLoader.decode(path, 1600) }
+    val pages = rememberPagerState(shots.indexOf(shot).coerceAtLeast(0)) { shots.size }
+    val show by rememberUpdatedState(onShow)
+    // The buttons below are about the photo in the middle, so they follow once it has arrived there.
+    LaunchedEffect(pages, shots) { snapshotFlow { pages.settledPage }.collect { page -> shots.getOrNull(page)?.let(show) } }
 
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
         HandButton("Back", onClose, Modifier.padding(horizontal = 16.dp), size = 30.dp)
-        Box(Modifier.fillMaxWidth().weight(1f).padding(12.dp)) {
-            picture?.let { Image(it.asImageBitmap(), cellDescription(shot), Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+        HorizontalPager(pages, Modifier.fillMaxWidth().weight(1f), key = { shots[it].id }, userScrollEnabled = !asking) { page ->
+            val shown = shots[page]
+            val path = openPathOf(shown)
+            val picture by produceState<Bitmap?>(null, path) { value = LibraryThumbnailLoader.decode(path, 1600) }
+            Box(Modifier.fillMaxSize().padding(12.dp)) {
+                picture?.let { Image(it.asImageBitmap(), cellDescription(shown), Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+            }
         }
         if (asking) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 16.dp)) {
@@ -186,9 +199,9 @@ private fun OnePhoto(shot: LibraryShot, onClose: () -> Unit, onEdit: () -> Unit,
             }
         } else {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 20.dp)) {
-                HandButton("Edit", onEdit, Modifier.weight(1f), size = 36.dp, color = Hand.Yellow, align = Alignment.Center)
-                HandButton("Send", onShare, Modifier.weight(1f), size = 36.dp, align = Alignment.Center)
-                HandButton("Delete", { asking = true }, Modifier.weight(1f), size = 36.dp, align = Alignment.Center)
+                HandButton("Edit", { if (!pages.isScrollInProgress) onEdit() }, Modifier.weight(1f), size = 36.dp, color = Hand.Yellow, align = Alignment.Center)
+                HandButton("Send", { if (!pages.isScrollInProgress) onShare() }, Modifier.weight(1f), size = 36.dp, align = Alignment.Center)
+                HandButton("Delete", { if (!pages.isScrollInProgress) asking = true }, Modifier.weight(1f), size = 36.dp, align = Alignment.Center)
             }
         }
     }

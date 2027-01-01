@@ -186,14 +186,21 @@ private fun Camera(
         return
     }
 
-    var flash by rememberSaveable { mutableIntStateOf(ImageCapture.FLASH_MODE_OFF) }
-    var grid by rememberSaveable { mutableStateOf(false) }
-    var shape by rememberSaveable { mutableStateOf<FrameShape?>(null) }
+    val settings = remember(context) { Settings(context) }
+    var flash by remember { mutableIntStateOf(settings.flash) }
+    var grid by remember { mutableStateOf(settings.grid) }
+    var shape by remember { mutableStateOf(settings.shape) }
     var moreOpen by remember { mutableStateOf(false) }
+    var changing by remember { mutableStateOf(false) }
     val capabilities by session.capabilities.collectAsState()
     val hasFlash = capabilities?.flashAvailable == true
 
-    LaunchedEffect(shape) { driver.shape = shape }
+    LaunchedEffect(shape) {
+        driver.shape = shape
+        settings.shape = shape
+    }
+    LaunchedEffect(grid) { settings.grid = grid }
+    LaunchedEffect(flash) { settings.flash = flash }
     LaunchedEffect(moreOpen) { driver.active = !moreOpen }
     LaunchedEffect(flash, capabilities) {
         session.flashMode = if (hasFlash) flash else ImageCapture.FLASH_MODE_OFF
@@ -211,8 +218,34 @@ private fun Camera(
         driver.userZoom(allowed)
     }
 
+    /** Runs one change of camera at a time; the picture, the zoom and the box all start afresh. */
+    fun changeLens(change: suspend () -> Unit) {
+        if (changing || capturing || opening != Opening.READY) return
+        changing = true
+        scope.launch {
+            try {
+                change()
+                driver.otherLens()
+                if (!session.isRunning) opening = Opening.FAILED
+            } finally {
+                changing = false
+            }
+        }
+    }
+
+    fun nextZoom() {
+        val range = session.zoomRange ?: return
+        val now = ratio ?: 1f
+        val wide = session.wideRatio
+        if (session.isWide) return changeLens { session.setWide(false) }
+        val sharp = capabilities?.safeZoomFor(1440, 1080) ?: 1f
+        val next = ZoomSteps.next(now, range.start, range.endInclusive, sharp)
+        // Past the last step it starts again at the widest, which may be a lens of its own.
+        if (wide != null && next <= now) changeLens { session.setWide(true) } else zoomTo(next)
+    }
+
     fun takeNow() {
-        if (capturing || opening != Opening.READY) return
+        if (capturing || changing || opening != Opening.READY) return
         Trace.info(Trace.AREA_UI, "tap.shutter", "shape=" + (shape?.label ?: "auto"))
         capturing = true
         driver.userCapture()
@@ -229,17 +262,13 @@ private fun Camera(
         CameraLayout(
             cue = loop.value.cue,
             lastPhoto = rememberSmallPhoto(lastPhoto),
-            zoom = ratio?.takeIf { capabilities?.canZoom == true }?.let(ZoomSteps::label),
-            enabled = opening == Opening.READY && !capturing,
+            zoom = ratio?.takeIf { capabilities?.canZoom == true || session.wideRatio != null }
+                ?.let { ZoomSteps.label(if (session.isWide) it * (session.wideRatio ?: 1f) else it) },
+            enabled = opening == Opening.READY && !capturing && !changing,
             onPhotos = onOpenLibrary,
             onShutter = ::takeNow,
-            onZoom = {
-                val range = session.zoomRange
-                if (range != null) {
-                    val sharp = capabilities?.safeZoomFor(1440, 1080) ?: 1f
-                    zoomTo(ZoomSteps.next(ratio ?: 1f, range.start, range.endInclusive, sharp))
-                }
-            },
+            onZoom = ::nextZoom,
+            onFlip = if (session.canFlipLens && capabilities != null) ({ changeLens { session.switchLens() } }) else null,
             onMore = { moreOpen = true },
             turns = driver.turns,
         ) {
@@ -256,15 +285,6 @@ private fun Camera(
         if (moreOpen) MorePanel(
             items = buildList {
                 if (hasFlash) add(MoreItem("Flash", FLASH_NAMES[flash]) { flash = NEXT_FLASH.getValue(flash) })
-                if (session.canFlipLens) {
-                    val front = session.activeLensFacing == CameraSelector.LENS_FACING_FRONT
-                    add(MoreItem(if (front) "Use the back camera" else "Use the selfie camera") {
-                        moreOpen = false
-                        scope.launch {
-                            if (!session.switchLens() && !session.isRunning) opening = Opening.FAILED
-                        }
-                    })
-                }
                 add(MoreItem("Shape", shape?.label ?: "Auto") {
                     val all = listOf(null) + FrameShape.entries
                     shape = all[(all.indexOf(shape) + 1) % all.size]
@@ -288,6 +308,7 @@ internal fun CameraLayout(
     onShutter: () -> Unit,
     onZoom: () -> Unit,
     onMore: () -> Unit,
+    onFlip: (() -> Unit)? = null,
     turns: Int = 0,
     picture: @Composable () -> Unit,
 ) {
@@ -312,6 +333,18 @@ internal fun CameraLayout(
                 turns = turns,
             )
         }
+        if (onFlip != null) HandButton(
+            text = "Flip",
+            onClick = onFlip,
+            size = 30.dp,
+            align = Alignment.Center,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .padding(start = 12.dp, top = if (turns == 0) 0.dp else 12.dp)
+                .turnedFor(turns)
+                .semantics { contentDescription = "Flip the camera" },
+        )
         HandButton(
             text = "More",
             onClick = onMore,
@@ -457,7 +490,7 @@ private fun TurnedWords(cue: Cue, turns: Int) {
         CueWords(
             cue.heldAt(turns),
             Modifier.align(Alignment.BottomStart).navigationBarsPadding().padding(
-                start = if (turns == 1) buttons else 32.dp,
+                start = if (turns == 1) buttons else if (turns == 3) 96.dp else 32.dp,
                 end = if (turns == 3) buttons else 96.dp,
                 bottom = if (turns == 2) 96.dp else 12.dp,
             ),

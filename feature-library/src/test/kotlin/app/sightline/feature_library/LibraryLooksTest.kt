@@ -83,6 +83,18 @@ class LibraryLooksTest {
             settle()
         }
 
+        fun swipe(fromX: Float, toX: Float) {
+            val down = android.os.SystemClock.uptimeMillis()
+            for (step in 0..10) {
+                val action = when (step) { 0 -> MotionEvent.ACTION_DOWN; 10 -> MotionEvent.ACTION_UP; else -> MotionEvent.ACTION_MOVE }
+                val x = fromX + (toX - fromX) * step / 10
+                val event = MotionEvent.obtain(down, down + step * 16L, action, view.width * x, view.height * 0.45f, 0)
+                view.dispatchTouchEvent(event)
+                event.recycle()
+            }
+            settle()
+        }
+
         fun back() {
             controller.get().onBackPressedDispatcher.onBackPressed()
             settle()
@@ -113,6 +125,23 @@ class LibraryLooksTest {
         screen.tap(0.5f, 0.87f)
         assertEquals(7, store.index().entries.size)
         assertTrue(store.index().find("7") == null)
+    }
+
+    @Test
+    fun `swiping goes through the photos, and the buttons follow`() {
+        val store = store(3)
+        val screen = Screen(store)
+        screen.tap(0.16f, 0.2f)
+        screen.swipe(0.85f, 0.15f)
+        screen.tap(0.18f, 0.94f)
+        screen.swipe(0.85f, 0.15f)
+        screen.tap(0.18f, 0.94f)
+        screen.swipe(0.15f, 0.85f)
+        screen.tap(0.18f, 0.94f)
+        assertEquals(listOf("edit 1", "edit 0", "edit 1"), screen.said)
+        screen.tap(0.82f, 0.94f)
+        screen.tap(0.5f, 0.87f)
+        assertEquals(setOf("0", "2"), store.index().entries.map { it.id }.toSet())
     }
 
     @Test

@@ -69,6 +69,18 @@ class SceneFrameFinderTest {
     }
 
     @Test
+    fun `a dull scene gets no box, unless someone is in it or the user asks`() {
+        val ranker = CropRanker { _, boxes -> FloatArray(boxes.size) { 1f } }
+        fun find(rating: Float?, person: DetectRect?, asked: Boolean) =
+            SceneFrameFinder(ranker) { rating }.find(scene(person), FindRequest(visible, null, asked))
+        assertNull(find(4.03f, null, false))
+        assertNotNull(find(4.03f, null, true))
+        assertNotNull(find(4.03f, DetectRect(0.4f, 0.3f, 0.6f, 0.75f), false))
+        assertNotNull(find(4.5f, null, false))
+        assertNotNull("without the judge every scene counts", find(null, null, false))
+    }
+
+    @Test
     fun `a person seen everywhere doesn't overrule the model`() {
         val ranker = CropRanker { _, boxes -> FloatArray(boxes.size) { -kotlin.math.abs(boxes[it].cx - 0.75f) } }
         val request = FindRequest(visible, FrameShape.SQUARE)

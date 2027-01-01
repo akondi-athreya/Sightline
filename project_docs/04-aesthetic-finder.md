@@ -29,3 +29,11 @@ round and the size preference (+0.03, on both halves of the photos).
 
 GAICD's terms of use are not known; check them before a store release. How the model was trained:
 [14-ml-experiments.md](14-ml-experiments.md).
+
+## Is the scene worth a photo?
+
+The crop model only compares parts of one picture; it gave a plain doorway the same rating as a good
+landscape. `SceneModel` (idealo's NIMA, MobileNet trained on AVA, Apache 2.0) rates the whole scene first
+and scenes under 4.1 get "Try another spot". Measured on a computer, 2027-01-01: the doorway from the first
+real phone 4.03, a flat wall 3.88, photographers' photos (GAICD) median 4.66 with about a quarter under 4.1,
+ordinary snapshots (COCO) median 4.34. It is a rough judge, so a person in view or a tap skips it.
