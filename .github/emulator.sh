@@ -49,6 +49,8 @@ echo "== self-test"; cat "$OUT"/files/selftest/* 2>/dev/null | cut -c1-600 | hea
 echo "== walk"; grep "SightlineWalk" "$OUT/logcat.txt" | cut -c1-300
 echo "== events"; grep -v "analysis.frame" "$OUT/files/walk/events.txt" 2>/dev/null | cut -c1-300 | tail -250
 echo "== app log"; grep -E "AndroidRuntime|SightlineLib|SightlineSelf|FATAL|ANR in app.sightline" "$OUT/logcat.txt" | cut -c1-400 | tail -80
+echo "== gallery"; timeout 60 adb shell "ls -l /sdcard/Pictures/Sightline /sdcard/DCIM/Sightline /sdcard/DCIM/Camera /sdcard/Pictures" 2>&1 | head -30
+echo "== camera warnings"; grep -E " [EW] ([^ ]*[Cc]amera|CXCP|ImageCapture|BufferQueue)[^ ]* *:" "$OUT/logcat.txt" | cut -c1-260 | uniq | grep -v "Detaching \[\]\|stream use case" | head -120
 echo "== camera log"; grep -E " (CXCP|CameraX|ImageCapture|CaptureSession|Camera3-|EmulatedCamera|CameraService|TakePicture)[^ ]* *:| [EW] [^ ]*[Cc]amera" "$OUT/logcat.txt" | cut -c1-330 | grep -v "^.*SightlineCapture.*	at" | grep -v "UseCaseCameraState\|RequestControlImpl\|UseCase \|resolveSpecs" | tail -200
 echo "== frames"; head -40 "$OUT/gfxinfo.txt"
 

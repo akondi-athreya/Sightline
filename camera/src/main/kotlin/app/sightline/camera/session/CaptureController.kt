@@ -659,7 +659,7 @@ class CaptureController(
         const val MAX_NAME_ATTEMPTS = 8
 
         /** Night modes of slow phones take a few seconds; past this the camera is stuck. */
-        const val PICTURE_TIMEOUT_MS = 12_000L
+        const val PICTURE_TIMEOUT_MS = 20_000L
 
         /**
          * How long a capture waits for the storage prompt before treating it as refused.

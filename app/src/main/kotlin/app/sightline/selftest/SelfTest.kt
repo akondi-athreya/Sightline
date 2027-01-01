@@ -671,6 +671,10 @@ class SelfTest(
             } ?: -1
         } catch (security: SecurityException) {
             Log.w(SELF_TEST_TAG, "reading the published row was refused", security)
+            // Before Android 10 reading needs a permission of its own, which the app has no use for.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                return CheckOutcome.skip("the photo is in the gallery; this Android only lets the gallery read it back")
+            }
             return CheckOutcome.fail(
                 "the published row exists but reading it back was refused (SecurityException)",
             )

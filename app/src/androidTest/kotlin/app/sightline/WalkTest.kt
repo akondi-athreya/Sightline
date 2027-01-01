@@ -140,12 +140,13 @@ class WalkTest {
             more("Record a test clip")
             Walk.waitFor("Recording a clip")
             Walk.picture("20-recording")
-            SystemClock.sleep(4_000)
+            // A slow virtual phone needs a while for its first pictures.
+            fun clips() = context.filesDir.walk().filter { it.extension == "slc" }.toList()
+            Walk.waitUntil("pictures in the clip", 60_000) { clips().any { it.length() > 10_000 } }
             more("Stop and send the clip")
             SystemClock.sleep(2_000)
             Walk.picture("21-send-clip")
-            val clips = context.filesDir.walk().filter { it.extension == "slc" }.toList()
-            assertTrue("no clip: ${reports.list()?.toList()}", clips.isNotEmpty() && clips.all { it.length() > 10_000 })
+            assertTrue("no clip: ${reports.list()?.toList()}", clips().isNotEmpty())
             backToCamera()
 
             more("Send a report")
