@@ -3,6 +3,7 @@ package app.sightline
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import app.sightline.camera.photo.TakenPhoto
 import app.sightline.camera.session.CaptureResult
@@ -19,7 +20,12 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 
 /** Directory under `filesDir` that holds the shot index. */
 private const val IndexDirName = "library"
@@ -137,6 +143,29 @@ internal fun shotEntryFor(
     }
 }
 
+/**
+ * The library for as long as the app runs, whatever screens come and go: a photo that finishes
+ * saving after its screen has closed is still recorded.
+ */
+internal object AppLibrary {
+    private val thread = Executors.newSingleThreadExecutor { work ->
+        Thread(work, "sightline-library").apply { isDaemon = true }
+    }
+
+    /** The one thread the store may be used on. */
+    val worker: CoroutineDispatcher = thread.asCoroutineDispatcher()
+
+    private var library: LibraryWiring? = null
+
+    @Synchronized
+    fun of(context: Context): LibraryWiring = library ?: libraryWiringOver(
+        filesDir = context.filesDir,
+        scheduler = { work -> thread.execute(work) },
+        log = { line -> Log.i(LibraryWiringLogTag, line) },
+        deviceModel = Build.MODEL,
+    ).also { library = it }
+}
+
 /** The phone's own photo gallery, as far as edited photos need it. */
 internal interface Gallery {
     /** Adds a copy of [photo]; its address, or null when the gallery refused it. */
@@ -224,6 +253,9 @@ internal class LibraryWiring(
     private val thumbnailWriter: (String, String) -> Unit = ::writeThumbnailOrThrow,
 ) {
 
+    /** Counts recorded photos, so that an open library can show one that has just been saved. */
+    val recorded = MutableStateFlow(0)
+
     /** True once a load has succeeded, so a write never runs against an unloaded store. */
     private val loaded = AtomicBoolean(false)
 
@@ -273,6 +305,7 @@ internal class LibraryWiring(
     internal fun recordNow(result: CaptureResult): ShotEntry? {
         loadOnce()
         val entry = shotEntryFor(result, paths, newId(), deviceModel) ?: return null
+        if (!store.isBlocked() && store.index().entries.any { it.originalPath == entry.originalPath }) return null
 
         val thumbnailPath = entry.thumbnailPath
         if (thumbnailPath != null) {
@@ -287,6 +320,7 @@ internal class LibraryWiring(
 
         return try {
             store.addShot(entry)
+            recorded.update { it + 1 }
             entry
         } catch (failure: CorruptIndexException) {
             log("shot not recorded, the index is unreadable: " + failure.message)

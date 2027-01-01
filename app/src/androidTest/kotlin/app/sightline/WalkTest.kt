@@ -50,18 +50,23 @@ class WalkTest {
             SystemClock.sleep(1_500)
             Walk.picture("06-grid")
 
-            // Out of the app and back: the camera must come back too.
+            // Out of the app right after the shutter, and back: no photo lost, and the camera returns.
+            val leaving = photos()
+            Walk.press("Take the photo now", thenWait = 0)
             activity.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
             SystemClock.sleep(1_000)
             activity.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
             SystemClock.sleep(3_000)
             Walk.picture("07-back-again")
+            Walk.waitUntil("the photo taken while leaving", 30_000) { photos() > leaving }
             val again = photos()
-            Walk.press("Take the photo now")
-            Walk.waitUntil("a second photo in storage", 45_000) { photos() > again }
-
+            // Into the library right after the shutter: that photo must be there too.
+            Walk.press("Take the photo now", thenWait = 0)
             Walk.press("Your photos")
-            SystemClock.sleep(2_000)
+            Walk.waitFor("Photo from")
+            SystemClock.sleep(3_000)
+            assertTrue("the last photo was lost", photos() > again)
+            assertEquals(photos(), Walk.words().count { it.startsWith("Photo from") })
             Walk.picture("08-photos")
 
             // Open the newest one, give it a look, save it, then delete it.

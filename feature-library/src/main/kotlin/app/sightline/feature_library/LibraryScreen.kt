@@ -59,11 +59,13 @@ private const val COLUMNS = 3
  * Every photo taken here. Tap one to see it, change it, send it or delete it.
  *
  * @param worker the one thread the store is used on, shared with everything else that touches it.
+ * @param recorded changes when a photo was added, so that the screen reads the list again.
  */
 @Composable
 fun LibraryScreen(
     store: ShotStore,
     worker: CoroutineDispatcher,
+    recorded: Int,
     onClose: () -> Unit,
     onEdit: (id: String) -> Unit,
     onShare: (File) -> Unit,
@@ -76,7 +78,7 @@ fun LibraryScreen(
     var notice by remember(model) { mutableStateOf<String?>(null) }
     var openId by rememberSaveable { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(model) { state = withContext(worker) { model.read() } }
+    LaunchedEffect(model, recorded) { state = withContext(worker) { model.read() } }
 
     val open = (state as? LibraryState.Ready)?.shots?.firstOrNull { it.id == openId }
     Box(modifier.fillMaxSize().background(Hand.Night)) {

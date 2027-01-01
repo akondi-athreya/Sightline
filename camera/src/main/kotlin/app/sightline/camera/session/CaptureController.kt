@@ -143,8 +143,11 @@ class CaptureController(
      * a diagnostic it does not read yet would be churn.
      *
      * @param cut which part of the photo to keep, or null for all of it.
+     * @param onPictureIn called once the camera has handed over the picture, or has failed to. Until
+     *   then, closing the camera loses the photo.
      */
-    suspend fun capture(cut: PhotoCut? = null): CaptureResult = captureDetailed(cut).result
+    suspend fun capture(cut: PhotoCut? = null, onPictureIn: () -> Unit = {}): CaptureResult =
+        captureDetailed(cut, onPictureIn).result
 
     /**
      * Captures one JPEG and returns the result *and* what happened on the gallery side.
@@ -166,13 +169,13 @@ class CaptureController(
      *
      * @param cut which part of the photo to keep, or null for all of it.
      */
-    suspend fun captureDetailed(cut: PhotoCut? = null): CaptureOutcome {
+    suspend fun captureDetailed(cut: PhotoCut? = null, onPictureIn: () -> Unit = {}): CaptureOutcome {
         val callerJob = coroutineContext[Job]
         val reported = AtomicBoolean(false)
         val outcome = try {
             withContext(NonCancellable) {
                 val completed = try {
-                    captureInternal(cut)
+                    captureInternal(cut, onPictureIn)
                 } catch (cancellation: CancellationException) {
                     // Unreachable while the NonCancellable wrapper is in place; rethrown rather
                     // than swallowed so structured concurrency still means something.
@@ -187,6 +190,7 @@ class CaptureController(
                         galleryPublish = null,
                     )
                 }
+                onPictureIn()
                 // Reported from inside the wrapper as well as after it: withContext may rethrow
                 // the caller's cancellation on the way out, and the photo that was saved in spite
                 // of that must still be announced.
@@ -200,7 +204,7 @@ class CaptureController(
         return outcome
     }
 
-    private suspend fun captureInternal(cut: PhotoCut?): CaptureOutcome {
+    private suspend fun captureInternal(cut: PhotoCut?, onPictureIn: () -> Unit): CaptureOutcome {
         // The shutter, from the camera's own side. The UI logs the tap; this logs whether the tap
         // ever reached a bound use case, which is the difference between "the button is dead" and
         // "the capture failed".
@@ -256,6 +260,7 @@ class CaptureController(
             throw cancellation
         }
 
+        onPictureIn()
         val failure = outcome.error
         if (failure != null) {
             // Remove the empty file CameraX may have created before it gave up, so a failed shot

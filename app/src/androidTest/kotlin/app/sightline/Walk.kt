@@ -46,11 +46,11 @@ internal object Walk {
         }
     }
 
-    fun press(text: String) {
+    fun press(text: String, thenWait: Long = 500) {
         waitFor(text)
         val place = Rect().also { find(text)!!.getBoundsInScreen(it) }
         tap(place.exactCenterX(), place.exactCenterY())
-        SystemClock.sleep(500)
+        SystemClock.sleep(thenWait)
     }
 
     fun tap(x: Float, y: Float) {

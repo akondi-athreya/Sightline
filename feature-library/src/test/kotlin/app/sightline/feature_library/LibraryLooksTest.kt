@@ -61,7 +61,7 @@ class LibraryLooksTest {
 
         init {
             controller.get().setContent {
-                LibraryScreen(store, Dispatchers.IO, { said += "close" }, { said += "edit $it" }, { said += "send ${it.name}" })
+                LibraryScreen(store, Dispatchers.IO, 0, { said += "close" }, { said += "edit $it" }, { said += "send ${it.name}" })
             }
             settle()
         }

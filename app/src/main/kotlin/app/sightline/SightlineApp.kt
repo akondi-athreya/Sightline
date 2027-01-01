@@ -13,9 +13,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -49,13 +49,19 @@ import app.sightline.feature_library.LibraryScreen
 import app.sightline.library.ShotEntry
 import app.sightline.trace.Trace
 import java.io.File
-import java.util.concurrent.Executors
-import kotlinx.coroutines.asCoroutineDispatcher
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val MESSAGE_MS = 4_000L
+
+/** A slow phone needs a second or two for a picture; a stuck camera must not lock the button. */
+private const val PICTURE_WAIT_MS = 5_000L
 
 private val UriSaver: Saver<MutableState<Uri?>, String> = Saver(
     save = { it.value?.toString().orEmpty() },
@@ -82,19 +88,8 @@ fun SightlineApp(
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
 
-    val libraryWorker = remember {
-        Executors.newSingleThreadExecutor { work -> Thread(work, "sightline-library") }
-            .asCoroutineDispatcher()
-    }
-    DisposableEffect(libraryWorker) { onDispose { libraryWorker.close() } }
-    val library = remember(context, libraryWorker) {
-        libraryWiringOver(
-            filesDir = context.filesDir,
-            scheduler = LibraryWorkScheduler { work -> scope.launch(libraryWorker) { work() } },
-            log = { line -> Log.i(LibraryWiringLogTag, line) },
-            deviceModel = Build.MODEL,
-        )
-    }
+    val library = remember(context) { AppLibrary.of(context) }
+    val libraryWorker = AppLibrary.worker
     LaunchedEffect(library) { library.startOnce() }
     // The newest photo may come from an earlier visit, or may just have been deleted in the library.
     LaunchedEffect(library, destination) {
@@ -103,7 +98,12 @@ fun SightlineApp(
 
     var session by remember { mutableStateOf<CameraSession?>(null) }
     val captureController = remember(context) {
-        CaptureController(context = context, imageCaptureProvider = { session?.imageCapture })
+        CaptureController(
+            context = context,
+            // The screen went away while the photo was being saved; it still belongs in the library.
+            onCaptureAbandoned = { library.record(it.result) },
+            imageCaptureProvider = { session?.imageCapture },
+        )
     }
 
     LaunchedEffect(message) {
@@ -113,8 +113,15 @@ fun SightlineApp(
         }
     }
 
+    // Leaving the camera screen closes the camera, and a picture still on its way would be lost.
+    val picturesComing = remember { MutableStateFlow(0) }
+
     val onCapture: suspend (PhotoCut?) -> Boolean = { cut ->
-        val result = captureController.capture(cut)
+        picturesComing.update { it + 1 }
+        val isIn = AtomicBoolean(false)
+        val result = captureController.capture(cut) {
+            if (isIn.compareAndSet(false, true)) picturesComing.update { it - 1 }
+        }
         when (result) {
             is CaptureResult.Success -> {
                 lastShotUri = result.uri
@@ -154,7 +161,12 @@ fun SightlineApp(
             when (destination) {
                 SightlineDestination.Viewfinder -> ViewfinderScreen(
                     onCapture = onCapture,
-                    onOpenLibrary = { destination = SightlineDestination.Library },
+                    onOpenLibrary = {
+                        scope.launch {
+                            withTimeoutOrNull(PICTURE_WAIT_MS) { picturesComing.first { it == 0 } }
+                            destination = SightlineDestination.Library
+                        }
+                    },
                     lastPhoto = lastShotUri,
                     onSessionReady = { session = it },
                     extras = { driver ->
@@ -182,6 +194,7 @@ fun SightlineApp(
                 SightlineDestination.Library -> LibraryScreen(
                     store = library.store,
                     worker = libraryWorker,
+                    recorded = library.recorded.collectAsState().value,
                     onClose = { destination = SightlineDestination.Viewfinder },
                     onEdit = { id ->
                         editId = id
