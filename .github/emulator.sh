@@ -16,25 +16,26 @@ for test in WalkTest SelfTestInstrumentedTest; do
     "$APP.test/androidx.test.runner.AndroidJUnitRunner" > "$OUT/instrument-$test.txt"
   if [ $? -eq 124 ]; then
     echo "INSTRUMENTATION_FAILED: $test was stuck" >> "$OUT/instrument-$test.txt"
-    adb root > /dev/null; sleep 3; adb wait-for-device
-    adb shell "debuggerd -j \$(pidof $APP)" > "$OUT/stuck-$test.txt" 2>&1
+    timeout 60 adb root > /dev/null; sleep 3; timeout 60 adb wait-for-device
+    timeout 60 adb shell "debuggerd -j \$(pidof $APP)" > "$OUT/stuck-$test.txt" 2>&1
     echo "== $test is stuck here"
     grep -A45 -E '^"(main|Instr:|sightline|DefaultDispatcher|CameraX|pool-)' "$OUT/stuck-$test.txt" | head -400
-    adb exec-out screencap -p > "$OUT/stuck-$test.png"
-    adb shell am force-stop "$APP"
+    timeout 60 adb exec-out screencap -p > "$OUT/stuck-$test.png"
+    timeout 60 adb shell am force-stop "$APP"
   fi
   grep -v 'STATUS: \(class\|current\|id\|numtests\)' "$OUT/instrument-$test.txt"
 done
 cat "$OUT"/instrument-*.txt > "$OUT/instrument.txt"
 
-adb logcat -d -v threadtime > "$OUT/logcat.txt"
-adb shell dumpsys gfxinfo "$APP" > "$OUT/gfxinfo.txt"
-adb shell dumpsys media.camera > "$OUT/camera.txt"
+timeout 60 adb logcat -d -v threadtime > "$OUT/logcat.txt"
+timeout 60 adb shell dumpsys gfxinfo "$APP" > "$OUT/gfxinfo.txt"
+timeout 60 adb shell dumpsys media.camera > "$OUT/camera.txt"
 for part in walk originals selftest session; do
-  adb exec-out run-as "$APP" tar c "files/$part" 2>/dev/null | tar x -C "$OUT" 2>/dev/null
+  timeout 60 adb exec-out run-as "$APP" tar c "files/$part" 2>/dev/null | tar x -C "$OUT" 2>/dev/null
 done
 
 echo "== self-test"; cat "$OUT"/files/selftest/* 2>/dev/null | cut -c1-600 | head -200
+echo "== walk"; grep "SightlineWalk" "$OUT/logcat.txt" | cut -c1-300
 echo "== events"; grep -v "analysis.frame" "$OUT/files/walk/events.txt" 2>/dev/null | cut -c1-300 | tail -250
 echo "== app log"; grep -E "AndroidRuntime|SightlineLib|SightlineSelf|FATAL|ANR in app.sightline" "$OUT/logcat.txt" | cut -c1-400 | tail -80
 echo "== camera log"; grep -E " (CXCP|CameraX|ImageCapture|CaptureSession|Camera3-|EmulatedCamera|CameraService|TakePicture)[^ ]* *:| [EW] [^ ]*[Cc]amera" "$OUT/logcat.txt" | cut -c1-330 | grep -v "^.*SightlineCapture.*	at" | head -260

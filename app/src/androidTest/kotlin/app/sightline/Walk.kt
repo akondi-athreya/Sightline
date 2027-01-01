@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -26,6 +27,7 @@ internal fun grantCameraPermission() {
  * them. Works while the camera picture never stops moving, which the Compose test rule does not.
  */
 internal object Walk {
+    private const val TAG = "SightlineWalk"
     private val automation get() = InstrumentationRegistry.getInstrumentation().uiAutomation
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
 
@@ -36,6 +38,7 @@ internal object Walk {
     fun waitFor(text: String, ms: Long = 20_000) = waitUntil("\"$text\" on screen", ms) { sees(text) }
 
     fun waitUntil(what: String, ms: Long = 20_000, done: () -> Boolean) {
+        Log.i(TAG, "waiting for $what")
         val end = SystemClock.uptimeMillis() + ms
         while (!done()) {
             if (SystemClock.uptimeMillis() > end) {
@@ -73,6 +76,7 @@ internal object Walk {
 
     /** Saves what is on screen; CI hands these out with the other results. */
     fun picture(name: String): Bitmap? {
+        Log.i(TAG, "picture $name")
         val shot = automation.takeScreenshot() ?: return null
         val folder = File(context.filesDir, "walk").apply { mkdirs() }
         File(folder, "$name.png").outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
