@@ -32,6 +32,15 @@ class PacingTest {
     }
 
     @Test
+    fun `a hot phone finishes a photo that is nearly framed, but doesn't guide for ever`() {
+        val pacing = Pacing()
+        assertEquals(Do.WORK, pacing.next(1_000, LoopPhase.GUIDING, 1, Strain.HOT))
+        assertEquals(Do.WORK, pacing.next(10_000, LoopPhase.GUIDING, 1, Strain.HOT))
+        assertEquals(Do.PAUSE, pacing.next(11_100, LoopPhase.GUIDING, 1, Strain.HOT))
+        assertEquals(Do.WORK, pacing.next(11_200, LoopPhase.GUIDING, 1, Strain.NONE))
+    }
+
+    @Test
     fun `left alone it slows down, then lets the screen sleep, and a touch wakes it`() {
         val pacing = Pacing()
         pacing.next(1_000, LoopPhase.SEARCHING, 1, Strain.NONE)

@@ -29,6 +29,7 @@ internal class Pacing {
     private var busyAt = 0L
     private var workedAt = 0L
     private var lastBox = -1
+    private var hotSince: Long? = null
 
     /** The user did something, or a new box was found: full speed again. */
     fun busy(nowMs: Long) {
@@ -39,7 +40,13 @@ internal class Pacing {
         if (busyAt == 0L || boxId != lastBox) busyAt = nowMs
         lastBox = boxId
         val waiting = phase == LoopPhase.SEARCHING || phase == LoopPhase.RESTING
-        if (waiting && strain == Strain.HOT) return Do.PAUSE
+        if (strain != Strain.HOT) {
+            hotSince = null
+        } else {
+            // A photo that is nearly framed may be finished, but not for ever.
+            val since = hotSince ?: nowMs.also { hotSince = it }
+            if (waiting || (phase == LoopPhase.GUIDING && nowMs - since > HOT_GUIDE_MS)) return Do.PAUSE
+        }
         val slow = waiting && (strain == Strain.SOME || isIdle(nowMs))
         if (slow && nowMs - workedAt in 0 until SLOW_GAP_MS) return Do.SKIP
         workedAt = nowMs
@@ -54,6 +61,7 @@ internal class Pacing {
     companion object {
         /** A little under ten pictures a second. */
         const val SLOW_GAP_MS = 95L
+        const val HOT_GUIDE_MS = 10_000L
         const val IDLE_MS = 45_000L
         const val FORGOTTEN_MS = 150_000L
     }
