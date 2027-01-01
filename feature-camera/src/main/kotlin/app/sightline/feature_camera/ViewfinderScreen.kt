@@ -268,24 +268,23 @@ private fun Camera(
 
     val zoomTouch = remember(session) {
         object : ZoomTouch {
-            private var wanted = 1f
-            private var settled = 1f
+            private var swipe: ZoomSwipe? = null
+            private var last = 1f
 
             override fun tapped() = zoomToShown(ZoomSteps.tapped(shownZoom(), furthest()))
 
-            override fun swipeStarted() {
-                wanted = shownZoom()
-                settled = wanted
+            override fun swipeStarted(roomUp: Float, roomDown: Float) {
+                last = shownZoom()
+                swipe = ZoomSwipe(last, widest(), furthest(), roomUp, roomDown)
                 driver.hold(LoopDriver.Hand.ZOOM, true)
             }
 
             override fun swiped(up: Float) {
-                wanted = ZoomSteps.swiped(wanted, up, widest(), furthest())
-                val next = ZoomSteps.settled(wanted, widest(), furthest())
-                if (next == settled) return
-                // A tick under the thumb at 1x, 2x and the ends.
-                if (next != wanted) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                settled = next
+                val next = swipe?.move(up) ?: return
+                if (next == last) return
+                // A tick under the thumb at 1x, 2x, 5x and the ends.
+                if (next in ZoomSwipe.STOPS || next == widest() || next == furthest()) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                last = next
                 zoomToShown(next)
             }
 
@@ -373,7 +372,7 @@ internal fun CameraLayout(
         Box(Modifier.fillMaxSize().navigationBarsPadding()) {
             if (turns == 0) CueWords(
                 cue,
-                Modifier.align(Alignment.BottomStart).padding(start = 24.dp, end = 20.dp, bottom = 130.dp),
+                Modifier.align(Alignment.BottomStart).padding(start = 24.dp, end = 20.dp, bottom = 172.dp),
             )
             BottomRow(
                 lastPhoto = lastPhoto,
@@ -517,14 +516,14 @@ private fun BottomShade(modifier: Modifier, words: Boolean) {
             fun up(dp: Int) = (1f - dp.dp.toPx() / size.height).coerceIn(0f, 1f)
             val end = maxOf(PREVIEW_HEIGHT, up(125))
             if (!words) {
-                drawRect(Brush.verticalGradient(up(190) to Color.Transparent, end to Hand.Night))
+                drawRect(Brush.verticalGradient(up(230) to Color.Transparent, end to Hand.Night))
                 return@drawBehind
             }
             drawRect(
                 Brush.verticalGradient(
-                    up(330) to Color.Transparent,
-                    up(225) to Hand.Night.copy(alpha = 0.55f),
-                    minOf(up(150), end) to Hand.Night.copy(alpha = 0.7f),
+                    up(372) to Color.Transparent,
+                    up(267) to Hand.Night.copy(alpha = 0.55f),
+                    minOf(up(192), end) to Hand.Night.copy(alpha = 0.7f),
                     end to Hand.Night,
                 ),
             )
@@ -537,7 +536,7 @@ private fun BottomShade(modifier: Modifier, words: Boolean) {
 private fun TurnedWords(cue: Cue, turns: Int) {
     if (cue == Cue.NONE) return
     // The buttons are on the left when the phone's left side is up, and on the right the other way.
-    val buttons = 150.dp
+    val buttons = 205.dp
     Box(
         Modifier.fillMaxSize().turnedFor(turns).drawBehind {
             fun up(dp: Int) = (1f - dp.dp.toPx() / size.height).coerceIn(0f, 1f)

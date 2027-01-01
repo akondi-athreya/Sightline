@@ -3,6 +3,7 @@ package app.sightline.feature_camera
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -46,13 +47,27 @@ class TouchTest {
     }
 
     @Test
-    fun `a thumb going up zooms in, and the same way down zooms out`() {
-        assertEquals(2f, ZoomSteps.swiped(1f, ZoomSteps.DP_TO_DOUBLE, 1f, 10f), 1e-3f)
-        assertEquals(1f, ZoomSteps.swiped(2f, -ZoomSteps.DP_TO_DOUBLE, 1f, 10f), 1e-3f)
-        assertEquals(10f, ZoomSteps.swiped(8f, 500f, 1f, 10f), 1e-3f)
-        assertEquals(0.6f, ZoomSteps.swiped(1f, -500f, 0.6f, 10f), 1e-3f)
-        assertEquals(1f, ZoomSteps.settled(1.03f, 0.6f, 10f), 0f)
-        assertEquals(1.3f, ZoomSteps.settled(1.3f, 0.6f, 10f), 0f)
+    fun `one short swipe goes from 10x to 1x and back`() {
+        val swipe = ZoomSwipe(10f, 1f, 10f, ZoomSwipe.PLENTY, ZoomSwipe.PLENTY)
+        assertEquals(1f, swipe.move(-95f), 0f)
+        assertEquals("what went too far is forgotten", 1f, swipe.move(-500f), 0f)
+        assertEquals(10f, swipe.move(95f), 0f)
+    }
+
+    @Test
+    fun `with little room below, all of it is still within reach`() {
+        assertEquals(1f, ZoomSwipe(10f, 1f, 10f, 400f, 40f).move(-40f), 0f)
+        assertEquals(0.6f, ZoomSwipe(10f, 0.6f, 10f, 400f, 40f).move(-40f), 0f)
+        assertEquals("but it never jumps at a touch", 1f, ZoomSwipe(10f, 1f, 10f, 400f, 0f).move(-24f), 0f)
+    }
+
+    @Test
+    fun `small steps stay possible, and 1x is easy to hit`() {
+        val swipe = ZoomSwipe(1f, 1f, 10f, 400f, 100f)
+        val small = swipe.move(6f)
+        assertTrue("$small", small in 1.1f..1.25f)
+        assertEquals(1f, ZoomSwipe(2f, 0.6f, 10f, 400f, 100f).move(-26f), 0f)
+        assertEquals("can't zoom", 1f, ZoomSwipe(1f, 1f, 1f, 400f, 100f).move(50f), 0f)
     }
 
     @Test

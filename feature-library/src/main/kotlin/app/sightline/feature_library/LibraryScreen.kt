@@ -39,6 +39,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
@@ -162,6 +164,7 @@ private fun Cell(shot: LibraryShot, cache: ThumbnailCache<String, Bitmap>, longE
         Modifier
             .fillMaxWidth()
             .aspectRatio(CELL_ASPECT_RATIO)
+            .clip(RoundedCornerShape(10.dp))
             .background(Hand.White.copy(alpha = 0.08f))
             .clickable(role = Role.Button, onClickLabel = "Open") { onOpen(shot) }
             .semantics { contentDescription = description },
@@ -184,8 +187,16 @@ private fun OnePhoto(shots: List<LibraryShot>, shot: LibraryShot, onShow: (Libra
         HorizontalPager(pages, Modifier.fillMaxWidth().weight(1f), key = { shots[it].id }, userScrollEnabled = !asking) { page ->
             val shown = shots[page]
             val path = openPathOf(shown)
-            val picture by produceState<Bitmap?>(null, path) { value = LibraryThumbnailLoader.decode(path, 1600) }
-            Box(Modifier.fillMaxSize().padding(12.dp)) {
+            val look = remember(shown.id) { CloserLook() }
+            // The next photo is seen whole, and so is this one when the user comes back.
+            LaunchedEffect(look, pages.settledPage) { if (pages.settledPage != page) look.reset() }
+            val close = look.isClose
+            val picture by produceState<Bitmap?>(null, path, close) {
+                if (value == null) value = LibraryThumbnailLoader.decode(path, 1600)
+                // Looked at closely it needs more of its pixels.
+                if (close) LibraryThumbnailLoader.decode(path, 2600)?.let { value = it }
+            }
+            Box(Modifier.fillMaxSize().closerLook(look, enabled = !asking).padding(12.dp)) {
                 picture?.let { Image(it.asImageBitmap(), cellDescription(shown), Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
             }
         }

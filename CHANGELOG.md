@@ -4,6 +4,15 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.13 — 2027-01-01
+
+- Zoom does more with a small swipe: 10x to 1x in one short move.
+- "Flip" is in the right corner, and 1x sits above the shutter.
+- Rounder corners on your photos.
+- Pinch a saved photo, or tap it twice, to look closer.
+
+Test builds also have a trial under More: "Where to stand".
+
 ## 0.9.12 — 2027-01-01
 
 - "Flip" is at the bottom, next to the shutter.

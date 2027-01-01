@@ -96,6 +96,17 @@ class WalkTest {
             Walk.waitFor("Edit")
             SystemClock.sleep(1_000)
             Walk.picture("09-one-photo")
+            val screen = context.resources.displayMetrics
+            fun tapTwice() {
+                repeat(2) {
+                    Walk.tap(screen.widthPixels * 0.4f, screen.heightPixels * 0.4f)
+                    SystemClock.sleep(90)
+                }
+                SystemClock.sleep(1_500)
+            }
+            tapTwice()
+            Walk.picture("09-closer")
+            tapTwice()
             Walk.swipeLeft()
             Walk.picture("09-swiped")
             Walk.press("Edit")
@@ -161,8 +172,13 @@ class WalkTest {
 
             val dp = context.resources.displayMetrics.density
             if (Walk.sees("Zoom, now")) {
-                Walk.dragUp("Zoom, now", 100 * dp, "23-zooming")
+                Walk.dragUp("Zoom, now", 45 * dp, "23-zooming")
                 Walk.waitUntil("the zoom after the thumb went up") { Walk.label("Zoom, now").let { it != null && it != "Zoom, now 1×" } }
+                // The same way down brings it back, and so does a tap.
+                Walk.dragUp("Zoom, now", -50 * dp, "23-zoomed-out")
+                Walk.waitUntil("1x after the thumb went down") { Walk.label("Zoom, now") == "Zoom, now 1×" }
+                Walk.press("Zoom, now", thenWait = 1_500)
+                Walk.waitUntil("2x after a tap") { Walk.label("Zoom, now") == "Zoom, now 2×" }
                 Walk.press("Zoom, now", thenWait = 1_500)
                 Walk.waitUntil("1x again") { Walk.label("Zoom, now") == "Zoom, now 1×" }
             }

@@ -22,7 +22,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
@@ -58,10 +66,11 @@ import app.sightline.core_ui.hand.HandButton
 import app.sightline.core_ui.hand.HandText
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-/** The last photo, flip, the shutter and the zoom, all where a thumb reaches them. */
+/** The last photo, the shutter and flip in a row, with the zoom above the shutter: all where a thumb reaches them. */
 @Composable
 internal fun BottomRow(
     lastPhoto: Bitmap?,
@@ -74,51 +83,54 @@ internal fun BottomRow(
     turns: Int = 0,
     onFlip: (() -> Unit)? = null,
 ) {
-    BoxWithConstraints(modifier.fillMaxWidth()) {
-        val edge = if (maxWidth < 360.dp) 14.dp else 24.dp
-        Box(
-            Modifier
-                .align(Alignment.CenterStart)
-                .padding(start = edge)
-                .size(if (maxWidth < 360.dp) 48.dp else 56.dp)
-                .testTag(SightlineTestTags.THUMBNAIL)
-                .semantics {
-                    contentDescription = "Your photos"
-                    if (lastPhoto == null) stateDescription = "No new photo yet"
+    Column(modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        if (zoom != null) ZoomButton(zoom, zoomTouch, Modifier.turnedFor(turns), lying = turns % 2 != 0)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val small = maxWidth < 360.dp
+            val edge = if (small) 18.dp else 28.dp
+            val side = if (small) 52.dp else 60.dp
+            Box(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = edge)
+                    .size(side)
+                    .testTag(SightlineTestTags.THUMBNAIL)
+                    .semantics {
+                        contentDescription = "Your photos"
+                        if (lastPhoto == null) stateDescription = "No new photo yet"
+                    }
+                    .clip(RoundedCornerShape(PHOTO_ROUND))
+                    .clickable(role = Role.Button, onClick = onPhotos),
+            ) {
+                if (lastPhoto != null) {
+                    Image(lastPhoto.asImageBitmap(), null, Modifier.fillMaxSize().turnedFor(turns), contentScale = ContentScale.Crop)
                 }
-                .clickable(role = Role.Button, onClick = onPhotos),
-        ) {
-            if (lastPhoto != null) {
-                Image(lastPhoto.asImageBitmap(), null, Modifier.fillMaxSize().turnedFor(turns), contentScale = ContentScale.Crop)
-            } else {
-                Canvas(Modifier.fillMaxSize()) { emptyPhoto() }
+                Canvas(Modifier.fillMaxSize()) { photoEdge(empty = lastPhoto == null) }
             }
-        }
-        Shutter(onShutter, enabled, Modifier.align(Alignment.Center))
-        if (onFlip != null) {
-            // In the middle of the gap between the photo and the shutter.
-            val from = edge + if (maxWidth < 360.dp) 48.dp else 56.dp
-            val gap = maxWidth / 2 - 46.dp - from
-            Box(Modifier.align(Alignment.CenterStart).padding(start = from).width(gap), contentAlignment = Alignment.Center) {
-                HandButton(
-                    text = "Flip",
-                    onClick = onFlip,
-                    size = if (gap < 64.dp) 26.dp else 30.dp,
-                    align = Alignment.Center,
-                    modifier = Modifier.turnedFor(turns).semantics { contentDescription = "Flip the camera" },
-                )
+            Shutter(onShutter, enabled, Modifier.align(Alignment.Center))
+            if (onFlip != null) {
+                Box(Modifier.align(Alignment.CenterEnd).padding(end = edge).size(side), contentAlignment = Alignment.Center) {
+                    HandButton(
+                        text = "Flip",
+                        onClick = onFlip,
+                        size = 32.dp,
+                        align = Alignment.Center,
+                        modifier = Modifier.fillMaxSize().turnedFor(turns).semantics { contentDescription = "Flip the camera" },
+                    )
+                }
             }
-        }
-        if (zoom != null) {
-            ZoomButton(zoom, zoomTouch, Modifier.align(Alignment.CenterEnd).padding(end = edge - 8.dp).turnedFor(turns))
         }
     }
 }
 
+private val PHOTO_ROUND = 14.dp
+
 /** What a thumb can do on the zoom button. */
 internal interface ZoomTouch {
     fun tapped()
-    fun swipeStarted()
+
+    /** There are [roomUp] and [roomDown] dp left for the thumb before the screen ends. */
+    fun swipeStarted(roomUp: Float, roomDown: Float)
 
     /** The thumb went up by this many dp since the last call; down is negative. */
     fun swiped(up: Float)
@@ -127,39 +139,55 @@ internal interface ZoomTouch {
 
 /** The zoom as a word, like "1x". Tap it, or put a thumb on it and go up or down; the thin line says so. */
 @Composable
-private fun ZoomButton(zoom: String, touch: ZoomTouch, modifier: Modifier) {
+private fun ZoomButton(zoom: String, touch: ZoomTouch, modifier: Modifier, lying: Boolean) {
     val density = LocalDensity.current.density
     val now by rememberUpdatedState(touch)
     var swiping by remember { mutableStateOf(false) }
+    var place by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    /** From [at] to the edge of the screen, the way the thumb sees it. */
+    fun room(at: Offset, way: Float): Float {
+        val here = place?.takeIf { it.isAttached } ?: return ZoomSwipe.PLENTY
+        val from = here.localToRoot(at)
+        val step = here.localToRoot(at + Offset(0f, way)) - from
+        val root = here.findRootCoordinates().size
+        val left = if (abs(step.y) > abs(step.x)) {
+            if (step.y > 0) root.height - from.y else from.y
+        } else {
+            if (step.x > 0) root.width - from.x else from.x
+        }
+        return left / density - 16f
+    }
     val reach by animateFloatAsState(if (swiping) 1f else 0f, tween(160), label = "zoom line")
     Box(
         modifier
-            .size(80.dp, 92.dp)
+            .size(if (lying) 84.dp else 104.dp, if (lying) 72.dp else 52.dp)
+            .onGloballyPositioned { place = it }
             .testTag(SightlineTestTags.ZOOM)
             .semantics {
                 contentDescription = "Zoom, now $zoom"
                 fun step(up: Float): Boolean {
-                    now.swipeStarted()
+                    now.swipeStarted(ZoomSwipe.PLENTY, ZoomSwipe.PLENTY)
                     now.swiped(up)
                     now.swipeEnded()
                     return true
                 }
                 customActions = listOf(
-                    CustomAccessibilityAction("Zoom in") { step(ZoomSteps.DP_TO_DOUBLE / 2) },
-                    CustomAccessibilityAction("Zoom out") { step(-ZoomSteps.DP_TO_DOUBLE / 2) },
+                    CustomAccessibilityAction("Zoom in") { step(ZoomSwipe.DP_TO_DOUBLE / 2) },
+                    CustomAccessibilityAction("Zoom out") { step(-ZoomSwipe.DP_TO_DOUBLE / 2) },
                 )
             }
             .clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { now.tapped() }
             .draggable(
                 rememberDraggableState { down -> now.swiped(-down / density) },
                 Orientation.Vertical,
-                onDragStarted = { swiping = true; now.swipeStarted() },
+                onDragStarted = { at -> swiping = true; now.swipeStarted(room(at, -1f), room(at, 1f)) },
                 onDragStopped = { swiping = false; now.swipeEnded() },
             )
             .drawBehind {
                 // A short pen line; it grows while the thumb is on it.
-                val half = (20 + 20 * reach).dp.toPx()
-                val x = size.width - 9.dp.toPx()
+                val half = (14 + 16 * reach).dp.toPx()
+                val x = size.width - (if (lying) 6 else 12).dp.toPx()
                 val line = Path().apply {
                     moveTo(x, center.y - half)
                     cubicTo(x + 1.6.dp.toPx(), center.y - half / 3, x - 1.6.dp.toPx(), center.y + half / 3, x + 0.6.dp.toPx(), center.y + half)
@@ -171,17 +199,19 @@ private fun ZoomButton(zoom: String, touch: ZoomTouch, modifier: Modifier) {
     ) {
         HandText(zoom, 34.dp, color = if (swiping) Hand.Yellow else Hand.White)
         // The thumb hides the button, so the number also shows above it.
-        if (swiping) HandText(zoom, 56.dp, Modifier.wrapContentSize(unbounded = true).offset(y = (-96).dp), color = Hand.Yellow)
+        if (swiping) HandText(zoom, 56.dp, Modifier.wrapContentSize(unbounded = true).offset(y = (-84).dp), color = Hand.Yellow)
     }
 }
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.emptyPhoto() {
-    val inset = 4.dp.toPx()
-    drawRect(
-        Hand.White.copy(alpha = 0.6f),
-        topLeft = androidx.compose.ui.geometry.Offset(inset, inset),
-        size = Rect(0f, 0f, size.width - 2 * inset, size.height - 2 * inset).size,
-        style = Stroke(2.dp.toPx()),
+/** A thin line around the last photo, so that a dark one is still seen; fainter while there is none. */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.photoEdge(empty: Boolean) {
+    val line = 2.dp.toPx()
+    drawRoundRect(
+        Hand.White.copy(alpha = if (empty) 0.6f else 0.9f),
+        topLeft = Offset(line / 2, line / 2),
+        size = Size(size.width - line, size.height - line),
+        cornerRadius = CornerRadius(PHOTO_ROUND.toPx() - line / 2),
+        style = Stroke(line),
     )
 }
 
@@ -264,18 +294,43 @@ internal object ZoomSteps {
         return (if (tenths % 10 == 0) (tenths / 10).toString() else String.format(Locale.ROOT, "%.1f", tenths / 10f)) + "×"
     }
 
-    /** How far a thumb goes to make everything twice as big. */
-    const val DP_TO_DOUBLE = 64f
-
     /** One tap brings 1x back from anywhere; from 1x it goes to 2x. */
     fun tapped(now: Float, max: Float): Float = if (same(now, 1f)) minOf(2f, max) else 1f
 
-    /** [from] after the thumb went up by [dp]. Every dp feels the same, near and far. */
-    fun swiped(from: Float, dp: Float, min: Float, max: Float): Float = (from * 2f.pow(dp / DP_TO_DOUBLE)).coerceIn(min, maxOf(min, max))
-
-    /** [wanted], or a round step it is nearly at, so that 1x is easy to hit. */
-    fun settled(wanted: Float, min: Float, max: Float): Float =
-        (listOf(min, max, 1f, 2f, 5f, 10f).filter { it in min..max }).firstOrNull { abs(wanted / it - 1f) < 0.045f } ?: wanted
-
     fun same(a: Float, b: Float): Boolean = abs(a - b) < 0.05f
+}
+
+/**
+ * One swipe on the zoom button, from [start]. A small way does a lot, and it is always enough: where
+ * the screen ends soon, as below the button, every dp does more. Coming back gives the same zoom again.
+ */
+internal class ZoomSwipe(private val start: Float, private val min: Float, private val max: Float, roomUp: Float, roomDown: Float) {
+    private val upDoubles = log2(max / start).coerceAtLeast(0f)
+    private val downDoubles = log2(start / min).coerceAtLeast(0f)
+    private val upWay = way(upDoubles, roomUp)
+    private val downWay = way(downDoubles, roomDown)
+    private var at = 0f
+
+    private fun way(doubles: Float, room: Float) = minOf(doubles * DP_TO_DOUBLE, room.coerceAtLeast(LEAST_ROOM))
+
+    /** The zoom after the thumb went [up] by so many dp more; it stays a moment at 1x, 2x, 5x and the ends. */
+    fun move(up: Float): Float {
+        // What goes past the end is forgotten, so turning round answers at once.
+        at = (at + up).coerceIn(-downWay, upWay)
+        val perDp = if (at >= 0f) safe(upDoubles, upWay) else safe(downDoubles, downWay)
+        val zoom = (start * 2f.pow(at * perDp)).coerceIn(min, maxOf(min, max))
+        return STOPS.plus(listOf(min, max)).filter { it in min..max }
+            .minByOrNull { abs(log2(zoom / it)) }
+            ?.takeIf { abs(log2(zoom / it)) <= (if (it == 1f) 3.5f else 1.5f) * perDp } ?: zoom
+    }
+
+    private fun safe(doubles: Float, way: Float) = if (way <= 0f) 0f else doubles / way
+
+    companion object {
+        /** So far for twice as big: 1x to 10x in a centimetre and a half. */
+        const val DP_TO_DOUBLE = 28f
+        const val PLENTY = 400f
+        private const val LEAST_ROOM = 24f
+        val STOPS = listOf(1f, 2f, 5f)
+    }
 }

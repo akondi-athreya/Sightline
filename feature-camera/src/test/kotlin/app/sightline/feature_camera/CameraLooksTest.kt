@@ -142,7 +142,7 @@ class CameraLooksTest {
     private fun Stage(loop: State<LoopState>, behind: Bitmap? = null, turns: Int = 0, spot: LightSpot? = null) {
         val photo = remember { behind ?: picture() }
         val state = loop.value
-        CameraLayout(state.cue, null, "1x", true, {}, {}, NoTouch, {}, {}, turns) {
+        CameraLayout(state.cue, if (turns == 0 && spot == null) remember { Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF6A8CA8.toInt()) } } else null, "1×", true, {}, {}, NoTouch, {}, {}, turns) {
             Box(Modifier.fillMaxWidth().fillMaxHeight(PREVIEW_HEIGHT)) {
                 Image(photo.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 Spotlight(loop, { loop.value.box }, false, Modifier.fillMaxSize())
@@ -184,7 +184,7 @@ class CameraLooksTest {
 
     private object NoTouch : ZoomTouch {
         override fun tapped() = Unit
-        override fun swipeStarted() = Unit
+        override fun swipeStarted(roomUp: Float, roomDown: Float) = Unit
         override fun swiped(up: Float) = Unit
         override fun swipeEnded() = Unit
     }
