@@ -55,8 +55,10 @@ object Floor {
     /**
      * @param up the way up, seen from the camera, one long.
      * @param share how much of the distance is left after the walk: 0.5 is halfway.
+     * @param goal how far from the feet to end up, once an earlier tap has settled that. Without it
+     *   every tap would ask for half of what is left, and the walk would never end.
      */
-    fun spot(ray: Vec, up: Vec, share: Float): Answer {
+    fun spot(ray: Vec, up: Vec, share: Float, goal: Float? = null): Answer {
         val down = -(up dot ray)
         if (down < 0.01f) return Answer.NotFloor
         val feet = ray * (HELD_AT_M / down)
@@ -64,14 +66,16 @@ object Floor {
         val way = feet - under
         val distance = way.length
         if (distance > FURTHEST_M) return Answer.TooFar(distance)
-        val middle = under + way * (1 - share)
+        // Never below nothing: nobody is sent backwards.
+        val walk = (distance - (goal ?: (distance * share))).coerceAtLeast(0f)
         val ahead = if (distance < 0.01f) Vec(1f, 0f, 0f).cross(up).unit() else way.unit()
         val side = up.cross(ahead)
+        val middle = under + ahead * walk
         val ring = (0 until 40).map {
             val angle = (it * 2 * PI / 40).toFloat()
             middle + ahead * (RING_M * cos(angle)) + side * (RING_M * sin(angle))
         }
-        return Answer.Spot(ring, distance, distance * (1 - share))
+        return Answer.Spot(ring, distance, walk)
     }
 }
 

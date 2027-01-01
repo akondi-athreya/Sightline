@@ -72,6 +72,20 @@ class FloorTest {
     }
 
     @Test
+    fun `tapping again after walking counts down to there`() {
+        val hold = lookingDown(12f)
+        fun at(metres: Float): Floor.Answer.Spot {
+            // The ray to the floor that far away, straight ahead.
+            val down = kotlin.math.atan(Floor.HELD_AT_M / metres) - 12 * PI.toFloat() / 180
+            return Floor.spot(lens.ray(500f, 900f + 1000f * kotlin.math.tan(down)), hold.up, 0.5f, if (metres == 10f) null else 5f) as Floor.Answer.Spot
+        }
+        assertEquals(5f, at(10f).walk, 0.02f)
+        assertEquals(2.5f, at(7.5f).walk, 0.02f)
+        assertEquals(0f, at(5f).walk, 0.02f)
+        assertEquals("never backwards", 0f, at(4f).walk, 0f)
+    }
+
+    @Test
     fun `strange lens facts are not believed`() {
         assertTrue(Lens.isSane(0.908f))
         assertFalse(Lens.isSane(null))
@@ -83,7 +97,7 @@ class FloorTest {
     fun `a tap draws the circle`() {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
         activity.setContent {
-            SpotLayer(lookingDown(12f), { width -> Lens(width * 1.2f, width / 2, width * 0.95f) }, 0.525f) {}
+            SpotLayer(lookingDown(12f), { width -> Lens(width * 1.2f, width / 2, width * 0.95f) }, 0.525f, { 1f }) {}
         }
         val view = activity.findViewById<View>(android.R.id.content)
         fun settle() = repeat(10) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50)) }

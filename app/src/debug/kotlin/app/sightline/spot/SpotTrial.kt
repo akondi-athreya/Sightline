@@ -78,43 +78,49 @@ object SpotTrial {
                 }
             },
             viewAspect = from.viewAspect,
+            zoom = { from.zoom },
             onClose = { driver = null },
         )
     }
 }
 
+private const val ASK = "Tap where the feet touch the floor"
 private val Orange = Color(0xFFFF8A1F)
 
 @Composable
-internal fun SpotLayer(hold: Hold?, lens: (Float) -> Lens?, viewAspect: Float, onClose: () -> Unit) {
+internal fun SpotLayer(hold: Hold?, lens: (Float) -> Lens?, viewAspect: Float, zoom: () -> Float, onClose: () -> Unit) {
     var share by remember { mutableFloatStateOf(0.5f) }
     var feet by remember { mutableStateOf<Vec?>(null) }
-    var says by remember { mutableStateOf("Tap where the feet touch the floor") }
+    // How far away the feet were at the first tap; the goal is a share of that, also after walking.
+    var first by remember { mutableStateOf<Float?>(null) }
+    var taps by remember { mutableStateOf(0) }
+    var says by remember { mutableStateOf(ASK) }
     val now by androidx.compose.runtime.rememberUpdatedState(hold)
 
     fun answer(): Floor.Answer? {
         val held = now ?: return null
-        return feet?.let { Floor.spot(held.seen(it), held.up, share) }
+        return feet?.let { Floor.spot(held.seen(it), held.up, share, first?.times(share)) }
     }
 
     fun tell(at: Offset?, by: Lens?) {
         val answer = answer()
+        if (first == null && answer is Floor.Answer.Spot) first = answer.distance
         says = when (answer) {
             null -> says
             Floor.Answer.NotFloor -> "That isn't on the floor. Tap lower"
             is Floor.Answer.TooFar -> "Too far away for this"
             is Floor.Answer.Spot -> (answer.walk / Floor.STEP_M).roundToInt().let {
-                if (it < 1) "You're there" else "About $it step${if (it == 1) "" else "s"}, then tap the feet again"
+                if (answer.walk <= Floor.STEP_M / 2) "You're there" else "About ${maxOf(it, 1)} step${if (it <= 1) "" else "s"}, then tap the feet again"
             }
         }
         val up = now?.up
         Trace.info(
             Trace.AREA_UI, "spot.tapped",
             String.format(
-                Locale.ROOT, "at=%.0f,%.0f focal=%.0f up=%.3f,%.3f,%.3f share=%.2f distance=%.2f walk=%.2f",
+                Locale.ROOT, "at=%.0f,%.0f focal=%.0f up=%.3f,%.3f,%.3f share=%.2f distance=%.2f walk=%.2f goal=%.2f tap=%d zoom=%.2f",
                 at?.x ?: -1f, at?.y ?: -1f, by?.focal ?: -1f, up?.x ?: 0f, up?.y ?: 0f, up?.z ?: 0f, share,
                 (answer as? Floor.Answer.Spot)?.distance ?: (answer as? Floor.Answer.TooFar)?.distance ?: -1f,
-                (answer as? Floor.Answer.Spot)?.walk ?: -1f,
+                (answer as? Floor.Answer.Spot)?.walk ?: -1f, first?.times(share) ?: -1f, taps, zoom(),
             ),
         )
     }
@@ -131,6 +137,7 @@ internal fun SpotLayer(hold: Hold?, lens: (Float) -> Lens?, viewAspect: Float, o
                     else -> {
                         // Kept as a way to look in a world that stays still, so the phone may turn.
                         feet = held.world(by.ray(at.x, at.y))
+                        taps++
                         tell(at, by)
                     }
                 }
@@ -156,9 +163,16 @@ internal fun SpotLayer(hold: Hold?, lens: (Float) -> Lens?, viewAspect: Float, o
             Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Hand.Night).navigationBarsPadding().padding(20.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            HandButton("Close", onClose)
+            HandButton("Close", onClose, size = 28.dp)
+            if (feet != null) HandButton("New subject", size = 28.dp, onClick = {
+                feet = null
+                first = null
+                taps = 0
+                says = ASK
+            })
             HandButton(
-                if (share == 0.5f) "Go halfway" else if (share > 0.5f) "Go a third" else "Go two thirds",
+                size = 28.dp,
+                text = if (share == 0.5f) "Go halfway" else if (share > 0.5f) "Go a third" else "Go two thirds",
                 onClick = {
                     share = if (share == 0.5f) 1 / 3f else if (share < 0.5f) 2 / 3f else 0.5f
                     if (feet != null) tell(null, null)
