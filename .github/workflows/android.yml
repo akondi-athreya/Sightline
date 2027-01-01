@@ -104,9 +104,10 @@ jobs:
       matrix:
         include:
           # The oldest Android we support, a small screen, little memory, two slow cores.
-          - { phone: basic, api: 28, profile: 'Nexus S', cores: 2, ram: 2048M, heap: 192M }
-          - { phone: mid, api: 31, profile: pixel_5, cores: 4, ram: 3072M, heap: 256M }
-          - { phone: flagship, api: 36, profile: pixel_7_pro, cores: 4, ram: 4096M, heap: 512M }
+          # The virtual room crashes the emulator on this Android, so it gets the plain test camera.
+          - { phone: basic, api: 28, profile: 'Nexus S', cores: 2, ram: 2048M, heap: 192M, camera: emulated }
+          - { phone: mid, api: 31, profile: pixel_5, cores: 4, ram: 3072M, heap: 256M, camera: virtualscene }
+          - { phone: flagship, api: 36, profile: pixel_7_pro, cores: 4, ram: 4096M, heap: 512M, camera: virtualscene }
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -160,7 +161,7 @@ jobs:
           emulator-boot-timeout: 900
           emulator-options: >-
             -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
-            -no-snapshot -camera-back virtualscene -camera-front emulated
+            -no-snapshot -camera-back ${{ matrix.camera }} -camera-front emulated
           script: bash .github/emulator.sh
 
       - name: Upload the emulator diagnostics

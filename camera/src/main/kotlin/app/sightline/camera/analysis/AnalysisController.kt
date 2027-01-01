@@ -111,6 +111,8 @@ class AnalysisController(
      *
      * The thread is created lazily, so a session that never receives a frame never costs one.
      */
+    private val frameClock = FrameClock()
+
     private val analysisExecutor: ThreadPoolExecutor = object : ThreadPoolExecutor(
         1,
         1,
@@ -366,7 +368,9 @@ class AnalysisController(
             // angle - the raw angle is carried separately for FrameMapper.
             rotationDegrees = imageInfo.rotationDegrees,
             // ImageProxy reports nanoseconds; the coach works in milliseconds.
-            timestampMs = imageInfo.timestamp / NANOS_PER_MILLI,
+            timestampMs = frameClock.timeNs(
+                imageInfo.timestamp, SystemClock.elapsedRealtimeNanos(), SystemClock.uptimeMillis() * NANOS_PER_MILLI,
+            ) / NANOS_PER_MILLI,
             sensorOrientation = sensorOrientation,
             readColour = { size -> if (frame.isReleased) null else readColour(proxy, size) },
         )
