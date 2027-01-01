@@ -28,6 +28,7 @@ internal fun grantCameraPermission() {
  */
 internal object Walk {
     private const val TAG = "SightlineWalk"
+    private var forgotAt = 0L
     private val automation get() = InstrumentationRegistry.getInstrumentation().uiAutomation
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
 
@@ -120,8 +121,13 @@ internal object Walk {
             for (i in 0 until node.childCount) add(node.getChild(i))
         }
         // Android hands out remembered screens, and a missed event leaves an old one there for good. Setting
-        // the service info again makes it forget them, on every version.
-        automation.serviceInfo = automation.serviceInfo
+        // the service info again makes it forget them, on every version. Not at every look: the app then
+        // describes its whole screen anew, which keeps a slow phone too busy to answer.
+        val now = SystemClock.uptimeMillis()
+        if (now - forgotAt > 5_000) {
+            forgotAt = now
+            automation.serviceInfo = automation.serviceInfo
+        }
         add(automation.rootInActiveWindow)
         return out
     }

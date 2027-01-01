@@ -7,7 +7,7 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 ## 0.9.11 — 2027-01-01
 
 - New versions come to you: a pop-up offers them, downloads and installs.
-- Nothing is photographed behind the pop-up.
+- No photo is taken by itself behind the pop-up or a share sheet.
 
 Test builds only. The release app has no internet permission.
 

@@ -204,7 +204,10 @@ private fun Camera(
     }
     LaunchedEffect(grid) { settings.grid = grid }
     LaunchedEffect(flash) { settings.flash = flash }
-    LaunchedEffect(moreOpen, covered) { driver.active = !moreOpen && !covered }
+    // Behind a share sheet or another box of Android's the camera still runs, but nobody is aiming it.
+    val life by owner.lifecycle.currentStateFlow.collectAsState()
+    val inFront = life.isAtLeast(Lifecycle.State.RESUMED)
+    LaunchedEffect(moreOpen, covered, inFront) { driver.active = !moreOpen && !covered && inFront }
     LaunchedEffect(flash, capabilities) {
         session.flashMode = if (hasFlash) flash else ImageCapture.FLASH_MODE_OFF
     }
