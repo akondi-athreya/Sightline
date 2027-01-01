@@ -147,7 +147,7 @@ private fun Camera(
         onSessionReady(session)
         onDispose {
             driver.close()
-            session.stop()
+            session.close()
         }
     }
     DisposableEffect(owner, driver) {

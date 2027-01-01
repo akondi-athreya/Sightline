@@ -19,7 +19,10 @@ class WalkTest {
     private val context: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val originals get() = File(context.filesDir, "originals")
 
-    private fun photos() = originals.list { _, name -> name.endsWith(".jpg") && ".thumb" !in name && ".photo" !in name }?.size ?: 0
+    /** Photos that have really arrived; the file exists, empty, from the moment the shutter is pressed. */
+    private fun photos() = originals.listFiles { file ->
+        file.name.endsWith(".jpg") && listOf(".thumb", ".photo", "-edited").none { it in file.name } && file.length() > 0
+    }?.size ?: 0
 
     /** What the app itself wrote down, for the CI log. */
     @org.junit.After
@@ -82,9 +85,8 @@ class WalkTest {
             Walk.press("Take the photo now", thenWait = 0)
             Walk.press("Your photos")
             Walk.waitFor("Photo from")
-            SystemClock.sleep(3_000)
-            assertTrue("the last photo was lost", photos() > again)
-            assertEquals(photos(), Walk.words().count { it.startsWith("Photo from") })
+            Walk.waitUntil("the last photo", 30_000) { photos() > again }
+            Walk.waitUntil("all ${photos()} photos in the library") { Walk.words().count { it.startsWith("Photo from") } == photos() }
             Walk.picture("08-photos")
 
             // Open the newest one, give it a look, save it, then delete it.

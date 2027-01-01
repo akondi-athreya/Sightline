@@ -38,6 +38,7 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -122,6 +123,8 @@ class CaptureController(
     private val galleryPublisher: GalleryPublisher = MediaStoreWriter(context),
     private val legacyWritePermissionRequester: LegacyWritePermissionRequester =
         ActivityLegacyWritePermissionRequester(context),
+    /** The camera never answered; it needs opening again. */
+    private val onStuck: () -> Unit = {},
     private val onCaptureAbandoned: ((CaptureOutcome) -> Unit)? = null,
     private val imageCaptureProvider: () -> ImageCapture?,
 ) {
@@ -255,7 +258,8 @@ class CaptureController(
         // is reclaimed by the retention sweep after its grace window, which is a delay; a deleted
         // photo is not.
         val outcome = try {
-            takePicture(imageCapture, outputFile)
+            withTimeoutOrNull(PICTURE_TIMEOUT_MS) { takePicture(imageCapture, outputFile) }
+                ?: SaveOutcome(uri = null, error = TimeoutException("no picture after $PICTURE_TIMEOUT_MS ms")).also { onStuck() }
         } catch (cancellation: CancellationException) {
             throw cancellation
         }
@@ -650,6 +654,9 @@ class CaptureController(
         /** IMG_1.jpg is the whole photo, IMG_1.photo.jpg the part that was framed. */
         const val PHOTO_SUFFIX = ".photo.jpg"
         const val MAX_NAME_ATTEMPTS = 8
+
+        /** Night modes of slow phones take a few seconds; past this the camera is stuck. */
+        const val PICTURE_TIMEOUT_MS = 12_000L
 
         /**
          * How long a capture waits for the storage prompt before treating it as refused.

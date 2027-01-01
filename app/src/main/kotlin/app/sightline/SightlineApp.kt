@@ -61,7 +61,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 private const val MESSAGE_MS = 4_000L
 
 /** A slow phone needs a second or two for a picture; a stuck camera must not lock the button. */
-private const val PICTURE_WAIT_MS = 5_000L
+private const val PICTURE_WAIT_MS = 4_000L
 
 private val UriSaver: Saver<MutableState<Uri?>, String> = Saver(
     save = { it.value?.toString().orEmpty() },
@@ -100,6 +100,7 @@ fun SightlineApp(
     val captureController = remember(context) {
         CaptureController(
             context = context,
+            onStuck = { scope.launch { session?.restart() } },
             // The screen went away while the photo was being saved; it still belongs in the library.
             onCaptureAbandoned = { library.record(it.result) },
             imageCaptureProvider = { session?.imageCapture },
@@ -118,9 +119,14 @@ fun SightlineApp(
 
     val onCapture: suspend (PhotoCut?) -> Boolean = { cut ->
         picturesComing.update { it + 1 }
+        val camera = session
+        camera?.pictureIsComing()
         val isIn = AtomicBoolean(false)
         val result = captureController.capture(cut) {
-            if (isIn.compareAndSet(false, true)) picturesComing.update { it - 1 }
+            if (isIn.compareAndSet(false, true)) {
+                picturesComing.update { it - 1 }
+                camera?.pictureIsIn()
+            }
         }
         when (result) {
             is CaptureResult.Success -> {

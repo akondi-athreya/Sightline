@@ -111,7 +111,7 @@ import kotlin.math.abs
  */
 class CameraSession(
     private val context: Context,
-    private val lifecycleOwner: LifecycleOwner,
+    host: LifecycleOwner,
     private val previewView: PreviewView,
     initialLensFacing: Int = CameraSelector.LENS_FACING_BACK,
 ) {
@@ -334,6 +334,8 @@ class CameraSession(
             return zoomState.minZoomRatio..zoomState.maxZoomRatio
         }
 
+    private val lifecycleOwner = PatientLifecycle(host)
+
     private val lifecycleObserver: DefaultLifecycleObserver = object : DefaultLifecycleObserver {
         override fun onDestroy(owner: LifecycleOwner) {
             // The host is going away for good: release the sensor now instead of waiting for GC,
@@ -370,6 +372,24 @@ class CameraSession(
             applyTargetRotation()
         }
     }
+
+    /** Stops for good; call it on the main thread. This session can't be started again. */
+    fun close() {
+        stop()
+        lifecycleOwner.close()
+    }
+
+    /** Opens the camera afresh, for when it has stopped answering. */
+    suspend fun restart() {
+        Trace.warn(Trace.AREA_CAMERA, "session.restart")
+        stop()
+        start()
+    }
+
+    /** Keeps the camera open until [pictureIsIn], even if the app leaves the screen meanwhile. */
+    fun pictureIsComing() = lifecycleOwner.hold()
+
+    fun pictureIsIn() = lifecycleOwner.release()
 
     /**
      * Binds preview and capture to the host lifecycle.
