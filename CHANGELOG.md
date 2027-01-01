@@ -4,6 +4,16 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.14 — 2027-01-01
+
+- Better picks: it says "Try another spot" on blank walls and dull places much more often.
+- It no longer thinks it sees a person where there is nobody.
+- Tap twice again and you get a different suggestion.
+- No white border around your last photo.
+
+"Next spot?" shows when you stay at a photo you just took. One new model (`frame_picker.tflite`) replaces two,
+and EfficientDet-Lite0 finds people and things. Measured on a computer only so far: project_docs/04.
+
 ## 0.9.13 — 2027-01-01
 
 - Zoom does more with a small swipe: 10x to 1x in one short move.
