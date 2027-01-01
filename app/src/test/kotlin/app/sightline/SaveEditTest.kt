@@ -79,8 +79,17 @@ class SaveEditTest {
     }
 
     @Test
-    fun `when the gallery is full the edit is not called saved`() {
+    fun `when the gallery doesn't take it, the edit is still kept in the app`() {
         gallery.open = false
+        assertTrue(wiring.saveEdit("a", PhotoEdit(Look.BOLD), gallery))
+        val kept = wiring.find("a")!!
+        assertNull(kept.editedGalleryUri)
+        assertTrue(File(kept.editedPath!!).isFile)
+    }
+
+    @Test
+    fun `an edit of a photo that can't be read is not called saved`() {
+        taken.writeText("not a photo")
         assertFalse(wiring.saveEdit("a", PhotoEdit(Look.BOLD), gallery))
         assertEquals(taken.path, wiring.find("a")!!.shownPath)
         assertEquals(listOf("IMG_1.jpg"), originals.list()!!.toList())

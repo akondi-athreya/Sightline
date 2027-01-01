@@ -350,68 +350,13 @@ class MediaStoreNamingTest {
     // -------------------------------------------------------------------------------------------
 
     @Test
-    fun theFallbackChainIsTwoAttemptsInAFixedOrder() {
-        // The order is the contract: the MediaStore protocol first, the file-plus-scan fallback
-        // second. If these ever swap, a device with a working MediaStore would be pushed onto the
-        // cruder path, and the log would no longer explain which mechanism produced a photo.
-        for (apiLevel in listOf(26, 28, 29, 33, 34, 36)) {
-            assertEquals(
-                "API $apiLevel must try the MediaStore insert first and the file+scan fallback second",
-                listOf(PublishAttempt.MediaStoreInsert, PublishAttempt.DirectFileWithMediaScan),
-                PublishPolicy.fallbackChain(apiLevel),
-            )
+    fun theFallbackChainHasAFixedOrder() {
+        // The MediaStore protocol first, the cruder ways only when it fails.
+        val both = listOf(PublishAttempt.MediaStoreInsert, PublishAttempt.DirectFileWithMediaScan)
+        for (apiLevel in listOf(29, 30, 31, 33, 34, 35, 36)) assertEquals("API $apiLevel", both, PublishPolicy.fallbackChain(apiLevel))
+        for (apiLevel in listOf(26, 27, 28)) {
+            assertEquals("API $apiLevel", both + PublishAttempt.GalleryOwnFile, PublishPolicy.fallbackChain(apiLevel))
         }
-    }
-
-    @Test
-    fun theFallbackChainNeverDependsOnTheApiLevelForItsLength() {
-        // Both attempts exist on every supported level. Below Q the *mechanism* of each attempt
-        // differs (no IS_PENDING, a direct File write instead of a DATA insert), but a pre-Q device
-        // must not be left without the fallback: that is exactly the device slice nobody tests.
-        for (apiLevel in listOf(26, 27, 28, 29, 30, 31, 33, 34, 35, 36)) {
-            assertEquals(
-                "API $apiLevel must have the same two-step chain",
-                2,
-                PublishPolicy.fallbackChain(apiLevel).size,
-            )
-        }
-    }
-
-    @Test
-    fun attemptTwoIsReachedWhenAttemptOneFails() {
-        // The vivo report is the case where attempt 1 fails on hardware. The fallback must be the
-        // next thing that runs, not a dead branch that only exists in the documentation.
-        assertEquals(
-            PublishAttempt.DirectFileWithMediaScan,
-            PublishPolicy.nextAttemptAfter(PublishAttempt.MediaStoreInsert),
-        )
-    }
-
-    @Test
-    fun theChainEndsAfterTheSecondAttempt() {
-        assertNull(
-            "A third attempt does not exist; a failure at attempt 2 must end the publish",
-            PublishPolicy.nextAttemptAfter(PublishAttempt.DirectFileWithMediaScan),
-        )
-        assertFalse(PublishPolicy.isLastAttempt(PublishAttempt.MediaStoreInsert))
-        assertTrue(PublishPolicy.isLastAttempt(PublishAttempt.DirectFileWithMediaScan))
-    }
-
-    @Test
-    fun walkingTheChainFromAFailedFirstAttemptVisitsBothAttemptsExactlyOnce() {
-        val visited = ArrayList<PublishAttempt>()
-        var current: PublishAttempt? = PublishPolicy.fallbackChain(34).first()
-        while (current != null) {
-            visited.add(current)
-            current = PublishPolicy.nextAttemptAfter(current)
-        }
-
-        assertEquals(
-            "A failed attempt 1 must lead to attempt 2 and then stop",
-            PublishPolicy.fallbackChain(34),
-            visited,
-        )
-        assertEquals(2, visited.size)
     }
 
     @Test

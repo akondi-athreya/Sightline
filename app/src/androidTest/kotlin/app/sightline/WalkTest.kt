@@ -104,10 +104,10 @@ class WalkTest {
             Walk.picture("11-edit-light")
             Walk.press("Save")
             Walk.waitUntil("the edited photo in storage", 60_000) { originals.list()!!.any { "-edited-" in it } }
-            Walk.waitFor("Your photos", 60_000)
+            // Saving goes back to the photo, now edited.
+            Walk.waitFor("Delete", 60_000)
             SystemClock.sleep(1_000)
-            Walk.picture("12-photos-after-edit")
-            Walk.press("Photo from")
+            Walk.picture("12-photo-after-edit")
             Walk.press("Delete")
             Walk.waitFor("Delete this photo?")
             Walk.picture("13-delete")

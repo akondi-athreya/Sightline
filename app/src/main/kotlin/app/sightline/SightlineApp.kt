@@ -191,7 +191,14 @@ fun SightlineApp(
                         EditScreen(
                             photo = File(shot.framedPath),
                             start = PhotoEdit.fromText(shot.recipeJson),
-                            onSave = { edit -> withContext(libraryWorker) { library.saveEdit(shot.id, edit, PhoneGallery(context)) } },
+                            onSave = { edit ->
+                                val (saved, inGallery) = withContext(libraryWorker) {
+                                    val saved = library.saveEdit(shot.id, edit, PhoneGallery(context))
+                                    saved to (library.find(shot.id)?.let { it.editedPath == null || it.editedGalleryUri != null } ?: true)
+                                }
+                                if (saved && !inGallery) message = "Saved here, but not in your gallery"
+                                saved
+                            },
                             onClose = { destination = SightlineDestination.Library },
                         )
                     }

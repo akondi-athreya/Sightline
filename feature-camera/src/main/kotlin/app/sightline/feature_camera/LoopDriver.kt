@@ -83,6 +83,7 @@ class LoopDriver(
     private var lastTimeMs = 0L
     private var wasActive = true
     private var paused = false
+    private var warm = false
 
     fun start() {
         motion.start()
@@ -166,6 +167,11 @@ class LoopDriver(
         paused = false
 
         val gray = GrayImage.fromLuma(frame.luma, frame.width, frame.height, frame.rotationDegrees) ?: return
+        if (!warm) {
+            warm = true
+            warmUp(Scene(frame, gray))
+            return
+        }
         val front = isFront()
         val capabilities = session.capabilities.value
         val range = session.zoomRange
@@ -196,6 +202,14 @@ class LoopDriver(
         mutableState.value = loop.state
         carryOut(effects)
         reportPace()
+    }
+
+    /** Loads both models before they are needed, so the first look is as quick as the next ones. */
+    private fun warmUp(scene: SceneView) {
+        val from = SystemClock.elapsedRealtime()
+        people.find(scene)
+        model.rate(scene, listOf(DetectRect.FULL))
+        Trace.info(Trace.AREA_COACH, "models.ready", (SystemClock.elapsedRealtime() - from).toString() + " ms")
     }
 
     private fun sensedSince(fromMs: Long, toMs: Long, width: Int, zoom: Float, front: Boolean): SceneShift? {

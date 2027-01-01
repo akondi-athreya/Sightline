@@ -337,6 +337,8 @@ internal class LibraryWiring(
     /**
      * Puts [edit] into a full size copy of the photo and into the gallery, in place of an earlier
      * edited copy. The photo as taken stays. Call it on a background thread.
+     *
+     * @return true when the edit is safe in the app, also when the gallery did not take a copy.
      */
     fun saveEdit(id: String, edit: PhotoEdit, gallery: Gallery): Boolean {
         val entry = find(id) ?: return false
@@ -357,12 +359,6 @@ internal class LibraryWiring(
             return false
         }
         val published = edited?.let { gallery.add(it, entry.capturedAt) }
-        if (edited != null && published == null) {
-            log("edit not saved: the gallery did not take it")
-            edited.delete()
-            File(thumbnail).delete()
-            return false
-        }
         try {
             store.updateShot(id) {
                 it.copy(
