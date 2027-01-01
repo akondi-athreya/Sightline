@@ -25,6 +25,8 @@ The first test app of v1: almost everything inside is new.
 - New library and editor in the same hand. Edits go to the gallery and can be changed later.
 
 **All phones**
+- Hold the phone sideways for a wide photo: the words turn with you, the box is chosen for the wide
+  view and the photo opens upright.
 - CI walks through the app on a basic (Android 9), a mid (Android 12) and a flagship (Android 16)
   virtual phone.
 - Leaving right after the shutter keeps the photo; a camera that stops answering is opened again;

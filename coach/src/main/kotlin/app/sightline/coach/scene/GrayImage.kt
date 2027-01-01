@@ -26,6 +26,23 @@ class GrayImage(val width: Int, val height: Int, val pixels: FloatArray) {
     /** Share of pixels that are crushed to black. */
     fun blackShare(): Float = pixels.count { it < BLACK_LEVEL } / pixels.size.toFloat()
 
+    /** This picture turned clockwise by [quarters]. */
+    fun turned(quarters: Int): GrayImage {
+        val n = Math.floorMod(quarters, 4)
+        if (n == 0) return this
+        val w = if (n == 2) width else height
+        val h = if (n == 2) height else width
+        val out = FloatArray(w * h)
+        for (y in 0 until h) for (x in 0 until w) {
+            out[y * w + x] = when (n) {
+                1 -> pixels[(height - 1 - x) * width + y]
+                2 -> pixels[(height - 1 - y) * width + width - 1 - x]
+                else -> pixels[x * width + width - 1 - y]
+            }
+        }
+        return GrayImage(w, h, out)
+    }
+
     /** Half the size in both directions, each pixel the mean of four. */
     fun half(): GrayImage {
         val w = max(1, width / 2)

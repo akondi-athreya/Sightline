@@ -43,6 +43,24 @@ class SceneFrameFinderTest {
     }
 
     @Test
+    fun `held sideways the photo is wide and the person still whole and upright`() {
+        for (turns in listOf(1, 3)) for (x in listOf(0.35f, 0.5f, 0.65f)) {
+            // Seen upright: a wide picture, someone standing in it.
+            val person = DetectRect(x - 0.05f, 0.35f, x + 0.05f, 0.7f)
+            val lying = object : SceneView {
+                override val gray = GrayImage(128, 96, FloatArray(96 * 128) { 100f })
+                override val subject = person
+                override val turns = turns
+            }
+            val box = SceneFrameFinder().find(lying, FindRequest(visible, FrameShape.THREE_FOUR))!!
+            val seen = box.rotatedQuarterTurns(turns)
+            assertEquals("wide as seen", 4f / 3f, seen.width * 4f / 3f / seen.height, 0.005f)
+            assertTrue("$seen", seen.left <= person.left && seen.right >= person.right)
+            assertTrue("$seen", seen.top < person.top && seen.bottom >= person.bottom)
+        }
+    }
+
+    @Test
     fun `the model picks in a scene without people`() {
         val wanted = DetectRect(0.5f, 0.5f, 1f, 1f)
         val ranker = CropRanker { _, boxes -> FloatArray(boxes.size) { -kotlin.math.abs(boxes[it].cx - wanted.cx) } }

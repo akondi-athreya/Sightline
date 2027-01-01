@@ -105,6 +105,11 @@ class CameraLooksTest {
             }
             Stage(states)
         }
+        for (turns in 1..3) for (cue in listOf(Cue.RIGHT, Cue.TRY_ELSEWHERE)) {
+            screen("held$turns-$cue") {
+                Stage(remember { mutableStateOf(LoopState(LoopPhase.GUIDING, DetectRect(0.06f, 0.2f, 0.9f, 0.75f), cue, 1)) }, turns = turns)
+            }
+        }
         screen("intro") { Intro({}) }
         screen("intro-bigtext", "w360dp-h640dp-xhdpi", 2f) { Intro({}) }
         for ((name, text) in listOf("" to 1f, "-bigtext" to 2f)) {
@@ -127,10 +132,10 @@ class CameraLooksTest {
     private fun Stage(state: LoopState) = Stage(remember { mutableStateOf(state) })
 
     @Composable
-    private fun Stage(loop: State<LoopState>, behind: Bitmap? = null) {
+    private fun Stage(loop: State<LoopState>, behind: Bitmap? = null, turns: Int = 0) {
         val photo = remember { behind ?: picture() }
         val state = loop.value
-        CameraLayout(state.cue, null, "1x", true, {}, {}, {}, {}) {
+        CameraLayout(state.cue, null, "1x", true, {}, {}, {}, {}, turns) {
             Box(Modifier.fillMaxWidth().fillMaxHeight(PREVIEW_HEIGHT)) {
                 Image(photo.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 Spotlight(loop, { loop.value.box }, false, Modifier.fillMaxSize())

@@ -11,7 +11,9 @@ adb install -r -t app/build/outputs/apk/debug/app-debug.apk || exit 1
 adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk || exit 1
 adb logcat -G 16M
 adb logcat -c
-for test in WalkTest SelfTestInstrumentedTest; do
+for test in WalkTest SidewaysTest SelfTestInstrumentedTest; do
+  # Gravity along the phone's side: someone holds it sideways.
+  if [ "$test" = SidewaysTest ]; then timeout 30 adb emu sensor set acceleration 9.81:0:0; fi
   timeout 600 adb shell am instrument -w -r -e class "$APP.$test" \
     "$APP.test/androidx.test.runner.AndroidJUnitRunner" > "$OUT/instrument-$test.txt"
   if [ $? -eq 124 ]; then
@@ -23,6 +25,7 @@ for test in WalkTest SelfTestInstrumentedTest; do
     timeout 60 adb exec-out screencap -p > "$OUT/stuck-$test.png"
     timeout 60 adb shell am force-stop "$APP"
   fi
+  if [ "$test" = SidewaysTest ]; then timeout 30 adb emu sensor set acceleration 0:9.81:0; fi
   grep -v 'STATUS: \(class\|current\|id\|numtests\)' "$OUT/instrument-$test.txt"
 done
 cat "$OUT"/instrument-*.txt > "$OUT/instrument.txt"
@@ -50,7 +53,7 @@ echo "== camera log"; grep -E " (CXCP|CameraX|ImageCapture|CaptureSession|Camera
 echo "== frames"; head -40 "$OUT/gfxinfo.txt"
 
 if ! grep -q "Monkey finished" "$OUT/monkey.txt"; then echo "RANDOM TAPS FAILED" >> "$OUT/instrument.txt"; fi
-if grep -q 'RANDOM TAPS FAILED\|FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || [ "$(grep -c 'OK (' "$OUT/instrument.txt")" -ne 2 ]; then
+if grep -q 'RANDOM TAPS FAILED\|FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || [ "$(grep -c 'OK (' "$OUT/instrument.txt")" -ne 3 ]; then
   echo "EMULATOR CHECK FAILED"
   exit 1
 fi

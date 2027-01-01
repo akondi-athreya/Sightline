@@ -387,6 +387,21 @@ class CameraSession(
         start()
     }
 
+    /**
+     * Quarter turns clockwise the phone is held at, compared with its screen. Photos taken from now
+     * on are upright for a phone held that way; the preview and the loop don't change. Main thread.
+     */
+    var photoTurns: Int = 0
+        set(value) {
+            field = value
+            imageCaptureUseCase?.targetRotation = photoRotation(currentDisplayRotation())
+        }
+
+    /** Quarter turns of the screen itself. Main thread. */
+    val displayTurns: Int get() = currentDisplayRotation()
+
+    private fun photoRotation(display: Int): Int = Math.floorMod(display - photoTurns, 4)
+
     /** The flash setting; it survives a restart and a change of camera. */
     @Volatile
     var flashMode: Int = ImageCapture.FLASH_MODE_OFF
@@ -1056,7 +1071,7 @@ class CameraSession(
 
         val rotation = currentDisplayRotation()
         preview.targetRotation = rotation
-        imageCapture.targetRotation = rotation
+        imageCapture.targetRotation = photoRotation(rotation)
         // The analysis use case needs the rotation too. ImageProxy.imageInfo.rotationDegrees is
         // composed from this target rotation and the sensor orientation, so leaving it at
         // ROTATION_0 would hand the detector frames that claim to be upright in every orientation -
@@ -1373,7 +1388,7 @@ class CameraSession(
     private fun applyTargetRotation() {
         val rotation = currentDisplayRotation()
         previewUseCase?.targetRotation = rotation
-        imageCaptureUseCase?.targetRotation = rotation
+        imageCaptureUseCase?.targetRotation = photoRotation(rotation)
         // Analysis last, and only if it is bound: this is what keeps `ImageProxy.rotationDegrees`
         // honest after the user turns the phone, so the detector's boxes stay aligned with what is
         // on screen instead of drifting by a quarter turn.

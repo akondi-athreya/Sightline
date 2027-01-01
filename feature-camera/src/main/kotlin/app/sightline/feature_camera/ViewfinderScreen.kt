@@ -143,7 +143,9 @@ private fun Camera(
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             scope.launch {
                 capturing = true
-                made.captured(safely { capture(BoxCut(ask.box, ask.seen)) })
+                val turns = made.pictureTurns
+                session.photoTurns = made.turns
+                made.captured(safely { capture(BoxCut(ask.box.rotatedQuarterTurns(turns), ask.seen.turned(turns))) })
                 capturing = false
             }
         }
@@ -216,6 +218,7 @@ private fun Camera(
         driver.userCapture()
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         val wanted = shape
+        session.photoTurns = driver.turns
         scope.launch {
             driver.captured(safely { capture(wanted?.let(::shapeCut)) })
             capturing = false
@@ -238,6 +241,7 @@ private fun Camera(
                 }
             },
             onMore = { moreOpen = true },
+            turns = driver.turns,
         ) {
             CameraPicture(preview, driver, loop, grid, onPinch = { factor -> zoomTo((session.zoomRatio.value ?: 1f) * factor) })
         }
@@ -284,14 +288,16 @@ internal fun CameraLayout(
     onShutter: () -> Unit,
     onZoom: () -> Unit,
     onMore: () -> Unit,
+    turns: Int = 0,
     picture: @Composable () -> Unit,
 ) {
     Box(Modifier.fillMaxSize()) {
         picture()
-        BottomShade(Modifier.align(Alignment.BottomCenter))
+        BottomShade(Modifier.align(Alignment.BottomCenter), words = turns == 0)
         TopShade(Modifier.align(Alignment.TopCenter))
+        if (turns != 0) TurnedWords(cue, turns)
         Box(Modifier.fillMaxSize().navigationBarsPadding()) {
-            CueWords(
+            if (turns == 0) CueWords(
                 cue,
                 Modifier.align(Alignment.BottomStart).padding(start = 24.dp, end = 20.dp, bottom = 130.dp),
             )
@@ -303,6 +309,7 @@ internal fun CameraLayout(
                 onShutter = onShutter,
                 onZoom = onZoom,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp),
+                turns = turns,
             )
         }
         HandButton(
@@ -313,7 +320,8 @@ internal fun CameraLayout(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .statusBarsPadding()
-                .padding(end = 12.dp)
+                .padding(end = 12.dp, top = if (turns == 0) 0.dp else 12.dp)
+                .turnedFor(turns)
                 .testTag(SightlineTestTags.MORE),
         )
     }
@@ -340,7 +348,7 @@ private suspend fun safely(capture: suspend () -> Boolean): Boolean = try {
 }
 
 private fun shapeCut(shape: FrameShape) = PhotoCut { photo ->
-    PhotoArea.middle(shape.ratio, photo.width, photo.height)
+    PhotoArea.middle(if (photo.width > photo.height) 1f / shape.ratio else shape.ratio, photo.width, photo.height)
 }
 
 @Composable
@@ -406,12 +414,16 @@ private fun CameraPicture(
 
 /** The picture fades out behind the words and the buttons, so both are readable over anything. */
 @Composable
-private fun BottomShade(modifier: Modifier) {
+private fun BottomShade(modifier: Modifier, words: Boolean) {
     Box(
         modifier.fillMaxSize().drawBehind {
             // Measured from the bottom like the words are, so it reaches them on every screen.
             fun up(dp: Int) = (1f - dp.dp.toPx() / size.height).coerceIn(0f, 1f)
             val end = maxOf(PREVIEW_HEIGHT, up(125))
+            if (!words) {
+                drawRect(Brush.verticalGradient(up(190) to Color.Transparent, end to Hand.Night))
+                return@drawBehind
+            }
             drawRect(
                 Brush.verticalGradient(
                     up(330) to Color.Transparent,
@@ -422,6 +434,36 @@ private fun BottomShade(modifier: Modifier) {
             )
         },
     )
+}
+
+/** The words along the lower edge as seen by someone holding the phone sideways, clear of the buttons. */
+@Composable
+private fun TurnedWords(cue: Cue, turns: Int) {
+    if (cue == Cue.NONE) return
+    // The buttons are on the left when the phone's left side is up, and on the right the other way.
+    val buttons = 150.dp
+    Box(
+        Modifier.fillMaxSize().turnedFor(turns).drawBehind {
+            fun up(dp: Int) = (1f - dp.dp.toPx() / size.height).coerceIn(0f, 1f)
+            drawRect(
+                Brush.verticalGradient(
+                    up(120) to Color.Transparent,
+                    up(74) to Hand.Night.copy(alpha = 0.6f),
+                    1f to Hand.Night.copy(alpha = 0.75f),
+                ),
+            )
+        },
+    ) {
+        CueWords(
+            cue.heldAt(turns),
+            Modifier.align(Alignment.BottomStart).navigationBarsPadding().padding(
+                start = if (turns == 1) buttons else 32.dp,
+                end = if (turns == 3) buttons else 96.dp,
+                bottom = if (turns == 2) 96.dp else 12.dp,
+            ),
+            size = 56.dp,
+        )
+    }
 }
 
 /** The same at the top, softer: "More" and the clock would vanish on a white wall. */

@@ -51,6 +51,7 @@ internal fun BottomRow(
     onShutter: () -> Unit,
     onZoom: () -> Unit,
     modifier: Modifier = Modifier,
+    turns: Int = 0,
 ) {
     Box(modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
         Box(
@@ -65,7 +66,7 @@ internal fun BottomRow(
                 .clickable(role = Role.Button, onClick = onPhotos),
         ) {
             if (lastPhoto != null) {
-                Image(lastPhoto.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                Image(lastPhoto.asImageBitmap(), null, Modifier.fillMaxSize().turnedFor(turns), contentScale = ContentScale.Crop)
             } else {
                 Canvas(Modifier.fillMaxSize()) { emptyPhoto() }
             }
@@ -79,7 +80,8 @@ internal fun BottomRow(
                 align = Alignment.Center,
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .size(64.dp, 56.dp)
+                    .size(64.dp, if (turns % 2 == 0) 56.dp else 64.dp)
+                    .turnedFor(turns)
                     .testTag(SightlineTestTags.ZOOM)
                     .semantics { contentDescription = "Zoom, now $zoom" },
             )

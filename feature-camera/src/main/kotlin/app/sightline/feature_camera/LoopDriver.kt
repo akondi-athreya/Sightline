@@ -6,6 +6,7 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.camera.core.CameraSelector
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.sightline.camera.analysis.AnalysisFrame
@@ -48,6 +49,7 @@ class LoopDriver(
     private val main = Handler(Looper.getMainLooper())
     private val asks = ConcurrentLinkedQueue<(FramingLoop) -> List<LoopEffect>>()
     private val motion = MotionSensor(context)
+    private val hold = PhoneHold(context, { session.displayTurns }) { turns = it }
     private val strain = PhoneStrain(context)
     private val pacing = Pacing()
     private val people = PersonFinder(context)
@@ -74,6 +76,13 @@ class LoopDriver(
     @Volatile
     var active: Boolean = true
 
+    /** Quarter turns clockwise the phone is held at, compared with its screen. */
+    var turns: Int by mutableIntStateOf(0)
+        private set
+
+    /** The same for the camera's picture, which the selfie camera sees from the other side. */
+    val pictureTurns: Int get() = if (isFront()) (4 - turns) % 4 else turns
+
     /** Set while a test clip is being recorded. */
     var clip: ClipWriter? by mutableStateOf(null)
 
@@ -87,6 +96,7 @@ class LoopDriver(
 
     fun start() {
         motion.start()
+        hold.start()
         strain.start()
         session.setAnalyzer(::onFrame)
     }
@@ -94,6 +104,7 @@ class LoopDriver(
     fun stop() {
         session.setAnalyzer(null)
         motion.stop()
+        hold.stop()
         strain.stop()
         mutableForgotten.value = false
         asks.add { it.reset(); emptyList() }
@@ -169,7 +180,7 @@ class LoopDriver(
         val gray = GrayImage.fromLuma(frame.luma, frame.width, frame.height, frame.rotationDegrees) ?: return
         if (!warm) {
             warm = true
-            warmUp(Scene(frame, gray))
+            warmUp(Scene(frame, gray, 0))
             return
         }
         val front = isFront()
@@ -189,14 +200,14 @@ class LoopDriver(
         }
 
         val zoom = session.zoomRatio.value ?: 1f
-        val scene = Scene(frame, gray)
+        val scene = Scene(frame, gray, pictureTurns)
         val sensed = sensedSince(lastTimeMs, frame.timestampMs, gray.width, zoom, front)
         // Times from the picture itself: when the app was held up, the loop must see the gap.
         lastTimeMs = frame.timestampMs
         clip?.frame(gray, frame.timestampMs, zoom, sensed)
         val effects = loop.onFrame(LoopFrame(ScenePicture(gray), frame.timestampMs, zoom, scene, sensed))
         if (scene.looked) {
-            clip?.look(scene.colour(CropModel.SIDE), loop.state.box)
+            clip?.look(frame.colour(CropModel.SIDE), loop.state.box)
             Trace.info(Trace.AREA_COACH, "look.took", (SystemClock.elapsedRealtime() - scene.lookedAt).toString() + " ms")
         }
         mutableState.value = loop.state
@@ -242,7 +253,8 @@ class LoopDriver(
         }
     }
 
-    private inner class Scene(private val frame: AnalysisFrame, override val gray: GrayImage) : SceneView {
+    private inner class Scene(private val frame: AnalysisFrame, picture: GrayImage, override val turns: Int) : SceneView {
+        override val gray: GrayImage by lazy { picture.turned(turns) }
         private val colours = HashMap<Int, IntArray?>()
         var looked = false
             private set
@@ -255,10 +267,18 @@ class LoopDriver(
             people.find(this)
         }
 
-        override fun colour(size: Int): IntArray? = colours.getOrPut(size) { frame.colour(size) }
+        override fun colour(size: Int): IntArray? = colours.getOrPut(size) { frame.colour(size)?.let { turnedSquare(it, size, turns) } }
     }
 
-    private companion object {
+    internal companion object {
+        /** A [side] x [side] picture turned clockwise by [quarters]. */
+        fun turnedSquare(pixels: IntArray, side: Int, quarters: Int): IntArray = when (Math.floorMod(quarters, 4)) {
+            0 -> pixels
+            1 -> IntArray(pixels.size) { pixels[(side - 1 - it % side) * side + it / side] }
+            2 -> IntArray(pixels.size) { pixels[pixels.size - 1 - it] }
+            else -> IntArray(pixels.size) { pixels[it % side * side + side - 1 - it / side] }
+        }
+
         /** All three camera streams are 4:3, so upright pictures are 3:4. */
         const val PICTURE_ASPECT = 3f / 4f
 

@@ -22,6 +22,12 @@ interface SceneView {
 
     /** The whole picture in colour, squeezed to [size] x [size], packed 0xRRGGBB; null without colour. */
     fun colour(size: Int): IntArray? = null
+
+    /**
+     * Quarter turns clockwise from the camera's picture to this view. Not 0 when the phone is held
+     * sideways: the loop keeps working on the picture as the screen shows it, a finder sees up as up.
+     */
+    val turns: Int get() = 0
 }
 
 /**
@@ -30,7 +36,10 @@ interface SceneView {
  */
 data class FindRequest(val visible: DetectRect, val shape: FrameShape?)
 
-/** Chooses the part of a scene that makes the best photo, or null when nothing is good enough. */
+/**
+ * Chooses the part of a scene that makes the best photo, or null when nothing is good enough.
+ * The request and the answer are in the camera's picture, whatever way the scene is turned.
+ */
 fun interface FrameFinder {
     fun find(scene: SceneView, request: FindRequest): DetectRect?
 }

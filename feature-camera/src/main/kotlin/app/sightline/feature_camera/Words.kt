@@ -12,6 +12,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.sightline.coach.loop.Cue
 import app.sightline.core_ui.hand.HandText
@@ -32,6 +33,14 @@ internal fun Cue.words(): String = when (this) {
     Cue.TOO_HOT -> "Cooling down"
 }
 
+private val AROUND = listOf(Cue.RIGHT, Cue.DOWN, Cue.LEFT, Cue.UP)
+
+/** The same direction on the screen, named by someone holding the phone turned clockwise by [turns] quarters. */
+internal fun Cue.heldAt(turns: Int): Cue {
+    val at = AROUND.indexOf(this)
+    return if (at < 0) this else AROUND[Math.floorMod(at + turns, 4)]
+}
+
 /** Clockwise degrees from pointing right, or null for words that aren't a direction. */
 internal fun Cue.arrowDegrees(): Float? = when (this) {
     Cue.RIGHT -> 0f
@@ -43,7 +52,7 @@ internal fun Cue.arrowDegrees(): Float? = when (this) {
 
 /** The one big word, with an arrow when it is a direction. Read aloud by a screen reader. */
 @Composable
-internal fun CueWords(cue: Cue, modifier: Modifier = Modifier) {
+internal fun CueWords(cue: Cue, modifier: Modifier = Modifier, size: Dp = 80.dp) {
     val words = cue.words()
     if (words.isEmpty()) return
     Row(
@@ -56,8 +65,8 @@ internal fun CueWords(cue: Cue, modifier: Modifier = Modifier) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        HandText(words, 80.dp, Modifier.weight(1f, fill = false), maxGrowth = 1f)
+        HandText(words, size, Modifier.weight(1f, fill = false), maxGrowth = 1f)
         val degrees = cue.arrowDegrees()
-        if (degrees != null) Canvas(Modifier.size(72.dp)) { arrow(degrees) }
+        if (degrees != null) Canvas(Modifier.size(size * 0.9f)) { arrow(degrees) }
     }
 }
