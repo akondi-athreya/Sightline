@@ -224,6 +224,53 @@ class WalkTest {
         }
     }
 
+    /** What was asked for and built before must still be there in every new version. */
+    @Test
+    fun earlierAsksStillWork() {
+        grantCameraPermission()
+        app.sightline.feature_camera.IntroSeen.set(context)
+        app.sightline.update.Updates.source = null
+        val dp = context.resources.displayMetrics.density
+
+        // The camera's own words, which change by themselves, lie under the panel.
+        fun settings() = Walk.words().filter { Regex("Flash|Shape|Grid|On|Off|Auto|[0-9]+:[0-9]+").containsMatchIn(it) }
+        var panel = emptyList<String>()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            Walk.waitFor("Take the photo now")
+            SystemClock.sleep(3_000)
+
+            // A thumb finds flip in the right corner, and the zoom above the shutter.
+            val shutter = Walk.bounds("Take the photo now")
+            val flip = Walk.bounds("Flip the camera")
+            assertTrue("flip $flip, shutter $shutter", flip.left >= shutter.right && flip.centerY() in shutter.top..shutter.bottom)
+            if (Walk.sees("Zoom, now")) {
+                val zoom = Walk.bounds("Zoom, now")
+                assertTrue("zoom $zoom, shutter $shutter", zoom.centerY() < shutter.top)
+                // All the way in, and one short swipe all the way out.
+                Walk.dragUp("Zoom, now", 130 * dp, "50-zoomed-in")
+                Walk.waitUntil("10x") { Walk.label("Zoom, now") == "Zoom, now 10×" }
+                Walk.dragUp("Zoom, now", -110 * dp, "50-zoomed-out")
+                Walk.waitUntil("1x after one swipe") { Walk.label("Zoom, now") == "Zoom, now 1×" }
+            }
+
+            Walk.press("More")
+            Walk.waitFor("Grid")
+            val before = settings()
+            Walk.press("Grid")
+            Walk.press("Shape")
+            Walk.waitUntil("other settings") { settings().let { it != before && it.isNotEmpty() } }
+            SystemClock.sleep(1_000)
+            panel = settings()
+        }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            Walk.waitFor("Take the photo now")
+            Walk.press("More")
+            Walk.waitFor("Grid")
+            Walk.waitUntil("the settings from before, $panel") { settings() == panel }
+            Walk.picture("51-settings-kept")
+        }
+    }
+
     /** A slow phone answers Back late, and a second press then leaves the app: press once, and wait for an answer. */
     private fun backToCamera() {
         for (i in 1..4) {

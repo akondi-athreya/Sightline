@@ -113,6 +113,8 @@ internal object Walk {
         SystemClock.sleep(600)
     }
 
+    fun bounds(text: String): Rect = Rect().also { find(text)!!.getBoundsInScreen(it) }
+
     fun label(text: String): String? = find(text)?.label()
 
     fun shell(command: String) {
