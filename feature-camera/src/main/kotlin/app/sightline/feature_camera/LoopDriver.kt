@@ -5,6 +5,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.camera.core.CameraSelector
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import app.sightline.camera.analysis.AnalysisFrame
 import app.sightline.camera.session.CameraSession
 import app.sightline.coach.ViewMapping
@@ -72,8 +75,7 @@ class LoopDriver(
     var active: Boolean = true
 
     /** Set while a test clip is being recorded. */
-    @Volatile
-    var clip: ClipWriter? = null
+    var clip: ClipWriter? by mutableStateOf(null)
 
     @Volatile
     private var closed = false

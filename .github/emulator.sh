@@ -12,7 +12,7 @@ adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.
 adb logcat -G 16M
 adb logcat -c
 for test in WalkTest SelfTestInstrumentedTest; do
-  timeout 420 adb shell am instrument -w -r -e class "$APP.$test" \
+  timeout 600 adb shell am instrument -w -r -e class "$APP.$test" \
     "$APP.test/androidx.test.runner.AndroidJUnitRunner" > "$OUT/instrument-$test.txt"
   if [ $? -eq 124 ]; then
     echo "INSTRUMENTATION_FAILED: $test was stuck" >> "$OUT/instrument-$test.txt"
@@ -28,6 +28,14 @@ done
 cat "$OUT"/instrument-*.txt > "$OUT/instrument.txt"
 
 timeout 60 adb logcat -d -v threadtime > "$OUT/logcat.txt"
+timeout 60 adb logcat -c
+
+# Random taps and swipes: nothing may crash or freeze.
+timeout 400 adb shell monkey -p "$APP" -s 7 --throttle 120 --pct-syskeys 0 --pct-rotation 0 -v 2000 > "$OUT/monkey.txt" 2>&1
+echo "== random taps"; grep -E "CRASH|ANR|NOT RESPONDING|Short Msg|Long Msg|Events injected|finished|aborted|^// +at " "$OUT/monkey.txt" | head -40
+
+timeout 60 adb logcat -d -v threadtime > "$OUT/logcat-taps.txt"
+grep -A25 "FATAL EXCEPTION\|ANR in app.sightline" "$OUT/logcat-taps.txt" | cut -c1-250 | head -80
 timeout 60 adb shell dumpsys gfxinfo "$APP" > "$OUT/gfxinfo.txt"
 timeout 60 adb shell dumpsys media.camera > "$OUT/camera.txt"
 for part in walk originals selftest session; do
@@ -41,7 +49,8 @@ echo "== app log"; grep -E "AndroidRuntime|SightlineLib|SightlineSelf|FATAL|ANR 
 echo "== camera log"; grep -E " (CXCP|CameraX|ImageCapture|CaptureSession|Camera3-|EmulatedCamera|CameraService|TakePicture)[^ ]* *:| [EW] [^ ]*[Cc]amera" "$OUT/logcat.txt" | cut -c1-330 | grep -v "^.*SightlineCapture.*	at" | grep -v "UseCaseCameraState\|RequestControlImpl\|UseCase \|resolveSpecs" | tail -200
 echo "== frames"; head -40 "$OUT/gfxinfo.txt"
 
-if grep -q 'FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || [ "$(grep -c 'OK (' "$OUT/instrument.txt")" -ne 2 ]; then
+if ! grep -q "Monkey finished" "$OUT/monkey.txt"; then echo "RANDOM TAPS FAILED" >> "$OUT/instrument.txt"; fi
+if grep -q 'RANDOM TAPS FAILED\|FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || [ "$(grep -c 'OK (' "$OUT/instrument.txt")" -ne 2 ]; then
   echo "EMULATOR CHECK FAILED"
   exit 1
 fi

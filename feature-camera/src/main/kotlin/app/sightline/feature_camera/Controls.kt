@@ -116,7 +116,7 @@ private fun Shutter(onClick: () -> Unit, enabled: Boolean, modifier: Modifier) {
     }
 }
 
-/** One line of the More panel: what it is, and what it is set to now. */
+/** One line of the More panel: a setting with its [value], or something to do, which closes the panel. */
 data class MoreItem(val name: String, val value: String? = null, val onClick: () -> Unit)
 
 /** Everything that isn't needed for most photos, one tap away. Covers the camera while open. */
@@ -144,7 +144,10 @@ internal fun MorePanel(items: List<MoreItem>, onClose: () -> Unit, modifier: Mod
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .clickable(role = Role.Button, onClick = item.onClick)
+                        .clickable(role = Role.Button) {
+                            item.onClick()
+                            if (item.value == null) onClose()
+                        }
                         .heightIn(min = 56.dp)
                         .padding(horizontal = 24.dp),
                 ) {

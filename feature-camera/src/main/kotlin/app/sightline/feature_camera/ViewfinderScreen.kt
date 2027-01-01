@@ -61,6 +61,7 @@ import app.sightline.coach.loop.LoopPhase
 import app.sightline.coach.loop.LoopState
 import app.sightline.core_ui.hand.Hand
 import app.sightline.core_ui.hand.HandButton
+import app.sightline.core_ui.hand.HandText
 import app.sightline.trace.Trace
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -235,6 +236,13 @@ private fun Camera(
         ) {
             CameraPicture(preview, driver, loop, grid, onPinch = { factor -> zoomTo((session.zoomRatio.value ?: 1f) * factor) })
         }
+
+        if (driver.clip != null) HandText(
+            "Recording a clip",
+            26.dp,
+            Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 24.dp, top = 44.dp),
+            color = Hand.Yellow,
+        )
 
         if (moreOpen) MorePanel(
             items = buildList {

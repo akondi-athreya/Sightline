@@ -4,6 +4,32 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.9 — 2027-01-01
+
+The first test app of v1: almost everything inside is new.
+
+**The loop**
+- The box sits on the right thing and sticks to the scene. It used to be drawn turned by 90 degrees.
+- Hold still and it looks by itself; bring the box to the middle and it takes exactly one photo.
+- Light never blocks a photo, a failed photo is tried again, and zoom stays where the sensor is sharp.
+- The saved photo is the box, lined up again after the shot. The whole photo is kept next to it.
+
+**Choosing the photo**
+- A model trained on photos that people rated picks the frame, in any scene. A person stays whole.
+- On 200 rated photos the app's choice scores 3.38 of 5, the biggest frame 3.07.
+
+**The look**
+- Everything turns grey except the photo, in a hand-drawn yellow box, with one handwritten word.
+  Slow phones darken the outside instead.
+- Three buttons; flash, selfie camera, shape and grid are behind "More".
+- New library and editor in the same hand. Edits go to the gallery and can be changed later.
+
+**All phones**
+- CI walks through the app on a basic (Android 9), a mid (Android 12) and a flagship (Android 16)
+  virtual phone.
+- Leaving right after the shutter keeps the photo; a camera that stops answering is opened again;
+  cameras with a broken clock work; a hot phone rests.
+
 ## 0.9.8 — 2026-12-26
 
 The build with the new UI and the fixed frame logic.

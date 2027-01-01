@@ -28,7 +28,7 @@ class WalkTest {
     @org.junit.After
     fun keepEvents() {
         File(context.filesDir, "walk").apply { mkdirs() }.resolve("events.txt")
-            .writeText(Trace.snapshot().joinToString("\n", transform = TraceReport::formatLine))
+            .appendText(Trace.snapshot().joinToString("\n", transform = TraceReport::formatLine))
     }
 
     @Test
@@ -119,5 +119,71 @@ class WalkTest {
             assertEquals(androidx.lifecycle.Lifecycle.State.RESUMED, activity.state)
             assertTrue(photos() >= 1)
         }
+    }
+
+    /** Everything behind the More button, both cameras and the zoom. */
+    @Test
+    fun everyButton() {
+        grantCameraPermission()
+        app.sightline.feature_camera.IntroSeen.set(context)
+        val reports = File(context.filesDir, "session")
+
+        ActivityScenario.launch(MainActivity::class.java).use {
+            Walk.waitFor("Take the photo now")
+            SystemClock.sleep(3_000)
+
+            fun more(item: String) {
+                Walk.press("More")
+                Walk.press(item, thenWait = 1_500)
+            }
+
+            more("Record a test clip")
+            Walk.waitFor("Recording a clip")
+            Walk.picture("20-recording")
+            SystemClock.sleep(4_000)
+            more("Stop and send the clip")
+            SystemClock.sleep(2_000)
+            Walk.picture("21-send-clip")
+            val clips = context.filesDir.walk().filter { it.extension == "slc" }.toList()
+            assertTrue("no clip: ${reports.list()?.toList()}", clips.isNotEmpty() && clips.all { it.length() > 10_000 })
+            backToCamera()
+
+            more("Send a report")
+            SystemClock.sleep(2_000)
+            Walk.picture("22-send-report")
+            backToCamera()
+
+            if (Walk.sees("Zoom, now")) Walk.press("Zoom, now", thenWait = 1_500)
+            Walk.picture("23-zoomed")
+
+            more("Use the selfie camera")
+            SystemClock.sleep(6_000)
+            Walk.picture("24-selfie")
+            val before = photos()
+            Walk.press("Take the photo now")
+            Walk.waitUntil("a selfie in storage", 45_000) { photos() > before }
+            more("Use the back camera")
+            SystemClock.sleep(3_000)
+            Walk.picture("25-back-camera")
+
+            more("Camera facts")
+            SystemClock.sleep(2_000)
+            Walk.picture("26-camera-facts")
+            backToCamera()
+
+            more("Self-test")
+            SystemClock.sleep(2_000)
+            Walk.picture("27-self-test")
+            backToCamera()
+        }
+    }
+
+    private fun backToCamera() {
+        for (i in 1..4) {
+            if (Walk.sees("Take the photo now")) return
+            Walk.back()
+            SystemClock.sleep(1_000)
+        }
+        Walk.waitFor("Take the photo now")
     }
 }
