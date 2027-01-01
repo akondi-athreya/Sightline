@@ -63,7 +63,10 @@ internal class PatientLifecycle(private val host: LifecycleOwner) : LifecycleOwn
     }
 
     private companion object {
-        /** Android lets an app that has just left the screen use the camera a little longer. */
-        const val LONGEST_WAIT_MS = 4_000L
+        /**
+         * A slow phone can need this long for a picture. Android lets an app that has just left the
+         * screen use the camera for about a minute, and another camera app simply takes it over.
+         */
+        const val LONGEST_WAIT_MS = 15_000L
     }
 }

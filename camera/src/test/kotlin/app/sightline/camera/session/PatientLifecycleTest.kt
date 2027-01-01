@@ -45,7 +45,7 @@ class PatientLifecycleTest {
     fun `it doesn't wait forever`() {
         patient.hold()
         host.lifecycle.currentState = State.CREATED
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(5))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(16))
         assertEquals(State.CREATED, now)
     }
 
@@ -54,7 +54,7 @@ class PatientLifecycleTest {
         patient.hold()
         host.lifecycle.currentState = State.CREATED
         host.lifecycle.currentState = State.RESUMED
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(5))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(16))
         patient.release()
         assertEquals(State.RESUMED, now)
     }
