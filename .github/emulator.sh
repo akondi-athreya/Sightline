@@ -11,9 +11,21 @@ adb install -r -t app/build/outputs/apk/debug/app-debug.apk || exit 1
 adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk || exit 1
 adb logcat -G 16M
 adb logcat -c
-timeout 900 adb shell am instrument -w -r \
-  -e class "$APP.WalkTest,$APP.SelfTestInstrumentedTest" \
-  "$APP.test/androidx.test.runner.AndroidJUnitRunner" | tee "$OUT/instrument.txt"
+for test in WalkTest SelfTestInstrumentedTest; do
+  timeout 420 adb shell am instrument -w -r -e class "$APP.$test" \
+    "$APP.test/androidx.test.runner.AndroidJUnitRunner" > "$OUT/instrument-$test.txt"
+  if [ $? -eq 124 ]; then
+    echo "INSTRUMENTATION_FAILED: $test was stuck" >> "$OUT/instrument-$test.txt"
+    adb root > /dev/null; sleep 3; adb wait-for-device
+    adb shell "debuggerd -j \$(pidof $APP)" > "$OUT/stuck-$test.txt" 2>&1
+    echo "== $test is stuck here"
+    grep -A45 -E '^"(main|Instr:|sightline|DefaultDispatcher|CameraX|pool-)' "$OUT/stuck-$test.txt" | head -400
+    adb exec-out screencap -p > "$OUT/stuck-$test.png"
+    adb shell am force-stop "$APP"
+  fi
+  grep -v 'STATUS: \(class\|current\|id\|numtests\)' "$OUT/instrument-$test.txt"
+done
+cat "$OUT"/instrument-*.txt > "$OUT/instrument.txt"
 
 adb logcat -d -v threadtime > "$OUT/logcat.txt"
 adb shell dumpsys gfxinfo "$APP" > "$OUT/gfxinfo.txt"
@@ -26,7 +38,7 @@ echo "== self-test"; cat "$OUT"/files/selftest/* 2>/dev/null | cut -c1-600 | hea
 echo "== app log"; grep -E "AndroidRuntime|Sightline|FATAL|ANR in app.sightline" "$OUT/logcat.txt" | cut -c1-400 | tail -300
 echo "== frames"; head -40 "$OUT/gfxinfo.txt"
 
-if grep -q 'FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || ! grep -q 'OK (' "$OUT/instrument.txt"; then
+if grep -q 'FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || [ "$(grep -c 'OK (' "$OUT/instrument.txt")" -ne 2 ]; then
   echo "EMULATOR CHECK FAILED"
   exit 1
 fi
