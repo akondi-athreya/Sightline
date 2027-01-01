@@ -227,7 +227,7 @@ data class LibraryAfterDelete(
 )
 
 /** The line shown when a delete did not happen. */
-fun deleteFailedNotice(reason: String): String = "Could not delete that shot. $reason"
+fun deleteFailedNotice(reason: String): String = "That photo couldn't be deleted. $reason"
 
 /**
  * Applies [outcome] to this state.

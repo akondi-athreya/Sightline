@@ -261,14 +261,9 @@ class LibraryStateTest {
     // ---- the accessibility label ---------------------------------------------------------------
 
     @Test
-    fun theCellLabelNamesTheDateAndBothGestures() {
-        val captured = Instant.parse("2026-12-21T14:32:00Z").toEpochMilli()
-
-        val label = cellDescription(shot("a", captured))
-
-        assertTrue(label.contains("21 Dec 2026, 14:32"))
-        assertTrue(label.contains("Tap to open"))
-        assertTrue(label.contains("Press and hold to delete"))
+    fun theCellLabelNamesTheDate() {
+        val shot = LibraryShot.of(ShotEntry(id = "a", originalPath = "/a.jpg", capturedAt = 1_000_000_000_000L))
+        assertEquals("Photo from " + shotStamp(1_000_000_000_000L), cellDescription(shot))
     }
 
     @Test

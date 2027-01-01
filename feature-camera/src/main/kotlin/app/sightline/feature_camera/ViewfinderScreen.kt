@@ -1,7 +1,6 @@
 package app.sightline.feature_camera
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
@@ -50,8 +49,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import app.sightline.core_ui.hand.Notice
 import app.sightline.camera.photo.PhotoArea
 import app.sightline.camera.photo.PhotoCut
+import app.sightline.camera.photo.TakenPhoto
 import app.sightline.camera.session.CameraSession
 import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.loop.Cue
@@ -61,6 +62,7 @@ import app.sightline.coach.loop.LoopState
 import app.sightline.core_ui.hand.Hand
 import app.sightline.core_ui.hand.HandButton
 import app.sightline.trace.Trace
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -407,26 +409,13 @@ private fun BottomShade(modifier: Modifier) {
 
 /** The last photo, small, loaded off the main thread. */
 @Composable
-private fun rememberSmallPhoto(uri: Uri?): Bitmap? {
-    val context = LocalContext.current
-    return produceState<Bitmap?>(null, uri) {
-        if (uri == null) {
-            value = null
-            return@produceState
+private fun rememberSmallPhoto(uri: Uri?): Bitmap? = produceState<Bitmap?>(null, uri) {
+    val path = uri?.path
+    value = if (path == null) null else withContext(Dispatchers.IO) {
+        try {
+            TakenPhoto.read(File(path))?.small(160)
+        } catch (_: java.io.IOException) {
+            null
         }
-        value = withContext(Dispatchers.IO) {
-            try {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val bytes = stream.readBytes()
-                    val size = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, size)
-                    var sample = 1
-                    while (minOf(size.outWidth, size.outHeight) / (sample * 2) >= 160) sample *= 2
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
-                }
-            } catch (_: Exception) {
-                null
-            }
-        }
-    }.value
-}
+    }
+}.value

@@ -1,10 +1,14 @@
 package app.sightline
 
+import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Log
+import app.sightline.camera.photo.TakenPhoto
 import app.sightline.camera.session.CaptureResult
-import app.sightline.feature_library.thumbnailSampleSizeFor
+import app.sightline.camera.session.MediaStoreWriter
+import app.sightline.edit.PhotoEdit
+import app.sightline.feature_develop.EditedPhoto
 import app.sightline.library.CorruptIndexException
 import app.sightline.library.FileGateway
 import app.sightline.library.FileSystemGateway
@@ -48,7 +52,7 @@ private const val ThumbnailSuffix = ".thumb.jpg"
  * density; 480 px on the long edge covers that with a little room for the next density step up.
  * Storing larger would cost real bytes per shot for detail no cell can show.
  */
-private const val ThumbnailLongEdgePx = 480
+private const val ThumbnailShortEdgePx = 360
 
 /** JPEG quality for a stored thumbnail. High enough that a 3:4 cell shows no ringing. */
 private const val ThumbnailQuality = 85
@@ -133,6 +137,27 @@ internal fun shotEntryFor(
     }
 }
 
+/** The phone's own photo gallery, as far as edited photos need it. */
+internal interface Gallery {
+    /** Adds a copy of [photo]; its address, or null when the gallery refused it. */
+    fun add(photo: File, capturedAt: Long): String?
+    fun remove(address: String)
+}
+
+internal class PhoneGallery(private val context: Context) : Gallery {
+    override fun add(photo: File, capturedAt: Long): String? =
+        MediaStoreWriter(context).publish(photo, capturedAt) { }.uri?.toString()
+
+    override fun remove(address: String) {
+        try {
+            context.contentResolver.delete(Uri.parse(address), null, null)
+        } catch (failure: RuntimeException) {
+            // The user may have moved or removed it already; that is theirs to do.
+            Log.i(LibraryWiringLogTag, "old edited copy not removed: " + failure.javaClass.name)
+        }
+    }
+}
+
 /**
  * Runs a block of library work somewhere that is not the caller's thread.
  *
@@ -179,14 +204,6 @@ internal fun interface LibraryWorkScheduler {
  * files the index does not reference, whose age is known and older than its grace period, and it
  * refuses to run at all when the index is unreadable or not yet loaded - otherwise every master
  * would look unreferenced and it would delete the library.
- *
- * ## Known limitation
- *
- * [app.sightline.feature_library.LibraryScreen] reads and deletes through its own
- * `Dispatchers.IO`, which this module cannot reroute without changing that screen. The window in
- * which that can overlap this class's worker is the startup pass, which finishes in milliseconds
- * before any user can reach the grid. [FileSystemGateway] is used unchanged, so nothing here makes
- * the window wider.
  *
  * @param store the app's one store.
  * @param paths where the store's files live, for deriving a capture's thumbnail path.
@@ -280,6 +297,58 @@ internal class LibraryWiring(
         }
     }
 
+    /** The photo with this id and its edit so far, or null when it is gone. */
+    fun find(id: String): ShotEntry? = if (store.isBlocked()) null else store.index().find(id)
+
+    /**
+     * Puts [edit] into a full size copy of the photo and into the gallery, in place of an earlier
+     * edited copy. The photo as taken stays. Call it on a background thread.
+     */
+    fun saveEdit(id: String, edit: PhotoEdit, gallery: Gallery): Boolean {
+        val entry = find(id) ?: return false
+        val stamp = java.lang.Long.toString(System.currentTimeMillis(), 36)
+        val name = File(entry.originalPath).nameWithoutExtension
+        val thumbnail = File(paths.originalsDir, "$name-$stamp$ThumbnailSuffix").path
+        val edited = if (edit.changesNothing) null else File(paths.originalsDir, "$name-edited-$stamp.jpg")
+        try {
+            if (edited != null) EditedPhoto.write(File(entry.framedPath), edit, edited)
+            thumbnailWriter(edited?.path ?: entry.framedPath, thumbnail)
+        } catch (failure: Exception) {
+            log("edit not saved: " + failure.javaClass.name + ": " + failure.message)
+            edited?.delete()
+            return false
+        } catch (failure: OutOfMemoryError) {
+            log("edit not saved: out of memory")
+            edited?.delete()
+            return false
+        }
+        val published = edited?.let { gallery.add(it, entry.capturedAt) }
+        if (edited != null && published == null) {
+            log("edit not saved: the gallery did not take it")
+            edited.delete()
+            File(thumbnail).delete()
+            return false
+        }
+        try {
+            store.updateShot(id) {
+                it.copy(
+                    recipeJson = if (edited == null) "" else edit.toText(),
+                    editedPath = edited?.path,
+                    editedGalleryUri = published,
+                    thumbnailPath = thumbnail,
+                )
+            }
+        } catch (failure: Exception) {
+            log("edit not saved: " + failure.javaClass.name + ": " + failure.message)
+            published?.let(gallery::remove)
+            edited?.delete()
+            File(thumbnail).delete()
+            return false
+        }
+        entry.editedGalleryUri?.let(gallery::remove)
+        return true
+    }
+
     /** Hands the newest photo to [onFound], or null when there is none. */
     fun newestPhoto(onFound: (Uri?) -> Unit) {
         scheduler.schedule {
@@ -344,37 +413,19 @@ internal fun libraryWiringOver(
     )
 }
 
-/**
- * Writes a downsampled copy of [masterPath] to [thumbnailPath], creating the directory.
- *
- * WHY A STORED THUMBNAIL AT ALL: the grid draws up to fifteen cells at once and the masters are
- * multi-megapixel, so decoding them per cell is the memory spike that makes a gallery screen OOM.
- * A cell decodes this file instead, at the size the cell can actually show.
- *
- * The sample factor comes from `:feature-library`'s own policy rather than a second copy of the
- * rule: the thumbnail is stored for the size the grid draws, so the two must not be able to
- * disagree about what "small enough" means.
- *
- * @throws IOException when the master cannot be decoded or the thumbnail cannot be encoded. The
- *   caller logs the class and keeps the row, because a missing thumbnail is a placeholder cell.
- */
+/** A small upright copy of [masterPath] for the photo grid. */
 internal fun writeThumbnailOrThrow(masterPath: String, thumbnailPath: String) {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(masterPath, bounds)
-    val sampleSize = thumbnailSampleSizeFor(bounds.outWidth, bounds.outHeight, ThumbnailLongEdgePx)
-
-    val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-    val decoded = BitmapFactory.decodeFile(masterPath, options)
-        ?: throw IOException("the master could not be decoded")
-
+    val photo = TakenPhoto.read(File(masterPath)) ?: throw IOException("the photo could not be read")
+    val small = photo.small(ThumbnailShortEdgePx)
     try {
         val target = File(thumbnailPath)
         target.parentFile?.mkdirs()
         FileOutputStream(target).use { stream ->
-            val written = decoded.compress(Bitmap.CompressFormat.JPEG, ThumbnailQuality, stream)
-            if (!written) throw IOException("the thumbnail could not be encoded")
+            if (!small.compress(Bitmap.CompressFormat.JPEG, ThumbnailQuality, stream)) {
+                throw IOException("the thumbnail could not be encoded")
+            }
         }
     } finally {
-        decoded.recycle()
+        small.recycle()
     }
 }

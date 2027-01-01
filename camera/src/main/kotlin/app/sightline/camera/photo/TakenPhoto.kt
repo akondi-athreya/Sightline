@@ -35,6 +35,36 @@ class TakenPhoto private constructor(
     }
 
     /**
+     * The whole photo upright, ready to be drawn on. A phone with too little memory for it gets it at
+     * half the size rather than not at all.
+     */
+    fun full(): Bitmap {
+        for (sample in intArrayOf(1, 2, 4)) {
+            try {
+                val options = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inMutable = true
+                }
+                val stored = BitmapFactory.decodeFile(file.path, options) ?: break
+                val out = upright(stored)
+                if (out.isMutable) return out
+                return out.copy(Bitmap.Config.ARGB_8888, true).also { out.recycle() }
+            } catch (_: OutOfMemoryError) {
+                continue
+            }
+        }
+        throw IOException("could not decode " + file.name)
+    }
+
+    /** Writes [photo], which was made from this one, to [target] with this photo's date and camera facts. */
+    fun writeMade(photo: Bitmap, target: File) {
+        FileOutputStream(target).use { out ->
+            if (!photo.compress(Bitmap.CompressFormat.JPEG, QUALITY, out)) throw IOException("could not write " + target.name)
+        }
+        copyExif(target)
+    }
+
+    /**
      * Writes the part inside [area] to [target] as an upright JPEG. Only that part is decoded, so a
      * 50 megapixel photo needs no more memory than what is kept of it.
      */

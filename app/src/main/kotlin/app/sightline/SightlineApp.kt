@@ -1,5 +1,8 @@
 package app.sightline
 
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.util.Log
@@ -15,6 +18,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
@@ -28,6 +32,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import app.sightline.camera.photo.PhotoCut
 import app.sightline.camera.probe.ProbeScreen
 import app.sightline.camera.session.CameraSession
@@ -38,13 +43,17 @@ import app.sightline.core_ui.hand.HandText
 import app.sightline.feature_camera.LoopDriver
 import app.sightline.feature_camera.MoreItem
 import app.sightline.feature_camera.ViewfinderScreen
-import app.sightline.feature_develop.DevelopScreen
+import app.sightline.edit.PhotoEdit
+import app.sightline.feature_develop.EditScreen
 import app.sightline.feature_library.LibraryScreen
+import app.sightline.library.ShotEntry
 import app.sightline.trace.Trace
+import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val MESSAGE_MS = 4_000L
 
@@ -53,7 +62,7 @@ private val UriSaver: Saver<MutableState<Uri?>, String> = Saver(
     restore = { saved -> mutableStateOf(saved.takeIf(String::isNotEmpty)?.let(Uri::parse)) },
 )
 
-internal enum class SightlineDestination { Develop, Viewfinder, Library, Probe }
+internal enum class SightlineDestination { Viewfinder, Library, Edit, Probe }
 
 /**
  * The whole app: the camera, the photos and the editor.
@@ -66,7 +75,7 @@ fun SightlineApp(
     testItems: (LoopDriver) -> List<MoreItem> = { emptyList() },
 ) {
     var destination by rememberSaveable { mutableStateOf(SightlineDestination.Viewfinder) }
-    var developUri by rememberSaveable(saver = UriSaver) { mutableStateOf<Uri?>(null) }
+    var editId by rememberSaveable { mutableStateOf<String?>(null) }
     var lastShotUri by rememberSaveable(saver = UriSaver) { mutableStateOf<Uri?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
 
@@ -106,12 +115,9 @@ fun SightlineApp(
 
     val onCapture: suspend (PhotoCut?) -> Boolean = { cut ->
         val result = captureController.capture(cut)
-        val after = shellAfterCapture(destination, lastShotUri, developUri, result)
-        destination = after.destination
-        lastShotUri = after.lastShotUri
-        developUri = after.developUri
         when (result) {
             is CaptureResult.Success -> {
+                lastShotUri = result.uri
                 Trace.info(
                     Trace.AREA_UI,
                     "photo.saved",
@@ -157,26 +163,31 @@ fun SightlineApp(
                     },
                 )
 
-                SightlineDestination.Develop -> {
-                    val uri = developUri
-                    if (uri == null) {
-                        LaunchedEffect(Unit) { destination = SightlineDestination.Viewfinder }
-                    } else {
-                        DevelopScreen(
-                            modifier = Modifier.fillMaxSize(),
-                            photoUri = uri,
-                            onDone = { destination = SightlineDestination.Viewfinder },
+                SightlineDestination.Edit -> {
+                    val id = editId
+                    val entry by produceState<ShotEntry?>(null, id) {
+                        value = withContext(libraryWorker) { id?.let(library::find) }
+                        if (value == null) destination = SightlineDestination.Library
+                    }
+                    entry?.let { shot ->
+                        EditScreen(
+                            photo = File(shot.framedPath),
+                            start = PhotoEdit.fromText(shot.recipeJson),
+                            onSave = { edit -> withContext(libraryWorker) { library.saveEdit(shot.id, edit, PhoneGallery(context)) } },
+                            onClose = { destination = SightlineDestination.Library },
                         )
                     }
                 }
 
                 SightlineDestination.Library -> LibraryScreen(
-                    modifier = Modifier.fillMaxSize(),
                     store = library.store,
-                    onOpenShot = { uri ->
-                        developUri = uri
-                        destination = SightlineDestination.Develop
+                    worker = libraryWorker,
+                    onClose = { destination = SightlineDestination.Viewfinder },
+                    onEdit = { id ->
+                        editId = id
+                        destination = SightlineDestination.Edit
                     },
+                    onShare = { photo -> sharePhoto(context, photo) },
                 )
 
                 SightlineDestination.Probe -> if (BuildConfig.DEBUG) ProbeScreen()
@@ -197,4 +208,16 @@ fun SightlineApp(
             )
         }
     }
+}
+
+/** Opens the phone's share sheet with one photo; the chosen app can read that photo and no other. */
+private fun sharePhoto(context: Context, photo: File) {
+    val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", photo)
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "image/jpeg"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        clipData = ClipData.newRawUri(photo.name, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(Intent.createChooser(send, "Send this photo").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }

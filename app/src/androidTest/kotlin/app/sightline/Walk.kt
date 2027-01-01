@@ -75,7 +75,10 @@ internal object Walk {
         return shot
     }
 
-    private fun find(text: String): AccessibilityNodeInfo? = nodes().firstOrNull { it.label()?.contains(text, true) == true }
+    private fun find(text: String): AccessibilityNodeInfo? {
+        val all = nodes()
+        return all.firstOrNull { it.label() == text } ?: all.firstOrNull { it.label()?.contains(text, true) == true }
+    }
 
     private fun AccessibilityNodeInfo.label(): String? = (contentDescription ?: text)?.toString()
 

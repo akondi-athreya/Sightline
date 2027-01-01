@@ -27,7 +27,6 @@ dependencies {
     implementation(project(":camera"))
     implementation(project(":trace"))
     implementation(project(":coach"))
-    implementation(project(":pose"))
     implementation(project(":core-ui"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

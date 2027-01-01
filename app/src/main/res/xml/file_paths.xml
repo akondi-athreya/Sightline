@@ -1,16 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    The one directory a share can read out of.
-
-    `files-path` is `Context.getFilesDir()`, and the single entry under it is the `session`
-    directory TraceExport writes the report into. Nothing else is exposed: not the originals
-    directory that holds the user's photos, not the self-test reports, not the app's databases.
-    A FileProvider is a grant of read access to a path, and the narrowest path that makes the
-    feature work is the right one - a root of `.` would have handed every file this app owns to
-    any app the user shares with.
-
-    `cache-path` is deliberately absent for the same reason.
+    What a share can read: test reports and clips, and the user's own photos. A share grants one
+    file to the one app the user picks; nothing here is open to other apps by itself.
 -->
 <paths>
     <files-path name="session" path="session/" />
+    <files-path name="photos" path="originals/" />
 </paths>

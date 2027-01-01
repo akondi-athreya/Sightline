@@ -63,10 +63,36 @@ class WalkTest {
             Walk.press("Your photos")
             SystemClock.sleep(2_000)
             Walk.picture("08-photos")
+
+            // Open the newest one, give it a look, save it, then delete it.
+            Walk.press("Photo from")
+            Walk.waitFor("Edit")
+            SystemClock.sleep(1_000)
+            Walk.picture("09-one-photo")
+            Walk.press("Edit")
+            Walk.waitFor("Golden")
+            Walk.press("Golden")
+            SystemClock.sleep(1_500)
+            Walk.picture("10-edit-look")
+            Walk.press("Light")
+            SystemClock.sleep(500)
+            Walk.picture("11-edit-light")
+            Walk.press("Save")
+            Walk.waitUntil("the edited photo in storage", 60_000) { originals.list()!!.any { "-edited-" in it } }
+            Walk.waitFor("Your photos", 60_000)
+            SystemClock.sleep(1_000)
+            Walk.picture("12-photos-after-edit")
+            Walk.press("Photo from")
+            Walk.press("Delete")
+            Walk.waitFor("Delete this photo?")
+            Walk.picture("13-delete")
+            Walk.press("Delete")
+            Walk.waitUntil("the photo and its edit gone", 15_000) { originals.list()!!.none { "-edited-" in it } && photos() >= 1 }
+            Walk.waitFor("Camera")
             Walk.back()
             Walk.waitFor("Take the photo now")
             assertEquals(androidx.lifecycle.Lifecycle.State.RESUMED, activity.state)
-            assertTrue(photos() >= 2)
+            assertTrue(photos() >= 1)
         }
     }
 }
