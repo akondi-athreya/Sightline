@@ -2,11 +2,9 @@
 
 An Android camera that finds the shot before you take it.
 
-Point it at a scene, tap scan, and it boxes the part worth shooting and tells you
-where to move, how far to zoom, when the shutter is armed. Or draw your own frame
-and it guides you into that instead. After the shot, a film-development editor
-with looks that are starting points rather than presets, and a library that keeps
-every edit replayable from the original.
+Hold it still at a scene and it puts a yellow box around the part worth shooting, tells you where to
+move, zooms in and takes one photo of exactly that box. Afterwards: a few honest looks and sliders,
+and a library that keeps every original.
 
 **Point. Shoot. Develop.**
 
@@ -14,11 +12,7 @@ every edit replayable from the original.
 
 ## Status
 
-Pre-alpha. Phase **P0 (Foundations)**. Nothing here takes a photo yet — the
-viewfinder arrives in P1.
-
-Progress lives in [`docs/STATE.md`](docs/STATE.md). The full build plan, phase by
-phase with exit criteria, is [`docs/BUILD_PLAN.md`](docs/BUILD_PLAN.md).
+Finishing v1. How everything works: [`project_docs/`](project_docs/README.md).
 
 ## The three laws
 
@@ -31,9 +25,8 @@ phase with exit criteria, is [`docs/BUILD_PLAN.md`](docs/BUILD_PLAN.md).
 
 ## Stack
 
-Kotlin · Jetpack Compose · CameraX (Camera2Interop for manual and RAW) · GLES for
-the film engine · on-device ML Kit / MediaPipe for vision. `minSdk 26`,
-`compileSdk 36`.
+Kotlin · Jetpack Compose · CameraX · MediaPipe and LiteRT for the two on-device models.
+`minSdk 28`, `compileSdk 36`.
 
 ## Build
 
@@ -44,26 +37,6 @@ the film engine · on-device ML Kit / MediaPipe for vision. `minSdk 26`,
 ```
 
 Requires JDK 17 and an Android SDK with platform 36.
-
-## Module map
-
-| Module | Responsibility |
-|---|---|
-| `:app` | Navigation, wiring, app shell |
-| `:core-ui` | Design tokens, components, gestures, haptics |
-| `:camera` | CameraX session, manual controls, RAW, aspect handling, capability probe |
-| `:coach` | Subject analysis, guidance solver, live tracking |
-| `:pose` | Pose assets and live overlay |
-| `:render` | GLES render graph, LUT engine, tiled export |
-| `:edit` | Edit recipe model, Develop tooling |
-| `:library` | Room, MediaStore I/O, thumbnails |
-| `:feature-*` | Screens |
-
-## Working on it
-
-Work is split between four agent roles — orchestrator, builder, tester,
-supervisor — with strict rules about who may write code and who may grade it.
-See [`docs/AGENTS.md`](docs/AGENTS.md).
 
 ## Licence
 

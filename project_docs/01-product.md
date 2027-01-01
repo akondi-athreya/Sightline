@@ -2,7 +2,7 @@
 
 ## What it does
 
-Point the camera at a scene. Tap the sparkle. The app looks at what is on screen, picks
+Point the camera at a scene and hold still. The app looks at what is on screen, picks
 the region of it that would make an aesthetically good photograph, and draws a **yellow
 frame** around that region. The user pans the phone; the frame travels with the scene.
 When the frame reaches the **centre of the screen** the app zooms into it and takes

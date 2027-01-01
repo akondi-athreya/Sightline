@@ -20,27 +20,17 @@ entry and a git tag (`v0.9.6` etc.) where one was cut.
 which is why every update failed with "app was not installed". One uninstall was needed the
 first time the stable key shipped (0.9.5); after that updates install normally.
 
-## CI — `.github/workflows/android.yml`
+## CI: `.github/workflows/android.yml`
 
-Two jobs:
+1. **Assemble and test**: debug build and all unit tests.
+2. **Walk through on a basic / mid / flagship phone** (main, nightly, or started by hand): Android 9
+   with 2 cores and 2 GB, Android 12, Android 16. `.github/emulator.sh` installs the app, runs
+   `WalkTest` (a first visit: intro, photos, editing, deleting, a hot phone) and the self-test, and
+   prints results, app log and frame times in the job log.
+3. **Save the screenshots** (started by hand only): one commit on the branch `ci-results`.
 
-1. **build** — `./gradlew` assemble + unit tests. This is the gate and it is green.
-2. **emulator** — boots an API 34 x86_64 pixel_5 emulator, installs both APKs, runs
-   `LaunchTest` and `SelfTestInstrumentedTest` through `am instrument`.
-
-### Why the emulator job never ran a test (fixed 2026-12-23)
-
-`reactivecircus/android-emulator-runner@v2` does **not** run `script:` as a script: it
-splits it on newlines and runs **each line as a separate `sh -c`**. The old block became
-nine throwaway shells — `set -e` protected nothing, the APK path variable died with its
-shell, and the `am instrument` line lost its class filter.
-
-The fix: `script:` is now a folded scalar (`>-`) that becomes **one** logical line; every
-exit code is captured; all diagnostics are collected *inside* the script while the device
-is alive (the action kills the emulator before the next step, so a post-action logcat step
-could never work); the pass/fail is decided by explicit markers (`FAILURES!!!`,
-`INSTRUMENTATION_FAILED`, `Process crashed`, or no `OK (` line) rather than the exit code.
-A nightly `schedule` was added.
+Virtual phones prove that it works on those Android versions and screen sizes, not how fast a real
+phone is.
 
 ## APK size
 
@@ -48,16 +38,8 @@ The debug APK is ~109 MB: unminified, with three ABIs including x86_64 for the e
 A release build (R8 + resource shrinking + arm only) is roughly a third of that. CI now
 also builds and publishes the release APK.
 
-## Test suite
+## Tests without a phone
 
-87 test files across the modules. The coach module alone has 297 @Test methods. Pure JVM tests are
-the bulk; a few are Robolectric (`MediaStoreWriter`, `CameraPermissionState`,
-`LibraryWiringTest`).
-
-Instrumented tests: `LaunchTest`, `CaptureFlowTest` (device-only), `SelfTestInstrumentedTest`.
-
-## Running things without a device
-
-The sandbox has no Android SDK for Gradle in most sessions; the common workaround is
-compiling a module's pure Kotlin with `kotlinc` and running JUnit 4 directly. The Compose
-files cannot be compiled that way.
+Robolectric draws the real screens and decodes real JPEGs; the loop runs in simulation. Set
+`LOOKS_PHOTO=<jpg>` to see the camera and editor screens with a real photo behind them.
+`RatedPhotosTest` needs the GAICD photos and says how in its comment.

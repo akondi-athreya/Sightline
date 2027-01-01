@@ -1,73 +1,43 @@
 # Architecture
 
-## Modules (13)
-
-Declared in `settings.gradle.kts`. Package root is `app.sightline`.
+## Modules
 
 | module | what lives in it |
 |---|---|
-| `:app` | the shell: `MainActivity`, `SightlineApp`, `ShellNavigation`, `LibraryWiring`, the self-test, the trace entry point |
-| `:core-ui` | design tokens (`Dimens.kt`), colours, typography (`Type.kt`), icons (`icons/SightlineIcons.kt`) |
-| `:trace` | the session recorder: `Trace`, `TraceEvent`, `TraceRecorder`, `TraceReport` |
-| `:camera` | CameraX binding, the analysis stream, capture, capabilities, aspect cropping |
-| `:coach` | the state machine, the guidance solver, the aesthetic finder, the subject detector |
-| `:pose` | the pose silhouettes (244 placeholders, no UI) |
-| `:render` | shaders, the render graph, `TiledExporter` |
-| `:edit` | the edit recipe model, change factory, HSL |
-| `:library` | `ShotStore`, `ShotIndex`, `ShotEntry`, the file gateway |
-| `:feature-camera` | the viewfinder screen, the overlay, the zoom gesture |
-| `:feature-develop` | the develop screen, the GL preview, the export |
-| `:feature-library` | the library grid screen |
-| `:feature-onboarding` | onboarding |
+| `:app` | the shell (`SightlineApp`), the one shot library (`LibraryWiring`, `AppLibrary`), self-test, test clips |
+| `:core-ui` | `hand/`: the handwriting font, marker box, buttons and notices every screen is made of |
+| `:trace` | the session recorder behind "Send a report" |
+| `:camera` | CameraX binding, analysis pictures, capture, gallery publishing, reading and cutting photo files |
+| `:coach` | the loop, the scene tracker, the frame finder, the two models. No Compose |
+| `:edit` | the photo editor's arithmetic (`PhotoEngine`) and what an edit is (`PhotoEdit`). No Android |
+| `:library` | `ShotStore`: which photos exist and which files belong to them |
+| `:feature-camera` | the viewfinder and `LoopDriver`, which joins camera, motion sensor and loop |
+| `:feature-develop` | the edit screen |
+| `:feature-library` | the photo grid and the single photo |
+| `:pose` | pose silhouettes; in the repository, not in the app |
 
-## The flow of one frame
+## One camera picture
 
 ```
-CameraX analysis stream (640x480 or 1080x1080)
-        |
-        v
- AnalysisController  -- keeps only the newest frame, drops the rest
-        |
-        v
- MediaPipeSubjectDetector  -- selfie_segmenter.tflite, person mask -> DetectRect
-        |
-        v
- CoachController.onFrame(frame, subject)   (:coach)
-        |
-        +-- scan(): AestheticFinder -> the recommended frame (a crop)
-        +-- guidance: GuidanceSolver -> verb + deltas + liveFrame
-        +-- commands: SetZoom, Capture, haptic, clear guidance
-        |
-        v
- CoachViewModel  (:feature-camera) -- projects the frame to screen coordinates
-        |
-        v
- ViewfinderOverlay -- draws the yellow frame at the projected rect
+CameraX analysis stream (4:3, newest picture only)
+   -> LoopDriver (analysis thread)
+        Pacing: needed now, skip, or pause (idle, warm, hot)
+        GrayImage: 96 x 128, upright
+        motion sensor: how far the phone turned since the last picture
+   -> FramingLoop: hold still, find, guide, lock, take one photo, rest
+        SceneFrameFinder (only when looking): PersonFinder + CropModel
+   -> LoopState (box, word) to the screen; SetZoom and Capture to the camera
 ```
 
-## The three coordinate spaces
+## One photo
 
-- **frame space** — normalised 0..1 over the analysis buffer.
-- **screen space** — normalised 0..1 over the preview view.
-- **preview space** — the on-screen rectangle the preview occupies.
+`CaptureController` writes the whole photo to `filesDir/originals/IMG_x.jpg` and never changes it.
+`BoxCut` lines the box up with that photo (`PhotoAligner`) and the framed part becomes
+`IMG_x.photo.jpg`, which is what goes to the gallery. An edit becomes `IMG_x-edited-*.jpg`.
 
-`AnalysisBridge.projectToScreen` converts frame → screen using the view aspect and the
-sensor rotation. A `NaN` aspect once made every projection return an empty rect and was
-silently dropped; `setPreviewGeometry` now rejects non-finite values.
+Leaving the camera screen waits until the picture has arrived, because closing the camera loses it.
 
-## The coach's public surface
+## Coordinates
 
-`CoachController` is the only thing the UI talks to:
-
-- `onFrame(CoachFrame, DetectRect)` — one analysis frame and the subject box.
-- `scan()` — choose a new target; returns null when nothing is worth framing.
-- `snapshot()` — `CoachSnapshot` (mode, targetFrame, targetScreen, liveFrame, subjectFrame,
-  verb, alignedFrames, zoomRatio, captureEmitted, canCapture).
-- `onCaptureFinished()` / `onCaptureFailed()` — close the capture latch.
-- `exitGuidance()` — the user cancelled.
-
-## What is pure and testable
-
-`coach` is almost entirely pure Kotlin: the solver, the finder, the composition terms and
-the state machine take plain data and return plain data. That is why it carries 297 @Test methods
-while the Compose screens carry almost none.
+Every box is in the **upright, unmirrored picture**, 0..1 from the top left. Only `ViewMapping`
+knows the screen: cropping to its shape, and mirroring for the selfie camera.
