@@ -137,8 +137,13 @@ class LoopDriver(
 
     private val busy = java.util.Collections.synchronizedSet(HashSet<Hand>())
 
+    /** True while the user zooms or sets the light. */
+    var adjusting: Boolean by mutableStateOf(false)
+        private set
+
     fun hold(hand: Hand, held: Boolean) {
         if (held) busy.add(hand) else busy.remove(hand)
+        adjusting = Hand.ZOOM in busy || Hand.LIGHT in busy
         ask { it.held = busy.isNotEmpty(); emptyList() }
     }
 

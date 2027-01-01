@@ -69,6 +69,8 @@ internal class LightSpot(private val reach: () -> Float) {
         open = false
     }
 
+    val canChange: Boolean get() = reach() > 0f
+
     /** -1 to 1 along the line. */
     val share: Float get() = reach().let { if (it <= 0f) 0f else stops / it }
 }
@@ -141,7 +143,8 @@ internal fun LightMark(spot: LightSpot, turns: Int, modifier: Modifier = Modifie
         val side = if (room > 90 * u) 1f else -1f
         rotate(-90f * turns, at) {
             ring(at, alpha, u)
-            sunLine(Offset(at.x + side * 54 * u, at.y), spot.share, alpha, u)
+            // Some phones only measure the light there.
+            if (spot.canChange) sunLine(Offset(at.x + side * 54 * u, at.y), spot.share, alpha, u)
         }
     }
 }

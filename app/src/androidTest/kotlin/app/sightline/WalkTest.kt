@@ -162,10 +162,9 @@ class WalkTest {
             val dp = context.resources.displayMetrics.density
             if (Walk.sees("Zoom, now")) {
                 Walk.dragUp("Zoom, now", 100 * dp, "23-zooming")
-                val zoomed = Walk.label("Zoom, now")
-                assertTrue("still $zoomed after the thumb went up", zoomed != "Zoom, now 1×")
+                Walk.waitUntil("the zoom after the thumb went up") { Walk.label("Zoom, now").let { it != null && it != "Zoom, now 1×" } }
                 Walk.press("Zoom, now", thenWait = 1_500)
-                assertEquals("Zoom, now 1×", Walk.label("Zoom, now"))
+                Walk.waitUntil("1x again") { Walk.label("Zoom, now") == "Zoom, now 1×" }
             }
 
             // Tap a spot, then a finger going down makes the picture darker.
@@ -181,7 +180,7 @@ class WalkTest {
             val spot = android.graphics.PointF(context.resources.displayMetrics.widthPixels * 0.4f, context.resources.displayMetrics.heightPixels * 0.3f)
             val before = brightness()
             Walk.tap(spot.x, spot.y)
-            SystemClock.sleep(600)
+            SystemClock.sleep(500)
             Walk.dragUp("Camera picture", -150 * dp, "23-darker", spot)
             SystemClock.sleep(1_000)
             // Virtual cameras don't all obey, so this is written down and not judged.

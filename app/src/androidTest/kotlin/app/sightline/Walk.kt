@@ -90,8 +90,11 @@ internal object Walk {
 
     /** A finger down on [text] (or at [at]), up by [up] pixels, and off again after a picture called [name]. */
     fun dragUp(text: String, up: Float, name: String, at: android.graphics.PointF? = null) {
-        waitFor(text)
-        val place = Rect().also { find(text)!!.getBoundsInScreen(it) }
+        val place = Rect()
+        if (at == null) {
+            waitFor(text)
+            find(text)!!.getBoundsInScreen(place)
+        }
         val x = at?.x ?: place.exactCenterX()
         val y = at?.y ?: place.exactCenterY()
         val down = SystemClock.uptimeMillis()

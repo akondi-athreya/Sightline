@@ -312,7 +312,8 @@ private fun Camera(
 
     Box(Modifier.fillMaxSize()) {
         CameraLayout(
-            cue = loop.value.cue,
+            // Words wait while a thumb zooms or sets the light; they would be in the way.
+            cue = if (driver.adjusting) Cue.NONE else loop.value.cue,
             lastPhoto = rememberSmallPhoto(lastPhoto),
             zoom = ratio?.takeIf { capabilities?.canZoom == true || session.wideRatio != null }
                 ?.let { ZoomSteps.label(if (session.isWide) it * (session.wideRatio ?: 1f) else it) },
