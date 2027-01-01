@@ -36,13 +36,42 @@ class TouchTest {
     }
 
     @Test
-    fun `the zoom button goes round the sharp steps`() {
-        assertEquals(1f, ZoomSteps.next(0.6f, 0.6f, 10f, 3f))
-        assertEquals(2f, ZoomSteps.next(1f, 0.6f, 10f, 3f))
-        assertEquals(3f, ZoomSteps.next(2f, 0.6f, 10f, 3f))
-        assertEquals(0.6f, ZoomSteps.next(3f, 0.6f, 10f, 3f))
-        assertEquals(1f, ZoomSteps.next(2.4f, 1f, 8f, 2.4f))
+    fun `a tap brings 1x back from anywhere`() {
+        assertEquals(2f, ZoomSteps.tapped(1f, 10f))
+        assertEquals(1f, ZoomSteps.tapped(2f, 10f))
+        assertEquals(1f, ZoomSteps.tapped(0.6f, 10f))
+        assertEquals(1.5f, ZoomSteps.tapped(1f, 1.5f))
         assertEquals("1×", ZoomSteps.label(1.0f))
         assertEquals("2.4×", ZoomSteps.label(2.42f))
+    }
+
+    @Test
+    fun `a thumb going up zooms in, and the same way down zooms out`() {
+        assertEquals(2f, ZoomSteps.swiped(1f, ZoomSteps.DP_TO_DOUBLE, 1f, 10f), 1e-3f)
+        assertEquals(1f, ZoomSteps.swiped(2f, -ZoomSteps.DP_TO_DOUBLE, 1f, 10f), 1e-3f)
+        assertEquals(10f, ZoomSteps.swiped(8f, 500f, 1f, 10f), 1e-3f)
+        assertEquals(0.6f, ZoomSteps.swiped(1f, -500f, 0.6f, 10f), 1e-3f)
+        assertEquals(1f, ZoomSteps.settled(1.03f, 0.6f, 10f), 0f)
+        assertEquals(1.3f, ZoomSteps.settled(1.3f, 0.6f, 10f), 0f)
+    }
+
+    @Test
+    fun `the light follows the finger up, however the phone is held`() {
+        assertEquals(30f, Offset(0f, -30f).upAsSeen(0))
+        assertEquals(30f, Offset(-30f, 0f).upAsSeen(1))
+        assertEquals(30f, Offset(0f, 30f).upAsSeen(2))
+        assertEquals(30f, Offset(30f, 0f).upAsSeen(3))
+        val spot = LightSpot { 2f }
+        spot.drag(1f)
+        assertEquals("nothing tapped yet", 0f, spot.stops)
+        spot.tap(Offset(100f, 100f), 40f)
+        spot.drag(-0.5f)
+        assertEquals(-1f, spot.stops)
+        spot.tap(Offset(110f, 100f), 40f)
+        assertEquals("the same spot keeps it", -1f, spot.stops)
+        spot.drag(-9f)
+        assertEquals(-2f, spot.stops)
+        spot.tap(Offset(400f, 100f), 40f)
+        assertEquals("a new spot starts afresh", 0f, spot.stops)
     }
 }

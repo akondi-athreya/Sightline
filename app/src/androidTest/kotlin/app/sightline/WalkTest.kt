@@ -1,6 +1,7 @@
 package app.sightline
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -158,15 +159,40 @@ class WalkTest {
             Walk.picture("22-send-report")
             backToCamera()
 
-            if (Walk.sees("Zoom, now")) Walk.press("Zoom, now", thenWait = 1_500)
-            Walk.picture("23-zoomed")
+            val dp = context.resources.displayMetrics.density
+            if (Walk.sees("Zoom, now")) {
+                Walk.dragUp("Zoom, now", 100 * dp, "23-zooming")
+                val zoomed = Walk.label("Zoom, now")
+                assertTrue("still $zoomed after the thumb went up", zoomed != "Zoom, now 1×")
+                Walk.press("Zoom, now", thenWait = 1_500)
+                assertEquals("Zoom, now 1×", Walk.label("Zoom, now"))
+            }
+
+            // Tap a spot, then a finger going down makes the picture darker.
+            fun brightness(): Float {
+                val shot = Walk.picture("23-light")!!.copy(Bitmap.Config.ARGB_8888, false)
+                var sum = 0L
+                for (i in 1..20) for (j in 1..20) {
+                    val pixel = shot.getPixel(shot.width * i / 21, shot.height / 5 + shot.height * j / 60)
+                    sum += (pixel shr 16 and 255) + (pixel shr 8 and 255) + (pixel and 255)
+                }
+                return sum / 1200f
+            }
+            val spot = android.graphics.PointF(context.resources.displayMetrics.widthPixels * 0.4f, context.resources.displayMetrics.heightPixels * 0.3f)
+            val before = brightness()
+            Walk.tap(spot.x, spot.y)
+            SystemClock.sleep(600)
+            Walk.dragUp("Camera picture", -150 * dp, "23-darker", spot)
+            SystemClock.sleep(1_000)
+            // Virtual cameras don't all obey, so this is written down and not judged.
+            android.util.Log.i("SightlineWalk", "brightness from $before to ${brightness()}")
 
             Walk.press("Flip the camera", thenWait = 1_500)
             SystemClock.sleep(6_000)
             Walk.picture("24-selfie")
-            val before = photos()
+            val taken = photos()
             Walk.press("Take the photo now")
-            Walk.waitUntil("a selfie in storage", 45_000) { photos() > before }
+            Walk.waitUntil("a selfie in storage", 45_000) { photos() > taken }
             Walk.press("Flip the camera", thenWait = 1_500)
             SystemClock.sleep(3_000)
             Walk.picture("25-back-camera")

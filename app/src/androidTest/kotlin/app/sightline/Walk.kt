@@ -88,6 +88,30 @@ internal object Walk {
         SystemClock.sleep(1_500)
     }
 
+    /** A finger down on [text] (or at [at]), up by [up] pixels, and off again after a picture called [name]. */
+    fun dragUp(text: String, up: Float, name: String, at: android.graphics.PointF? = null) {
+        waitFor(text)
+        val place = Rect().also { find(text)!!.getBoundsInScreen(it) }
+        val x = at?.x ?: place.exactCenterX()
+        val y = at?.y ?: place.exactCenterY()
+        val down = SystemClock.uptimeMillis()
+        fun send(action: Int, toY: Float) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, toY, 0).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
+            automation.injectInputEvent(event, true)
+            event.recycle()
+        }
+        send(MotionEvent.ACTION_DOWN, y)
+        for (step in 1..20) {
+            send(MotionEvent.ACTION_MOVE, y - up * step / 20)
+            SystemClock.sleep(25)
+        }
+        picture(name)
+        send(MotionEvent.ACTION_UP, y - up)
+        SystemClock.sleep(600)
+    }
+
+    fun label(text: String): String? = find(text)?.label()
+
     fun shell(command: String) {
         android.os.ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command)).use { it.readBytes() }
     }

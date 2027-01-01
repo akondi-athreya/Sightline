@@ -19,7 +19,16 @@ internal interface BoxTouch {
     /** True when the box may be dragged bigger or smaller. */
     val resizable: Boolean
 
+    /** True while a finger going up or down changes the light. */
+    val lit: Boolean
+
     fun tapped(at: Offset)
+
+    /** The second of two quick taps; [tapped] was already called for the first. */
+    fun tappedTwice()
+
+    /** One finger moved by [by] since the last call, while [lit]. */
+    fun dragged(by: Offset)
     fun resizeStarted()
     fun resized(to: Rect)
     fun resizeEnded()
@@ -58,9 +67,11 @@ internal enum class Corner(val right: Boolean, val bottom: Boolean) {
     }
 }
 
-/** Tap, pinch to zoom, and drag a corner of the box. */
+/** Tap, tap twice, pinch to zoom, drag a corner of the box, and drag up or down for the light. */
 internal fun Modifier.boxTouch(touch: BoxTouch): Modifier = pointerInput(touch) {
     val reach = 36.dp.toPx()
+    var lastTap: Offset? = null
+    var lastTapAt = 0L
     awaitEachGesture {
         val down = awaitFirstDown()
         val start = touch.box
@@ -69,6 +80,9 @@ internal fun Modifier.boxTouch(touch: BoxTouch): Modifier = pointerInput(touch) 
         var moved = false
         var pinching = false
         var resizing = false
+        var lighting = false
+        var last = down.position
+        var time = down.uptimeMillis
         if (corner != null) {
             offset = corner.of(start!!) - down.position
             resizing = true
@@ -78,8 +92,9 @@ internal fun Modifier.boxTouch(touch: BoxTouch): Modifier = pointerInput(touch) 
             while (true) {
                 val event = awaitPointerEvent()
                 val fingers = event.changes.filter { it.pressed }
+                time = event.changes.first().uptimeMillis
                 if (fingers.isEmpty()) break
-                if (fingers.size >= 2 && !resizing) {
+                if (fingers.size >= 2 && !resizing && !lighting) {
                     pinching = true
                     val factor = event.calculateZoom()
                     if (factor.isFinite() && abs(factor - 1f) > 1e-4f) touch.pinched(factor)
@@ -92,12 +107,29 @@ internal fun Modifier.boxTouch(touch: BoxTouch): Modifier = pointerInput(touch) 
                         // The box follows the scene while it is held, so always start from where it is now.
                         touch.resized(corner!!.pulled(box, finger.position + offset, size.width * 0.3f, size.width * 1.3f))
                         finger.consume()
+                    } else if (!resizing && !pinching && moved && (lighting || touch.lit)) {
+                        lighting = true
+                        touch.dragged(finger.position - last)
+                        finger.consume()
                     }
+                    last = finger.position
                 }
             }
         } finally {
             if (resizing) touch.resizeEnded()
         }
-        if (!moved && !pinching) touch.tapped(down.position)
+        if (moved || pinching) {
+            lastTap = null
+            return@awaitEachGesture
+        }
+        val before = lastTap
+        if (before != null && time - lastTapAt < 350 && (before - down.position).getDistance() < 56.dp.toPx()) {
+            lastTap = null
+            touch.tappedTwice()
+        } else {
+            lastTap = down.position
+            lastTapAt = time
+            touch.tapped(down.position)
+        }
     }
 }

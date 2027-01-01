@@ -45,7 +45,10 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -76,6 +79,9 @@ import kotlinx.coroutines.withContext
 
 /** The preview ends here, as a share of the screen's height; below it are only the buttons. */
 internal const val PREVIEW_HEIGHT = 0.88f
+
+/** Blown up further than this, nothing is left of a photo. */
+private const val FURTHEST_ZOOM = 10f
 
 /**
  * The camera. Point, hold still, follow the word; the app takes the photo.
@@ -195,6 +201,7 @@ private fun Camera(
     var shape by remember { mutableStateOf(settings.shape) }
     var moreOpen by remember { mutableStateOf(false) }
     var changing by remember { mutableStateOf(false) }
+    val spot = remember(session) { LightSpot { session.light.reach } }
     val capabilities by session.capabilities.collectAsState()
     val hasFlash = capabilities?.flashAvailable == true
 
@@ -228,6 +235,8 @@ private fun Camera(
     fun changeLens(change: suspend () -> Unit) {
         if (changing || capturing || opening != Opening.READY) return
         changing = true
+        spot.clear()
+        session.light.reset()
         scope.launch {
             try {
                 change()
@@ -239,15 +248,49 @@ private fun Camera(
         }
     }
 
-    fun nextZoom() {
-        val range = session.zoomRange ?: return
-        val now = ratio ?: 1f
+    /** The zoom as the button says it: compared with the main lens, also on the wide one. */
+    fun shownZoom(): Float = (session.zoomRatio.value ?: 1f) * if (session.isWide) session.wideRatio ?: 1f else 1f
+
+    fun widest(): Float = session.wideRatio ?: session.zoomRange?.start ?: 1f
+
+    fun furthest(): Float = minOf(session.zoomRange?.endInclusive ?: 1f, FURTHEST_ZOOM)
+
+    /** Zooms to what the button will say, over to the wide lens and back where that is a lens of its own. */
+    fun zoomToShown(to: Float) {
         val wide = session.wideRatio
-        if (session.isWide) return changeLens { session.setWide(false) }
-        val sharp = capabilities?.safeZoomFor(1440, 1080) ?: 1f
-        val next = ZoomSteps.next(now, range.start, range.endInclusive, sharp)
-        // Past the last step it starts again at the widest, which may be a lens of its own.
-        if (wide != null && next <= now) changeLens { session.setWide(true) } else zoomTo(next)
+        fun apply() = zoomTo(if (session.isWide) to / (session.wideRatio ?: 1f) else to)
+        val needsWide = wide != null && to < 0.97f
+        if (needsWide == session.isWide) apply() else changeLens {
+            session.setWide(needsWide)
+            apply()
+        }
+    }
+
+    val zoomTouch = remember(session) {
+        object : ZoomTouch {
+            private var wanted = 1f
+            private var settled = 1f
+
+            override fun tapped() = zoomToShown(ZoomSteps.tapped(shownZoom(), furthest()))
+
+            override fun swipeStarted() {
+                wanted = shownZoom()
+                settled = wanted
+                driver.hold(LoopDriver.Hand.ZOOM, true)
+            }
+
+            override fun swiped(up: Float) {
+                wanted = ZoomSteps.swiped(wanted, up, widest(), furthest())
+                val next = ZoomSteps.settled(wanted, widest(), furthest())
+                if (next == settled) return
+                // A tick under the thumb at 1x, 2x and the ends.
+                if (next != wanted) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                settled = next
+                zoomToShown(next)
+            }
+
+            override fun swipeEnded() = driver.hold(LoopDriver.Hand.ZOOM, false)
+        }
     }
 
     fun takeNow() {
@@ -264,6 +307,9 @@ private fun Camera(
         }
     }
 
+    LightKeeper(spot, session.light, driver, lockable = flash == ImageCapture.FLASH_MODE_OFF || !hasFlash)
+    LaunchedEffect(inFront) { if (!inFront) spot.clear() }
+
     Box(Modifier.fillMaxSize()) {
         CameraLayout(
             cue = loop.value.cue,
@@ -273,18 +319,18 @@ private fun Camera(
             enabled = opening == Opening.READY && !capturing && !changing,
             onPhotos = onOpenLibrary,
             onShutter = ::takeNow,
-            onZoom = ::nextZoom,
+            zoomTouch = zoomTouch,
             onFlip = if (session.canFlipLens && capabilities != null) ({ changeLens { session.switchLens() } }) else null,
             onMore = { moreOpen = true },
             turns = driver.turns,
         ) {
-            CameraPicture(preview, driver, loop, grid, onPinch = { factor -> zoomTo((session.zoomRatio.value ?: 1f) * factor) })
+            CameraPicture(preview, driver, loop, grid, spot, onPinch = { factor -> zoomTo((session.zoomRatio.value ?: 1f) * factor) })
         }
 
         if (driver.clip != null) HandText(
             "Recording a clip",
             26.dp,
-            Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 24.dp, top = 44.dp),
+            Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 24.dp, top = 8.dp),
             color = Hand.Yellow,
         )
 
@@ -312,7 +358,7 @@ internal fun CameraLayout(
     enabled: Boolean,
     onPhotos: () -> Unit,
     onShutter: () -> Unit,
-    onZoom: () -> Unit,
+    zoomTouch: ZoomTouch,
     onMore: () -> Unit,
     onFlip: (() -> Unit)? = null,
     turns: Int = 0,
@@ -334,23 +380,12 @@ internal fun CameraLayout(
                 enabled = enabled,
                 onPhotos = onPhotos,
                 onShutter = onShutter,
-                onZoom = onZoom,
+                zoomTouch = zoomTouch,
+                onFlip = onFlip,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp),
                 turns = turns,
             )
         }
-        if (onFlip != null) HandButton(
-            text = "Flip",
-            onClick = onFlip,
-            size = 30.dp,
-            align = Alignment.Center,
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .statusBarsPadding()
-                .padding(start = 12.dp, top = if (turns == 0) 0.dp else 12.dp)
-                .turnedFor(turns)
-                .semantics { contentDescription = "Flip the camera" },
-        )
         HandButton(
             text = "More",
             onClick = onMore,
@@ -396,22 +431,33 @@ private fun CameraPicture(
     driver: LoopDriver,
     loop: State<LoopState>,
     grid: Boolean,
+    spot: LightSpot,
     onPinch: (Float) -> Unit,
 ) {
     var area by remember { mutableStateOf(Size.Zero) }
     val pinch by rememberUpdatedState(onPinch)
-    val touch = remember(driver) {
+    val density = LocalDensity.current.density
+    val lineHalf = LINE_HALF_DP * density
+    val near = 48 * density
+    val touch = remember(driver, spot, density) {
         object : BoxTouch {
             override val box: Rect? get() = driver.state.value.box?.let { driver.mapping().toView(it).onScreen(area) }
             override val resizable get() = driver.state.value.phase == LoopPhase.GUIDING
 
-            override fun tapped(at: Offset) {
-                val shown = box
-                if (shown == null) driver.look() else if (!shown.contains(at)) driver.dismiss()
+            override val lit get() = spot.open
+
+            override fun tapped(at: Offset) = spot.tap(at, near)
+
+            override fun tappedTwice() {
+                spot.clear()
+                if (box != null) driver.dismiss()
+                driver.look()
             }
 
-            override fun resizeStarted() = driver.hold(true)
-            override fun resizeEnded() = driver.hold(false)
+            override fun dragged(by: Offset) = spot.drag(by.upAsSeen(driver.turns) / lineHalf)
+
+            override fun resizeStarted() = driver.hold(LoopDriver.Hand.BOX, true)
+            override fun resizeEnded() = driver.hold(LoopDriver.Hand.BOX, false)
             override fun resized(to: Rect) = driver.resize(
                 driver.mapping().toPicture(
                     DetectRect(to.left / area.width, to.top / area.height, to.right / area.width, to.bottom / area.height),
@@ -438,6 +484,15 @@ private fun CameraPicture(
                     if (shown) driver.dismiss() else driver.look()
                     true
                 }
+                fun light(up: Float): Boolean {
+                    spot.tap(spot.at ?: Offset(area.width / 2, area.height / 2), near)
+                    spot.drag(up)
+                    return true
+                }
+                customActions = listOf(
+                    CustomAccessibilityAction("Brighter") { light(0.25f) },
+                    CustomAccessibilityAction("Darker") { light(-0.25f) },
+                )
             }
             .boxTouch(touch),
     ) {
@@ -448,6 +503,7 @@ private fun CameraPicture(
             grid = grid,
             modifier = Modifier.fillMaxSize(),
         )
+        LightMark(spot, driver.turns)
     }
 }
 
@@ -496,7 +552,7 @@ private fun TurnedWords(cue: Cue, turns: Int) {
         CueWords(
             cue.heldAt(turns),
             Modifier.align(Alignment.BottomStart).navigationBarsPadding().padding(
-                start = if (turns == 1) buttons else if (turns == 3) 96.dp else 32.dp,
+                start = if (turns == 1) buttons else 32.dp,
                 end = if (turns == 3) buttons else 96.dp,
                 bottom = if (turns == 2) 96.dp else 12.dp,
             ),

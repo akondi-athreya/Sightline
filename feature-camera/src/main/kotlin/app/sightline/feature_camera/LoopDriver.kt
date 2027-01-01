@@ -132,7 +132,18 @@ class LoopDriver(
 
     fun dismiss() = ask { it.dismiss() }
 
-    fun hold(held: Boolean) = ask { it.held = held; emptyList() }
+    /** What a finger can be busy with; no photo is taken by itself meanwhile. */
+    enum class Hand { BOX, ZOOM, LIGHT }
+
+    private val busy = java.util.Collections.synchronizedSet(HashSet<Hand>())
+
+    fun hold(hand: Hand, held: Boolean) {
+        if (held) busy.add(hand) else busy.remove(hand)
+        ask { it.held = busy.isNotEmpty(); emptyList() }
+    }
+
+    /** How far the phone turned between two moments of the system clock; null without a gyroscope. */
+    fun turnedBetween(fromNs: Long, toNs: Long): PhoneTurn? = motion.turns.between(fromNs, toNs)
 
     fun resize(box: DetectRect) = ask { it.resize(box); emptyList() }
 

@@ -116,7 +116,7 @@ class FramingLoop(
         state = state.copy(box = box)
     }
 
-    /** True while a finger holds the box, so the photo is not taken under it. */
+    /** True while a finger is busy with the box, the zoom or the light: nothing is taken or looked for under it. */
     var held: Boolean = false
 
     /** The user pinched or tapped a zoom; that zoom is theirs, and the loop comes back to it. */
@@ -178,7 +178,7 @@ class FramingLoop(
         val moved = if (before == null) Float.MAX_VALUE else pace(before, frame)
         if (moved > STILL_PACE) stillSince = null else if (stillSince == null) stillSince = now
         val still = stillSince
-        val ready = lookNow || (config.autoScan && still != null && now - still >= STILL_MS && now >= lookAgainAt)
+        val ready = lookNow || (config.autoScan && !held && still != null && now - still >= STILL_MS && now >= lookAgainAt)
         if (!ready) return emptyList()
 
         val old = finished

@@ -19,6 +19,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import app.sightline.coach.detect.DetectRect
@@ -110,6 +111,12 @@ class CameraLooksTest {
                 Stage(remember { mutableStateOf(LoopState(LoopPhase.GUIDING, DetectRect(0.06f, 0.2f, 0.9f, 0.75f), cue, 1)) }, turns = turns)
             }
         }
+        for ((name, turns, at) in listOf(Triple("light", 0, Offset(300f, 900f)), Triple("light-edge", 0, Offset(980f, 600f)), Triple("light-side", 1, Offset(500f, 700f)))) {
+            screen(name) {
+                val spot = remember { LightSpot { 2f }.apply { tap(at, 1f); drag(-0.5f) } }
+                Stage(remember { mutableStateOf(LoopState()) }, turns = turns, spot = spot)
+            }
+        }
         screen("intro") { Intro({}) }
         screen("intro-bigtext", "w360dp-h640dp-xhdpi", 2f) { Intro({}) }
         for ((name, text) in listOf("" to 1f, "-bigtext" to 2f)) {
@@ -132,13 +139,14 @@ class CameraLooksTest {
     private fun Stage(state: LoopState) = Stage(remember { mutableStateOf(state) })
 
     @Composable
-    private fun Stage(loop: State<LoopState>, behind: Bitmap? = null, turns: Int = 0) {
+    private fun Stage(loop: State<LoopState>, behind: Bitmap? = null, turns: Int = 0, spot: LightSpot? = null) {
         val photo = remember { behind ?: picture() }
         val state = loop.value
-        CameraLayout(state.cue, null, "1x", true, {}, {}, {}, {}, {}, turns) {
+        CameraLayout(state.cue, null, "1x", true, {}, {}, NoTouch, {}, {}, turns) {
             Box(Modifier.fillMaxWidth().fillMaxHeight(PREVIEW_HEIGHT)) {
                 Image(photo.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 Spotlight(loop, { loop.value.box }, false, Modifier.fillMaxSize())
+                if (spot != null) LightMark(spot, turns)
             }
         }
     }
@@ -173,6 +181,13 @@ class CameraLooksTest {
                 setPixel(x, y, android.graphics.Color.rgb(200 - y / 4, 90 + x / 4, 60 + abs(x - y) / 4))
             }
         }
+
+    private object NoTouch : ZoomTouch {
+        override fun tapped() = Unit
+        override fun swipeStarted() = Unit
+        override fun swiped(up: Float) = Unit
+        override fun swipeEnded() = Unit
+    }
 
     private companion object {
         const val PHONE = "w393dp-h851dp-440dpi"

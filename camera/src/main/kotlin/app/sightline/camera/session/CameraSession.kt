@@ -201,6 +201,9 @@ class CameraSession(
     @Volatile
     private var lensFacing: Int = initialLensFacing
 
+    /** Brightness by hand. */
+    val light: CameraLight = CameraLight({ boundCamera }, previewView)
+
     private var wideLens: WideLens? = null
     private var mainReach: Float? = null
 

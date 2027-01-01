@@ -4,6 +4,16 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.12 — 2027-01-01
+
+- "Flip" is at the bottom, next to the shutter.
+- Zoom with your thumb: hold 1x and go up or down. A tap goes back to 1x.
+- Tap a spot for its light, then move your finger up or down for brighter or darker.
+- Tap twice to get a photo suggested. No photo is taken by itself while you change something.
+
+A single tap used to look for a photo or dismiss the box; that is the double tap now. The light is kept
+while you aim, and goes back to automatic when you point somewhere else.
+
 ## 0.9.11 — 2027-01-01
 
 - New versions come to you: a pop-up offers them, downloads and installs.
