@@ -172,11 +172,11 @@ class WalkTest {
 
             val dp = context.resources.displayMetrics.density
             if (Walk.sees("Zoom, now")) {
-                Walk.dragUp("Zoom, now", 45 * dp, "23-zooming")
-                Walk.waitUntil("the zoom after the thumb went up") { Walk.label("Zoom, now").let { it != null && it != "Zoom, now 1×" } }
-                // The same way down brings it back, and so does a tap.
-                Walk.dragUp("Zoom, now", -50 * dp, "23-zoomed-out")
-                Walk.waitUntil("1x after the thumb went down") { Walk.label("Zoom, now") == "Zoom, now 1×" }
+                Walk.slideZoom(45 * dp, "23-zooming")
+                Walk.waitUntil("the zoom after the finger went right") { Walk.label("Zoom, now").let { it != null && it != "Zoom, now 1×" } }
+                // The same way left brings it back, and so does a tap.
+                Walk.slideZoom(-50 * dp, "23-zoomed-out")
+                Walk.waitUntil("1x after the finger went left") { Walk.label("Zoom, now") == "Zoom, now 1×" }
                 Walk.press("Zoom, now", thenWait = 1_500)
                 Walk.waitUntil("2x after a tap") { Walk.label("Zoom, now") == "Zoom, now 2×" }
                 Walk.press("Zoom, now", thenWait = 1_500)
@@ -197,7 +197,7 @@ class WalkTest {
             val before = brightness()
             Walk.tap(spot.x, spot.y)
             SystemClock.sleep(500)
-            Walk.dragUp("Camera picture", -150 * dp, "23-darker", spot)
+            Walk.dragUp(-150 * dp, "23-darker", spot)
             SystemClock.sleep(1_000)
             // Virtual cameras don't all obey, so this is written down and not judged.
             android.util.Log.i("SightlineWalk", "brightness from $before to ${brightness()}")
@@ -239,17 +239,17 @@ class WalkTest {
             Walk.waitFor("Take the photo now")
             SystemClock.sleep(3_000)
 
-            // A thumb finds flip in the right corner, and the zoom above the shutter.
+            // A thumb finds flip in the right corner, and the zoom around the shutter.
             val shutter = Walk.bounds("Take the photo now")
             val flip = Walk.bounds("Flip the camera")
             assertTrue("flip $flip, shutter $shutter", flip.left >= shutter.right && flip.centerY() in shutter.top..shutter.bottom)
             if (Walk.sees("Zoom, now")) {
                 val zoom = Walk.bounds("Zoom, now")
-                assertTrue("zoom $zoom, shutter $shutter", zoom.centerY() < shutter.top)
+                assertTrue("zoom $zoom, shutter $shutter", zoom.top < shutter.top && zoom.centerX() in shutter.left..shutter.right)
                 // All the way in, and one short swipe all the way out.
-                Walk.dragUp("Zoom, now", 130 * dp, "50-zoomed-in")
+                Walk.slideZoom(130 * dp, "50-zoomed-in")
                 Walk.waitUntil("zoomed in") { Walk.label("Zoom, now") != "Zoom, now 1×" }
-                Walk.dragUp("Zoom, now", -110 * dp, "50-zoomed-out")
+                Walk.slideZoom(-110 * dp, "50-zoomed-out")
                 Walk.waitUntil("1x after one swipe") { Walk.label("Zoom, now") == "Zoom, now 1×" }
             }
 

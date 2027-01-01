@@ -14,7 +14,10 @@ sharp to about 2.8x.
 - What the lens can't do, the cut does: the saved photo is always the box.
 - The loop waits until the picture itself shows the new zoom; the camera reports it earlier.
 - Each scan starts from the zoom the user had, and the lens goes back there after the photo.
-- The zoom button: a thumb on it going up zooms in, down zooms out (28 dp doubles it, less where the
-  screen ends sooner, so one swipe always reaches 1x; a tick at 1x, 2x, 5x and the ends, up to 10x). A tap goes back to 1x, or from 1x to 2x. A pinch on the picture works too.
+- The half circle around the shutter (the owner's idea, "With numbers"): a slide to the right zooms in,
+  to the left zooms out. 28 dp doubles it, and one slide always reaches either end; a tick at 1x, 2x, 5x
+  and the ends, up to 10x. A tap on a number jumps there; a tap on the yellow value in the middle goes
+  back to 1x, or from 1x to 2x. Touches within 52 dp of the shutter's centre never zoom. A pinch on the
+  picture works too.
 - Some phones (the vivo I2217) keep the wide lens for their own camera app: Android answers "system only
   device" for it, so it can't be offered there. `HiddenLensProbe` checks this on any phone.

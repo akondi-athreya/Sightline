@@ -47,30 +47,6 @@ class TouchTest {
     }
 
     @Test
-    fun `one short swipe goes from 10x to 1x and back`() {
-        val swipe = ZoomSwipe(10f, 1f, 10f, ZoomSwipe.PLENTY, ZoomSwipe.PLENTY)
-        assertEquals(1f, swipe.move(-95f), 0f)
-        assertEquals("what went too far is forgotten", 1f, swipe.move(-500f), 0f)
-        assertEquals(10f, swipe.move(95f), 0f)
-    }
-
-    @Test
-    fun `with little room below, all of it is still within reach`() {
-        assertEquals(1f, ZoomSwipe(10f, 1f, 10f, 400f, 40f).move(-40f), 0f)
-        assertEquals(0.6f, ZoomSwipe(10f, 0.6f, 10f, 400f, 40f).move(-40f), 0f)
-        assertEquals("but it never jumps at a touch", 1f, ZoomSwipe(10f, 1f, 10f, 400f, 0f).move(-24f), 0f)
-    }
-
-    @Test
-    fun `small steps stay possible, and 1x is easy to hit`() {
-        val swipe = ZoomSwipe(1f, 1f, 10f, 400f, 100f)
-        val small = swipe.move(6f)
-        assertTrue("$small", small in 1.1f..1.25f)
-        assertEquals(1f, ZoomSwipe(2f, 0.6f, 10f, 400f, 100f).move(-26f), 0f)
-        assertEquals("can't zoom", 1f, ZoomSwipe(1f, 1f, 1f, 400f, 100f).move(50f), 0f)
-    }
-
-    @Test
     fun `the light follows the finger up, however the phone is held`() {
         assertEquals(30f, Offset(0f, -30f).upAsSeen(0))
         assertEquals(30f, Offset(-30f, 0f).upAsSeen(1))

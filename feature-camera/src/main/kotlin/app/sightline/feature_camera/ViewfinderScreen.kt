@@ -23,6 +23,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -82,6 +83,7 @@ internal const val PREVIEW_HEIGHT = 0.88f
 
 /** Blown up further than this, nothing is left of a photo. */
 private const val FURTHEST_ZOOM = 10f
+private val ZOOM_TICKS = listOf(1f, 2f, 5f)
 
 /**
  * The camera. Point, hold still, follow the word; the app takes the photo.
@@ -248,17 +250,18 @@ private fun Camera(
         }
     }
 
-    /** The zoom as the button says it: compared with the main lens, also on the wide one. */
-    fun shownZoom(): Float = (session.zoomRatio.value ?: 1f) * if (session.isWide) session.wideRatio ?: 1f else 1f
-
     fun widest(): Float = session.wideRatio ?: session.zoomRange?.start ?: 1f
 
     fun furthest(): Float = minOf(session.zoomRange?.endInclusive ?: 1f, FURTHEST_ZOOM)
 
+    var wantedZoom by remember { mutableFloatStateOf(1f) }
+
     /** Zooms to what the button will say, over to the wide lens and back where that is a lens of its own. */
     fun zoomToShown(to: Float) {
         val wide = session.wideRatio
-        fun apply() = zoomTo(if (session.isWide) to / (session.wideRatio ?: 1f) else to)
+        wantedZoom = to
+        // While the lenses change the finger goes on, so it is the last wish that counts.
+        fun apply() = zoomTo(if (session.isWide) wantedZoom / (session.wideRatio ?: 1f) else wantedZoom)
         val needsWide = wide != null && to < 0.97f
         if (needsWide == session.isWide) apply() else changeLens {
             session.setWide(needsWide)
@@ -268,27 +271,13 @@ private fun Camera(
 
     val zoomTouch = remember(session) {
         object : ZoomTouch {
-            private var swipe: ZoomSwipe? = null
-            private var last = 1f
+            override fun sliding(on: Boolean) = driver.hold(LoopDriver.Hand.ZOOM, on)
 
-            override fun tapped() = zoomToShown(ZoomSteps.tapped(shownZoom(), furthest()))
-
-            override fun swipeStarted(roomUp: Float, roomDown: Float) {
-                last = shownZoom()
-                swipe = ZoomSwipe(last, widest(), furthest(), roomUp, roomDown)
-                driver.hold(LoopDriver.Hand.ZOOM, true)
-            }
-
-            override fun swiped(up: Float) {
-                val next = swipe?.move(up) ?: return
-                if (next == last) return
+            override fun zoom(to: Float) {
                 // A tick under the thumb at 1x, 2x, 5x and the ends.
-                if (next in ZoomSwipe.STOPS || next == widest() || next == furthest()) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                last = next
-                zoomToShown(next)
+                if (to in ZOOM_TICKS || to == widest() || to == furthest()) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                zoomToShown(to)
             }
-
-            override fun swipeEnded() = driver.hold(LoopDriver.Hand.ZOOM, false)
         }
     }
 
@@ -315,7 +304,7 @@ private fun Camera(
             cue = if (driver.adjusting) Cue.NONE else loop.value.cue,
             lastPhoto = rememberSmallPhoto(lastPhoto),
             zoom = ratio?.takeIf { capabilities?.canZoom == true || session.wideRatio != null }
-                ?.let { ZoomSteps.label(if (session.isWide) it * (session.wideRatio ?: 1f) else it) },
+                ?.let { ZoomNow(if (session.isWide) it * (session.wideRatio ?: 1f) else it, widest(), furthest()) },
             enabled = opening == Opening.READY && !capturing && !changing,
             onPhotos = onOpenLibrary,
             onShutter = ::takeNow,
@@ -355,7 +344,7 @@ private fun Camera(
 internal fun CameraLayout(
     cue: Cue,
     lastPhoto: Bitmap?,
-    zoom: String?,
+    zoom: ZoomNow?,
     enabled: Boolean,
     onPhotos: () -> Unit,
     onShutter: () -> Unit,
@@ -375,7 +364,7 @@ internal fun CameraLayout(
         Box(Modifier.fillMaxSize().navigationBarsPadding()) {
             if (turns == 0) CueWords(
                 cue,
-                Modifier.align(Alignment.BottomStart).padding(start = 24.dp, end = 20.dp, bottom = 172.dp),
+                Modifier.align(Alignment.BottomStart).padding(start = 24.dp, end = 20.dp, bottom = 184.dp),
             )
             BottomRow(
                 lastPhoto = lastPhoto,

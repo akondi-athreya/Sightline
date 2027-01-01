@@ -4,6 +4,11 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.15 — 2027-01-01
+
+- New zoom: a half circle around the shutter. Slide right to zoom in, left to zoom out.
+- Tap 2, 5 or 10 to jump there. Tap the yellow number to go back to 1x.
+
 ## 0.9.14 — 2027-01-01
 
 - Better picks: it says "Try another spot" on blank walls and dull places much more often.

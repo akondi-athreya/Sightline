@@ -2,6 +2,7 @@ package app.sightline
 
 import android.Manifest
 import android.graphics.Bitmap
+import android.graphics.PointF
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
@@ -88,29 +89,32 @@ internal object Walk {
         SystemClock.sleep(1_500)
     }
 
-    /** A finger down on [text] (or at [at]), up by [up] pixels, and off again after a picture called [name]. */
-    fun dragUp(text: String, up: Float, name: String, at: android.graphics.PointF? = null) {
-        val place = Rect()
-        if (at == null) {
-            waitFor(text)
-            find(text)!!.getBoundsInScreen(place)
-        }
-        val x = at?.x ?: place.exactCenterX()
-        val y = at?.y ?: place.exactCenterY()
+    /** A finger down at [from], over to [to], and off again after a picture called [name]. */
+    fun drag(from: PointF, to: PointF, name: String) {
         val down = SystemClock.uptimeMillis()
-        fun send(action: Int, toY: Float) {
-            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, toY, 0).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
+        fun send(action: Int, x: Float, y: Float) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
             automation.injectInputEvent(event, true)
             event.recycle()
         }
-        send(MotionEvent.ACTION_DOWN, y)
+        send(MotionEvent.ACTION_DOWN, from.x, from.y)
         for (step in 1..20) {
-            send(MotionEvent.ACTION_MOVE, y - up * step / 20)
+            send(MotionEvent.ACTION_MOVE, from.x + (to.x - from.x) * step / 20, from.y + (to.y - from.y) * step / 20)
             SystemClock.sleep(25)
         }
         picture(name)
-        send(MotionEvent.ACTION_UP, y - up)
+        send(MotionEvent.ACTION_UP, to.x, to.y)
         SystemClock.sleep(600)
+    }
+
+    /** A finger down at [at], up by [up] pixels, and off again after a picture called [name]. */
+    fun dragUp(up: Float, name: String, at: PointF) = drag(at, PointF(at.x, at.y - up), name)
+
+    /** Slides along the half circle around the shutter: to the right is closer, to the left wider. */
+    fun slideZoom(aside: Float, name: String) {
+        val shutter = bounds("Take the photo now")
+        val top = PointF(shutter.exactCenterX(), shutter.exactCenterY() - 78 * context.resources.displayMetrics.density)
+        drag(top, PointF(top.x + aside, top.y), name)
     }
 
     fun bounds(text: String): Rect = Rect().also { find(text)!!.getBoundsInScreen(it) }

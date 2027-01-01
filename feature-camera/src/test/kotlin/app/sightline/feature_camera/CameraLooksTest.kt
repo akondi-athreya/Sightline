@@ -28,6 +28,7 @@ import app.sightline.coach.loop.LoopPhase
 import app.sightline.coach.loop.LoopState
 import app.sightline.core_ui.hand.Hand
 import kotlinx.coroutines.delay
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -94,6 +95,71 @@ class CameraLooksTest {
         }
     }
 
+    // Android 9 on purpose: the oldest phones, and a fresh Compose, which goes deaf to touches after other tests here.
+    @Config(sdk = [28])
+    @Test
+    fun `the half circle zooms, and the shutter never does`() {
+        for ((name, qualifiers) in SCREENS + ("phone" to PHONE)) {
+            val zoom = mutableStateOf(ZoomNow(1f, 1f, 10f))
+            val asked = ArrayList<Float>()
+            val touch = object : ZoomTouch {
+                override fun sliding(on: Boolean) = Unit
+                override fun zoom(to: Float) {
+                    asked += to
+                    zoom.value = zoom.value.copy(now = to)
+                }
+            }
+            screen("zoom-$name", qualifiers, during = { view, dp ->
+                val radius = if (view.width / dp < 380) 68f else 78f
+                // The middle of the shutter: 20 dp of room and half of its 92 dp.
+                fun at(degrees: Float, r: Float = radius) = (degrees * ZoomArc.DEGREE).let {
+                    Offset(view.width / 2 + kotlin.math.sin(it) * r * dp, view.height - 66 * dp - kotlin.math.cos(it) * r * dp)
+                }
+                finger(view, at(0f, 0f), at(0f, 0f))
+                finger(view, at(10f, 40f), at(80f, 70f))
+                assertEquals("the shutter zoomed on $name", emptyList<Float>(), asked)
+
+                finger(view, at(0f), at(80f)) { look("$name-sliding", view) }
+                assertEquals(name, 10f, zoom.value.now, 0f)
+                look("$name-10x", view)
+                finger(view, at(0f), at(-80f))
+                assertEquals(name, 1f, zoom.value.now, 0f)
+                val arc = ZoomArc(1f, 10f, radius)
+                for (mark in listOf(5f, 2f, 10f, 1f)) {
+                    at(arc.angleOf(mark, zoom.value.now) / ZoomArc.DEGREE).let { finger(view, it, it) }
+                    assertEquals("$name, tapped", mark, zoom.value.now, 0f)
+                }
+            }) { Stage(remember { mutableStateOf(LoopState()) }, zoom = zoom.value, touch = touch) }
+        }
+        screen("zoom-wide") { Stage(remember { mutableStateOf(LoopState()) }, zoom = ZoomNow(1f, 0.6f, 10f)) }
+        screen("zoom-between") { Stage(remember { mutableStateOf(LoopState(LoopPhase.GUIDING, guiding, Cue.RIGHT, 1)) }, zoom = ZoomNow(2.4f, 1f, 8f)) }
+        for (turns in 1..3 step 2) screen("zoom-side$turns") { Stage(remember { mutableStateOf(LoopState()) }, turns = turns, zoom = ZoomNow(2.4f, 0.6f, 10f)) }
+    }
+
+    /** One finger from [a] to [b], with [before] it lets go. */
+    private fun finger(view: View, a: Offset, b: Offset, before: () -> Unit = {}) {
+        val start = android.os.SystemClock.uptimeMillis()
+        fun send(action: Int, at: Offset) {
+            val event = android.view.MotionEvent.obtain(start, android.os.SystemClock.uptimeMillis(), action, at.x, at.y, 0)
+            view.dispatchTouchEvent(event)
+            event.recycle()
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
+        }
+        send(android.view.MotionEvent.ACTION_DOWN, a)
+        if (a != b) for (i in 1..20) send(android.view.MotionEvent.ACTION_MOVE, a + (b - a) * (i / 20f))
+        settle()
+        before()
+        send(android.view.MotionEvent.ACTION_UP, b)
+        settle()
+    }
+
+    private fun settle() = repeat(12) {
+        // Outside a running app nobody else tells Compose that a state has changed.
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+        Thread.sleep(5)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
+    }
+
     @Test
     fun `the rest of the looks`() {
         val middle = DetectRect(0.24f, 0.3f, 0.76f, 0.7f)
@@ -139,10 +205,10 @@ class CameraLooksTest {
     private fun Stage(state: LoopState) = Stage(remember { mutableStateOf(state) })
 
     @Composable
-    private fun Stage(loop: State<LoopState>, behind: Bitmap? = null, turns: Int = 0, spot: LightSpot? = null) {
+    private fun Stage(loop: State<LoopState>, behind: Bitmap? = null, turns: Int = 0, spot: LightSpot? = null, zoom: ZoomNow = ZoomNow(1f, 1f, 10f), touch: ZoomTouch = NoTouch) {
         val photo = remember { behind ?: picture() }
         val state = loop.value
-        CameraLayout(state.cue, if (turns == 0 && spot == null) remember { Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF6A8CA8.toInt()) } } else null, "1×", true, {}, {}, NoTouch, {}, {}, turns) {
+        CameraLayout(state.cue, if (turns == 0 && spot == null) remember { Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF6A8CA8.toInt()) } } else null, zoom, true, {}, {}, touch, {}, {}, turns) {
             Box(Modifier.fillMaxWidth().fillMaxHeight(PREVIEW_HEIGHT)) {
                 Image(photo.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 Spotlight(loop, { loop.value.box }, false, Modifier.fillMaxSize())
@@ -151,7 +217,7 @@ class CameraLooksTest {
         }
     }
 
-    private fun screen(name: String, qualifiers: String = PHONE, text: Float = 1f, content: @Composable () -> Unit): Bitmap {
+    private fun screen(name: String, qualifiers: String = PHONE, text: Float = 1f, during: (View, Float) -> Unit = { _, _ -> }, content: @Composable () -> Unit): Bitmap {
         RuntimeEnvironment.setQualifiers(qualifiers)
         RuntimeEnvironment.setFontScale(text)
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
@@ -162,10 +228,16 @@ class CameraLooksTest {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
         }
         val view: View = controller.get().findViewById(android.R.id.content)
+        during(view, view.resources.displayMetrics.density)
+        val shot = look(name, view)
+        controller.destroy()
+        return shot
+    }
+
+    private fun look(name: String, view: View): Bitmap {
         val shot = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
         view.draw(Canvas(shot))
         File("build/looks").apply { mkdirs() }.resolve("$name.png").outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        controller.destroy()
         return shot
     }
 
@@ -183,10 +255,8 @@ class CameraLooksTest {
         }
 
     private object NoTouch : ZoomTouch {
-        override fun tapped() = Unit
-        override fun swipeStarted(roomUp: Float, roomDown: Float) = Unit
-        override fun swiped(up: Float) = Unit
-        override fun swipeEnded() = Unit
+        override fun sliding(on: Boolean) = Unit
+        override fun zoom(to: Float) = Unit
     }
 
     private companion object {
