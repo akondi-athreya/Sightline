@@ -137,6 +137,9 @@ class LoopDriver(
 
     private val busy = java.util.Collections.synchronizedSet(HashSet<Hand>())
 
+    /** Only the picture, no buttons or words: a trial in a test build puts its own there. */
+    var bare: Boolean by mutableStateOf(false)
+
     /** True while the user zooms or sets the light. */
     var adjusting: Boolean by mutableStateOf(false)
         private set

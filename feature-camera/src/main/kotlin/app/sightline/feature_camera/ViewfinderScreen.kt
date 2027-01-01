@@ -323,6 +323,7 @@ private fun Camera(
             onFlip = if (session.canFlipLens && capabilities != null) ({ changeLens { session.switchLens() } }) else null,
             onMore = { moreOpen = true },
             turns = driver.turns,
+            bare = driver.bare,
         ) {
             CameraPicture(preview, driver, loop, grid, spot, onPinch = { factor -> zoomTo((session.zoomRatio.value ?: 1f) * factor) })
         }
@@ -362,10 +363,12 @@ internal fun CameraLayout(
     onMore: () -> Unit,
     onFlip: (() -> Unit)? = null,
     turns: Int = 0,
+    bare: Boolean = false,
     picture: @Composable () -> Unit,
 ) {
     Box(Modifier.fillMaxSize()) {
         picture()
+        if (bare) return@Box
         BottomShade(Modifier.align(Alignment.BottomCenter), words = turns == 0)
         TopShade(Modifier.align(Alignment.TopCenter))
         if (turns != 0) TurnedWords(cue, turns)

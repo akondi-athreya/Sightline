@@ -64,6 +64,10 @@ object SpotTrial {
     fun Screen() {
         val from = driver ?: return
         BackHandler { driver = null }
+        DisposableEffect(from) {
+            from.bare = true
+            onDispose { from.bare = false }
+        }
         val hold = rememberHold()
         val turned = LocalView.current.display?.rotation ?: 0
         SpotLayer(
@@ -160,7 +164,7 @@ internal fun SpotLayer(hold: Hold?, lens: (Float) -> Lens?, viewAspect: Float, z
             HandText("Look around first. Don't walk backwards", 24.dp, color = Orange, maxLines = 2)
         }
         Row(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Hand.Night).navigationBarsPadding().padding(20.dp),
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Hand.Night).navigationBarsPadding().padding(horizontal = 20.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             HandButton("Close", onClose, size = 28.dp)
