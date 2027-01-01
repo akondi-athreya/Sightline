@@ -386,6 +386,14 @@ class CameraSession(
         start()
     }
 
+    /** The flash setting; it survives a restart and a change of camera. */
+    @Volatile
+    var flashMode: Int = ImageCapture.FLASH_MODE_OFF
+        set(value) {
+            field = value
+            imageCaptureUseCase?.flashMode = value
+        }
+
     /** Keeps the camera open until [pictureIsIn], even if the app leaves the screen meanwhile. */
     fun pictureIsComing() = lifecycleOwner.hold()
 
@@ -867,6 +875,7 @@ class CameraSession(
             .setResolutionSelector(fourByThree())
             .setJpegQuality(JPEG_QUALITY)
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setFlashMode(flashMode)
             .build()
         val imageAnalysis = buildImageAnalysis()
         preview.setSurfaceProvider(previewView.surfaceProvider)

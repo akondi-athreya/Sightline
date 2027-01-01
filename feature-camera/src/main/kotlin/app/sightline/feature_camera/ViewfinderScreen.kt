@@ -188,7 +188,7 @@ private fun Camera(
     LaunchedEffect(shape) { driver.shape = shape }
     LaunchedEffect(moreOpen) { driver.active = !moreOpen }
     LaunchedEffect(flash, capabilities) {
-        session.imageCapture?.flashMode = if (hasFlash) flash else ImageCapture.FLASH_MODE_OFF
+        session.flashMode = if (hasFlash) flash else ImageCapture.FLASH_MODE_OFF
     }
 
     val loop = driver.state.collectAsState()

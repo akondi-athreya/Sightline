@@ -317,18 +317,26 @@ fun rememberCameraPermissionState(): CameraPermissionState {
 @Composable
 fun CameraPermissionPanel(state: CameraPermissionState, modifier: Modifier = Modifier) {
     val askAgain = !state.isPermanentlyDenied
-    Notice(
-        title = "I need your camera",
-        lines = listOfNotNull(
-            if (askAgain) {
-                "Photos stay on your phone. Nothing is sent anywhere."
-            } else {
-                "The camera is switched off for Sightline. Switch it on under Permissions."
-            },
-            if (state.settingsLaunchFailed) "Settings didn't open. Open them yourself, then find Sightline under Apps." else null,
-        ),
-        button = if (askAgain) "Allow camera" else "Open settings",
-        onButton = if (askAgain) state::requestPermission else state::openAppSettings,
-        modifier = modifier.testTag(SightlineTestTags.STATUS_PANEL),
+    CameraRefused(
+        askAgain,
+        state.settingsLaunchFailed,
+        if (askAgain) state::requestPermission else state::openAppSettings,
+        modifier,
     )
 }
+
+@Composable
+internal fun CameraRefused(askAgain: Boolean, settingsFailed: Boolean, onButton: () -> Unit, modifier: Modifier = Modifier) = Notice(
+    title = "I need your camera",
+    lines = listOfNotNull(
+        if (askAgain) {
+            "Photos stay on your phone. Nothing is sent anywhere."
+        } else {
+            "The camera is switched off for Sightline. Switch it on under Permissions."
+        },
+        if (settingsFailed) "Settings didn't open. Open them yourself, then find Sightline under Apps." else null,
+    ),
+    button = if (askAgain) "Allow camera" else "Open settings",
+    onButton = onButton,
+    modifier = modifier.testTag(SightlineTestTags.STATUS_PANEL),
+)

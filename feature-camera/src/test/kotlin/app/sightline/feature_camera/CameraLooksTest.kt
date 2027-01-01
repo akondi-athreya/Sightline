@@ -90,6 +90,11 @@ class CameraLooksTest {
         }
         screen("intro") { Intro({}) }
         screen("intro-bigtext", "w360dp-h640dp-xhdpi", 2f) { Intro({}) }
+        for ((name, text) in listOf("" to 1f, "-bigtext" to 2f)) {
+            val size = if (text > 1f) "w360dp-h640dp-xhdpi" else PHONE
+            screen("camera-refused$name", size, text) { CameraRefused(true, false, {}) }
+            screen("camera-off$name", size, text) { CameraRefused(false, true, {}) }
+        }
         screen("more") {
             Stage(LoopState())
             MorePanel(
