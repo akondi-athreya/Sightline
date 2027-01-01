@@ -160,6 +160,11 @@ class LoopDriver(
 
     fun mapping(): ViewMapping = ViewMapping(PICTURE_ASPECT, viewAspect, isFront())
 
+    /** Focal length as a share of the upright picture's width at 1x; null when the phone doesn't say. */
+    val lensReach: Float? get() = session.lensReach
+
+    val zoom: Float get() = session.zoomRatio.value ?: 1f
+
     private fun isFront() = session.activeLensFacing == CameraSelector.LENS_FACING_FRONT
 
     private fun ask(what: (FramingLoop) -> List<LoopEffect>) {
