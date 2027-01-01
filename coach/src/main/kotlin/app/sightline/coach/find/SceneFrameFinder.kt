@@ -6,6 +6,7 @@ import app.sightline.coach.loop.FrameFinder
 import app.sightline.coach.loop.SceneView
 import app.sightline.trace.Trace
 import java.util.Locale
+import kotlin.math.ln
 
 /** Rates boxes of one picture; higher is better. Null when it cannot look at this picture. */
 fun interface CropRanker {
@@ -44,7 +45,7 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
     }
 
     private fun total(box: DetectRect, rating: Float?, person: DetectRect?): Float {
-        var sum = rating ?: 0f
+        var sum = (rating ?: 0f) + SIZE_WEIGHT * ln(box.width * box.height)
         if (person != null) sum += PERSON_WEIGHT * PersonRules.score(box, person)
         return sum
     }
@@ -54,5 +55,8 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
         const val GOOD_ENOUGH = -0.35f
 
         private const val PERSON_WEIGHT = 2f
+
+        /** Between two boxes that look equally good, the bigger one keeps more of the sensor. */
+        private const val SIZE_WEIGHT = 0.4f
     }
 }
