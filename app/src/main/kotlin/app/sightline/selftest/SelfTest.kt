@@ -41,7 +41,9 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 
 /**
@@ -468,8 +470,14 @@ class SelfTest(
 
     /** The coach looks at a real camera picture and answers, with a box or with "nothing here". */
     private suspend fun checkCoachLook(): CheckOutcome {
-        val frame = awaitFirstFrame(TIMEOUT_ANALYSIS_FRAMES_MS)
-            ?: return CheckOutcome.skip("no camera picture arrived to look at")
+        val answer = CompletableDeferred<CheckOutcome>()
+        // A picture's colours can only be read while the camera is handing it over.
+        session.setAnalyzer { frame -> if (!answer.isCompleted) answer.complete(look(frame)) }
+        return withTimeoutOrNull(COACH_LOOK_WAIT_MS) { answer.await() }
+            ?: CheckOutcome.skip("no camera picture arrived to look at")
+    }
+
+    private fun look(frame: AnalysisFrame): CheckOutcome {
         val gray = GrayImage.fromLuma(frame.luma, frame.width, frame.height, frame.rotationDegrees)
             ?: return CheckOutcome.fail("the camera picture could not be read")
         if (frame.colour(CropModel.SIDE) == null) {
@@ -483,11 +491,16 @@ class SelfTest(
                 override val subject by lazy { people.find(this) }
                 override fun colour(size: Int) = frame.colour(size)
             }
-            val whole = DetectRect(0f, 0f, 1f, 1f)
+            val request = FindRequest(DetectRect(0f, 0f, 1f, 1f), null)
+            val finder = SceneFrameFinder(model)
+            val person = scene.subject
+            finder.find(scene, request)
             val started = SystemClock.elapsedRealtime()
-            val box = SceneFrameFinder(model).find(scene, FindRequest(whole, null))
+            val box = finder.find(scene, request)
             val took = SystemClock.elapsedRealtime() - started
-            return CheckOutcome.pass("looked in $took ms, person=${scene.subject != null}, box=${box ?: "nothing good here"}")
+            return CheckOutcome.pass("looked in $took ms, person=$person, box=${box ?: "nothing good here"}")
+        } catch (failure: RuntimeException) {
+            return CheckOutcome.fail("looking failed: " + failure.javaClass.name + ": " + failure.message)
         } finally {
             people.close()
             model.close()
@@ -903,6 +916,9 @@ class SelfTest(
 
         /** How long the first analysis frame is given, per the check's own contract. */
         const val ANALYSIS_FRAME_WAIT_MS = 5_000L
+
+    /** Opening both models for the first time takes seconds on a slow phone. */
+    const val COACH_LOOK_WAIT_MS = 20_000L
 
         /** Polling interval. Short enough to measure latency, long enough to be free. */
         const val POLL_INTERVAL_MS = 40L

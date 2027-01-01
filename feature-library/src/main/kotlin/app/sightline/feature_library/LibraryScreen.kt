@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -122,11 +123,15 @@ fun LibraryScreen(
 
 @Composable
 private fun Grid(shots: List<LibraryShot>, cache: ThumbnailCache<String, Bitmap>, onOpen: (LibraryShot) -> Unit) {
+    val scroll = rememberLazyGridState()
+    // The grid holds on to the photo it was showing, so a new one would appear above the screen's top.
+    LaunchedEffect(shots.firstOrNull()?.id) { if (scroll.firstVisibleItemIndex <= COLUMNS) scroll.scrollToItem(0) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val density = LocalDensity.current
         val cell = with(density) { cellWidthPxOf(maxWidth.roundToPx(), COLUMNS, 4.dp.roundToPx()) }
         LazyVerticalGrid(
             columns = GridCells.Fixed(COLUMNS),
+            state = scroll,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 48.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),

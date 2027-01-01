@@ -8,6 +8,7 @@ import android.view.MotionEvent
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.mutableIntStateOf
 import app.sightline.camera.photo.TakenPhoto
 import app.sightline.library.FileSystemGateway
 import app.sightline.library.ShotEntry
@@ -56,12 +57,13 @@ class LibraryLooksTest {
 
     private inner class Screen(store: ShotStore) {
         val said = mutableListOf<String>()
+        val recorded = mutableIntStateOf(0)
         private val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         private val view: View = controller.get().findViewById(android.R.id.content)
 
         init {
             controller.get().setContent {
-                LibraryScreen(store, Dispatchers.IO, 0, { said += "close" }, { said += "edit $it" }, { said += "send ${it.name}" })
+                LibraryScreen(store, Dispatchers.IO, recorded.intValue, { said += "close" }, { said += "edit $it" }, { said += "send ${it.name}" })
             }
             settle()
         }
@@ -111,6 +113,19 @@ class LibraryLooksTest {
         screen.tap(0.5f, 0.87f)
         assertEquals(7, store.index().entries.size)
         assertTrue(store.index().find("7") == null)
+    }
+
+    @Test
+    fun `a photo that arrives late comes first`() {
+        val store = store(3)
+        val screen = Screen(store)
+        val late = store.index().entries.first().copy(id = "late", capturedAt = 9_000_000_000L)
+        store.addShot(late)
+        screen.recorded.intValue++
+        screen.settle()
+        screen.tap(0.16f, 0.2f)
+        screen.tap(0.18f, 0.94f)
+        assertEquals(listOf("edit late"), screen.said)
     }
 
     @Test

@@ -5,6 +5,8 @@ import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import app.sightline.trace.Trace
+import app.sightline.trace.TraceReport
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -18,6 +20,13 @@ class WalkTest {
     private val originals get() = File(context.filesDir, "originals")
 
     private fun photos() = originals.list { _, name -> name.endsWith(".jpg") && ".thumb" !in name && ".photo" !in name }?.size ?: 0
+
+    /** What the app itself wrote down, for the CI log. */
+    @org.junit.After
+    fun keepEvents() {
+        File(context.filesDir, "walk").apply { mkdirs() }.resolve("events.txt")
+            .writeText(Trace.snapshot().joinToString("\n", transform = TraceReport::formatLine))
+    }
 
     @Test
     fun firstVisit() {

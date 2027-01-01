@@ -35,7 +35,8 @@ for part in walk originals selftest session; do
 done
 
 echo "== self-test"; cat "$OUT"/files/selftest/* 2>/dev/null | cut -c1-600 | head -200
-echo "== app log"; grep -E "AndroidRuntime|Sightline|FATAL|ANR in app.sightline" "$OUT/logcat.txt" | cut -c1-400 | tail -300
+echo "== events"; grep -v "analysis.frame" "$OUT/files/walk/events.txt" 2>/dev/null | cut -c1-300 | tail -250
+echo "== app log"; grep -E "AndroidRuntime|SightlineLib|SightlineSelf|FATAL|ANR in app.sightline" "$OUT/logcat.txt" | cut -c1-400 | tail -80
 echo "== frames"; head -40 "$OUT/gfxinfo.txt"
 
 if grep -q 'FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || [ "$(grep -c 'OK (' "$OUT/instrument.txt")" -ne 2 ]; then

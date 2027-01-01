@@ -22,7 +22,10 @@ fun interface CropRanker {
 class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
 
     override fun find(scene: SceneView, request: FindRequest): DetectRect? {
-        val person = scene.subject?.clamped()?.takeIf { it.width > 0.02f && it.height > 0.02f }
+        val person = scene.subject?.clamped()
+            ?.takeIf { it.width > 0.02f && it.height > 0.02f }
+            // Someone who fills the whole picture can't be framed inside it; the model alone decides.
+            ?.takeIf { it.width < FILLS || it.height < FILLS }
         val boxes = FrameCandidates.all(request, scene.gray.aspect)
         if (boxes.isEmpty()) return null
         val ratings = try {
@@ -54,6 +57,7 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
         /** Below this rating a scene without people gets "Try another spot" instead of a poor box. */
         const val GOOD_ENOUGH = -0.35f
 
+        private const val FILLS = 0.95f
         private const val PERSON_WEIGHT = 2f
 
         /** Between two boxes that look equally good, the bigger one keeps more of the sensor. */

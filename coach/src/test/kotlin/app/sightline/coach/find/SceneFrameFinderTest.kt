@@ -51,6 +51,14 @@ class SceneFrameFinderTest {
     }
 
     @Test
+    fun `a person seen everywhere doesn't overrule the model`() {
+        val ranker = CropRanker { _, boxes -> FloatArray(boxes.size) { -kotlin.math.abs(boxes[it].cx - 0.75f) } }
+        val request = FindRequest(visible, FrameShape.SQUARE)
+        val without = SceneFrameFinder(ranker).find(scene(null), request)
+        assertEquals(without, SceneFrameFinder(ranker).find(scene(DetectRect(0f, 0f, 1f, 1f)), request))
+    }
+
+    @Test
     fun `a poor scene gets no box`() {
         val poor = CropRanker { _, boxes -> FloatArray(boxes.size) { -2f } }
         assertNull(SceneFrameFinder(poor).find(scene(null), FindRequest(visible, null)))
