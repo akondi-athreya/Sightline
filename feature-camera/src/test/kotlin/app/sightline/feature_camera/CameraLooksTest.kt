@@ -83,7 +83,7 @@ class CameraLooksTest {
         screen("gotit") {
             val states = remember { mutableStateOf(LoopState(LoopPhase.LOCKED, middle, Cue.HOLD, 1)) }
             LaunchedEffect(Unit) {
-                delay(600)
+                delay(100)
                 states.value = LoopState(LoopPhase.RESTING, null, Cue.GOT_IT, 1)
             }
             Stage(states)
@@ -121,7 +121,11 @@ class CameraLooksTest {
         RuntimeEnvironment.setFontScale(text)
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         controller.get().setContent { Box(Modifier.fillMaxSize().background(Hand.Night)) { content() } }
-        repeat(40) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50)) }
+        repeat(40) {
+            // A coroutine's delay runs on the real clock, animations on Robolectric's.
+            Thread.sleep(5)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
+        }
         val view: View = controller.get().findViewById(android.R.id.content)
         val shot = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
         view.draw(Canvas(shot))

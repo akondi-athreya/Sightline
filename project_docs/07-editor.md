@@ -1,6 +1,6 @@
 # The editor
 
-Looks (presets) plus eleven-odd sliders under Light, Colour and Film. Hold the photo to see it as
+Looks (presets) plus sliders under Light, Colour and Film. Hold the photo to see it as
 taken; Undo goes back one drag.
 
 - `PhotoEngine` is plain arithmetic on rows of pixels. The preview and the saved photo run the same
