@@ -105,10 +105,10 @@ jobs:
         include:
           # The oldest Android we support, a small screen, little memory, two slow cores.
           # Emulator 37 crashes on Android 9's camera, so older phones run on an older emulator. In the
-          # virtual room Android 12's virtual camera hangs on every photo; it gets the plain one.
+          # virtual room the cameras of Android 12 and 13 hang on photos; they get the plain one.
           - { phone: basic, api: 28, profile: 'Nexus S', cores: 2, ram: 2048M, heap: 192M, camera: emulated, emulator: 11237101 }
           - { phone: mid, api: 31, profile: pixel_5, cores: 4, ram: 3072M, heap: 256M, camera: emulated, emulator: 12414864 }
-          - { phone: mid-13, api: 33, profile: pixel_6a, cores: 4, ram: 4096M, heap: 256M, camera: virtualscene, emulator: '' }
+          - { phone: mid-13, api: 33, profile: pixel_6a, cores: 4, ram: 4096M, heap: 256M, camera: emulated, emulator: 12414864 }
           - { phone: flagship, api: 36, profile: pixel_7_pro, cores: 4, ram: 4096M, heap: 512M, camera: virtualscene, emulator: '' }
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest

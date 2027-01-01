@@ -45,6 +45,13 @@ internal object Walk {
                 picture("failed")
                 throw AssertionError("waited ${ms / 1000} s for $what; on screen: ${words()}")
             }
+            // The virtual phone's own apps get stuck sometimes; their boxes cover ours. Never wave ours away.
+            val stuck = words().firstOrNull { it.contains("isn't responding") }
+            if (stuck != null && "Sightline" !in stuck) {
+                Log.w(TAG, stuck)
+                val wait = Rect().also { find("Wait")?.getBoundsInScreen(it) }
+                if (!wait.isEmpty) tap(wait.exactCenterX(), wait.exactCenterY())
+            }
             SystemClock.sleep(150)
         }
     }

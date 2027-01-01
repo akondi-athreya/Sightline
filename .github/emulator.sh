@@ -13,6 +13,10 @@ adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.
 # no "isn't responding" boxes about the system itself. A frozen Sightline is still looked for below.
 if [ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" -lt 34 ]; then adb shell wm size 720x1600; adb shell wm density 320; fi
 adb shell settings put global hide_error_dialogs 1
+# A phone that has just started is busy with itself.
+for i in $(seq 1 12); do
+  load=$(adb shell cat /proc/loadavg | cut -d. -f1); echo "load $load"; [ "${load:-0}" -lt 4 ] && break; sleep 10
+done
 adb logcat -G 16M
 adb logcat -c
 for test in WalkTest SidewaysTest SelfTestInstrumentedTest; do
