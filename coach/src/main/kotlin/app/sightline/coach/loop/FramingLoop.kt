@@ -48,6 +48,11 @@ class FramingLoop(
     private var lookAgainAt = 0L
     private var lookNow = false
 
+    /** A box of this scene the user has already seen, and the picture it was found in. */
+    private class Offered(val picture: ScenePicture, val box: DetectRect)
+    private val offered = ArrayDeque<Offered>()
+    private var foundIn: ScenePicture? = null
+
     private var rest = Rest.NEW
     private var restZoomAt: Long? = null
     private var finished: ScenePicture? = null
@@ -79,6 +84,8 @@ class FramingLoop(
         failedLooks = 0
         lookAgainAt = 0L
         lookNow = false
+        offered.clear()
+        foundIn = null
         finished = null
         centred = null
         restZoomAt = null
@@ -100,6 +107,7 @@ class FramingLoop(
         if (state.phase != LoopPhase.GUIDING && state.phase != LoopPhase.LOCKED) return emptyList()
         finished = if (state.phase == LoopPhase.LOCKED) centred else previous
         log("dismissed", null)
+        remember()
         enterRest(Rest.DISMISSED, Cue.NONE)
         return backToBaseZoom()
     }
@@ -145,6 +153,7 @@ class FramingLoop(
             return emptyList()
         }
         finished = centred
+        if (saved) remember()
         enterRest(if (saved) Rest.SHOT else Rest.FAILED, if (saved) Cue.GOT_IT else Cue.TRY_AGAIN)
         return emptyList()
     }
@@ -190,13 +199,14 @@ class FramingLoop(
         }
         finished = null
 
-        val box = finder.find(frame.scene, FindRequest(config.visible, config.shape, asked = lookNow))
+        val box = finder.find(frame.scene, FindRequest(config.visible, config.shape, asked = lookNow, avoid = alreadyOffered(frame.picture)))
         if (box != null && box.hasFiniteCoordinates() && box.width > 0f && box.height > 0f) {
             lookNow = false
             failedLooks = 0
             chosen = box
             boxId++
             captureTries = 0
+            foundIn = frame.picture
             tracker.begin(frame.picture, frame.zoom)
             lostSince = null
             inMiddleSince = null
@@ -218,6 +228,22 @@ class FramingLoop(
             enterRest(Rest.NOTHING, if (dark) Cue.TOO_DARK else Cue.TRY_ELSEWHERE)
         }
         return emptyList()
+    }
+
+    private fun remember() {
+        val picture = foundIn ?: return
+        val box = chosen ?: return
+        if (offered.size == MAX_OFFERED) offered.removeFirst()
+        offered.addLast(Offered(picture, box))
+    }
+
+    /** Where the boxes offered before are in [now]; asking again should bring a different one. */
+    private fun alreadyOffered(now: ScenePicture): List<DetectRect> {
+        val size = now.image
+        return offered.mapNotNull { old ->
+            val match = SceneMatcher.match(old.picture, now, reach = 0.6f)?.takeIf { it.isReliable } ?: return@mapNotNull null
+            match.shift.map(old.box, size.width, size.height)
+        }
     }
 
     /** How fast the picture moves, in picture widths per 1/30 s. */
@@ -470,6 +496,9 @@ class FramingLoop(
     companion object {
         /** Smallest side of a box, as a share of the picture. */
         const val MIN_SIDE = 0.2f
+
+        /** Boxes of one scene remembered, so that asking again brings another one. */
+        const val MAX_OFFERED = 6
 
         /** A box fills this much of the screen after the zoom; the height leaves room for the words. */
         const val FILL_WIDTH = 0.94f

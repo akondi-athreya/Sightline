@@ -140,6 +140,15 @@ class FramingLoopTest {
         hands.loop.look()
         hands.play(0.2f)
         assertEquals(2, hands.looks)
+        val shown = hands.avoided.single()
+        assertEquals("the box it just showed", right.cx, shown.cx, 0.03f)
+        assertEquals(right.cy, shown.cy, 0.03f)
+        hands.loop.dismiss()
+        hands.x += 260f
+        hands.play(3f)
+        assertEquals(3, hands.looks)
+        // Turned away: the old box is left behind, off to the side, and blocks nothing here.
+        assertTrue("${hands.avoided}", hands.avoided.all { it.right < 0.35f })
     }
 
     @Test

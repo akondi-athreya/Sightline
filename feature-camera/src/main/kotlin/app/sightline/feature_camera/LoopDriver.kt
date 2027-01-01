@@ -16,7 +16,6 @@ import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.detect.PersonFinder
 import app.sightline.coach.find.CropModel
 import app.sightline.coach.find.SceneFrameFinder
-import app.sightline.coach.find.SceneModel
 import app.sightline.coach.loop.Cue
 import app.sightline.coach.loop.FrameShape
 import app.sightline.coach.loop.FramingLoop
@@ -55,8 +54,7 @@ class LoopDriver(
     private val pacing = Pacing()
     private val people = PersonFinder(context)
     private val model = CropModel(context)
-    private val judge = SceneModel(context)
-    private val loop = FramingLoop(LoopConfig(), SceneFrameFinder(model, judge))
+    private val loop = FramingLoop(LoopConfig(), SceneFrameFinder(model))
 
     private val mutableState = MutableStateFlow(LoopState())
     val state: StateFlow<LoopState> = mutableState.asStateFlow()
@@ -121,7 +119,6 @@ class LoopDriver(
         synchronized(frameLock) {
             people.close()
             model.close()
-            judge.close()
         }
     }
 
@@ -250,7 +247,6 @@ class LoopDriver(
         val from = SystemClock.elapsedRealtime()
         people.find(scene)
         model.rate(scene, listOf(DetectRect.FULL))
-        judge.rate(scene)
         Trace.info(Trace.AREA_COACH, "models.ready", (SystemClock.elapsedRealtime() - from).toString() + " ms")
     }
 
@@ -292,11 +288,14 @@ class LoopDriver(
         var lookedAt = 0L
             private set
 
-        override val subject: DetectRect? by lazy {
+        private val seen by lazy {
             looked = true
             lookedAt = SystemClock.elapsedRealtime()
-            people.find(this)
+            people.look(this)
         }
+        override val subject: DetectRect? get() = seen?.people
+        override val thing: DetectRect? get() = seen?.thing
+        override val subjects: List<DetectRect> get() = seen?.subjects.orEmpty()
 
         override fun colour(size: Int): IntArray? = colours.getOrPut(size) { frame.colour(size)?.let { turnedSquare(it, size, turns) } }
     }

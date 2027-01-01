@@ -20,6 +20,12 @@ interface SceneView {
     /** A person in the picture, if one was seen. */
     val subject: DetectRect?
 
+    /** The main thing in the picture that isn't a person, if one was seen. */
+    val thing: DetectRect? get() = null
+
+    /** Things people photograph for themselves: a bottle, a cat, a flower vase. */
+    val subjects: List<DetectRect> get() = emptyList()
+
     /** The whole picture in colour, squeezed to [size] x [size], packed 0xRRGGBB; null without colour. */
     fun colour(size: Int): IntArray? = null
 
@@ -34,8 +40,10 @@ interface SceneView {
  * @property visible the part of the picture that is on screen.
  * @property shape the shape the user asked for, or null to let the finder choose.
  * @property asked the user tapped for a photo here, so a plain scene still gets its best box.
+ * @property avoid boxes of this same scene the user already turned down; the answer is a clearly
+ *   different one, unless nothing else is left.
  */
-data class FindRequest(val visible: DetectRect, val shape: FrameShape?, val asked: Boolean = false)
+data class FindRequest(val visible: DetectRect, val shape: FrameShape?, val asked: Boolean = false, val avoid: List<DetectRect> = emptyList())
 
 /**
  * Chooses the part of a scene that makes the best photo, or null when nothing is good enough.

@@ -51,6 +51,11 @@ been cut in the wrong place. With that fixed, and each box compared with the who
 training reached SRCC 0.745 on the 200 test photos; its first choice averages 3.99 of 5 against 3.70
 for the biggest rated crop.
 
+## One model for framing and worth (2027-01-01)
+
+Ranking crops inside one photo says nothing about whether the scene deserves a photo. The new model
+answers both, see [04-aesthetic-finder.md](04-aesthetic-finder.md) for the numbers.
+
 ## Where it stands
 
-That model ships in the app. See [04-aesthetic-finder.md](04-aesthetic-finder.md).
+`frame_picker.tflite` ships in the app; it replaced `crop_ranker.tflite` and `scene_rater.tflite`.

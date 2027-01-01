@@ -20,6 +20,9 @@ class SceneFrameFinderTest {
         override val subject = person
     }
 
+    private fun rated(worth: Float = 3f, framing: (DetectRect) -> Float) =
+        CropRanker { _, boxes -> Ratings(FloatArray(boxes.size) { framing(boxes[it]) }, FloatArray(boxes.size) { worth }) }
+
     @Test
     fun `every box is a real photo shape inside the picture`() {
         for (shape in FrameShape.entries) {
@@ -63,26 +66,74 @@ class SceneFrameFinderTest {
     @Test
     fun `the model picks in a scene without people`() {
         val wanted = DetectRect(0.5f, 0.5f, 1f, 1f)
-        val ranker = CropRanker { _, boxes -> FloatArray(boxes.size) { -kotlin.math.abs(boxes[it].cx - wanted.cx) } }
+        val ranker = rated { -kotlin.math.abs(it.cx - wanted.cx) }
         val box = SceneFrameFinder(ranker).find(scene(null), FindRequest(visible, FrameShape.SQUARE))!!
         assertTrue("$box", box.cx > 0.6f)
     }
 
     @Test
     fun `a dull scene gets no box, unless someone is in it or the user asks`() {
-        val ranker = CropRanker { _, boxes -> FloatArray(boxes.size) { 1f } }
-        fun find(rating: Float?, person: DetectRect?, asked: Boolean) =
-            SceneFrameFinder(ranker) { rating }.find(scene(person), FindRequest(visible, null, asked))
-        assertNull(find(4.03f, null, false))
-        assertNotNull(find(4.03f, null, true))
-        assertNotNull(find(4.03f, DetectRect(0.4f, 0.3f, 0.6f, 0.75f), false))
-        assertNotNull(find(4.5f, null, false))
-        assertNotNull("without the judge every scene counts", find(null, null, false))
+        fun find(worth: Float, person: DetectRect?, asked: Boolean) =
+            SceneFrameFinder(rated(worth) { 1f }).find(scene(person), FindRequest(visible, null, asked))
+        val someone = DetectRect(0.4f, 0.3f, 0.6f, 0.75f)
+        val dull = SceneFrameFinder.WORTH_A_PHOTO - 0.05f
+        assertNull(find(dull, null, false))
+        assertNotNull(find(dull, null, true))
+        assertNotNull(find(dull, someone, false))
+        assertNull("a wall the person model mistook for someone", find(SceneFrameFinder.WORTH_WITH_A_PERSON - 0.05f, someone, false))
+        assertNotNull(find(SceneFrameFinder.WORTH_A_PHOTO + 0.05f, null, false))
+    }
+
+    @Test
+    fun `asking again brings another box until there is nothing else`() {
+        val finder = SceneFrameFinder(rated { -kotlin.math.abs(it.cx - 0.5f) })
+        val seen = ArrayList<DetectRect>()
+        repeat(3) {
+            val box = finder.find(scene(null), FindRequest(visible, null, asked = true, avoid = seen))!!
+            for (old in seen) {
+                val w = minOf(old.right, box.right) - maxOf(old.left, box.left)
+                val h = minOf(old.bottom, box.bottom) - maxOf(old.top, box.top)
+                val shared = maxOf(0f, w) * maxOf(0f, h)
+                assertTrue("$old $box", shared / (old.width * old.height + box.width * box.height - shared) < 0.56f)
+            }
+            seen += box
+        }
+        val everything = FrameCandidates.all(FindRequest(visible, null), 0.75f)
+        assertNotNull(finder.find(scene(null), FindRequest(visible, null, asked = true, avoid = everything)))
+    }
+
+    @Test
+    fun `the main thing stays whole when the model doesn't mind`() {
+        val cup = DetectRect(0.62f, 0.55f, 0.8f, 0.75f)
+        val withCup = object : SceneView {
+            override val gray = scene(null).gray
+            override val subject: DetectRect? = null
+            override val thing = cup
+        }
+        val box = SceneFrameFinder(rated { 0f }).find(withCup, FindRequest(visible, null))!!
+        assertTrue("$box", box.left <= cup.left && box.right >= cup.right && box.top <= cup.top && box.bottom >= cup.bottom)
+    }
+
+    @Test
+    fun `a clear subject may be a little plain, a bare wall may not`() {
+        fun find(worth: Float, things: List<DetectRect>) = SceneFrameFinder(rated(worth) { 0f }).find(
+            object : SceneView {
+                override val gray = scene(null).gray
+                override val subject: DetectRect? = null
+                override val subjects = things
+            },
+            FindRequest(visible, null),
+        )
+        val bottle = listOf(DetectRect(0.35f, 0.3f, 0.65f, 0.75f))
+        assertNotNull(find(-0.5f, bottle))
+        assertNull(find(-0.5f, emptyList()))
+        assertNull("lost in the picture", find(-0.5f, listOf(DetectRect(0.45f, 0.45f, 0.5f, 0.5f))))
+        assertNull("nothing but a wall with a smudge", find(-1.5f, bottle))
     }
 
     @Test
     fun `a person seen everywhere doesn't overrule the model`() {
-        val ranker = CropRanker { _, boxes -> FloatArray(boxes.size) { -kotlin.math.abs(boxes[it].cx - 0.75f) } }
+        val ranker = rated { -kotlin.math.abs(it.cx - 0.75f) }
         val request = FindRequest(visible, FrameShape.SQUARE)
         val without = SceneFrameFinder(ranker).find(scene(null), request)
         assertEquals(without, SceneFrameFinder(ranker).find(scene(DetectRect(0f, 0f, 1f, 1f)), request))
@@ -90,7 +141,7 @@ class SceneFrameFinderTest {
 
     @Test
     fun `a poor scene gets no box`() {
-        val poor = CropRanker { _, boxes -> FloatArray(boxes.size) { -2f } }
+        val poor = rated(-3f) { 1f }
         assertNull(SceneFrameFinder(poor).find(scene(null), FindRequest(visible, null)))
         assertNull("nothing to go on", SceneFrameFinder().find(scene(null), FindRequest(visible, null)))
     }
