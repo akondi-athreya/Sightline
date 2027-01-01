@@ -18,18 +18,18 @@ two rankings over all candidates.
 
 ## Step 2 — the training run
 
-`mac_aesthetic_ranker.ipynb` is the one to run on a laptop: the backbone is frozen and its
-features are computed once, so the slow part happens a single time and the head trains in
-seconds. It uses the `mps` backend on Apple Silicon and the CPU anywhere else.
-`colab_aesthetic_ranker.ipynb` trains the backbone end to end and needs a GPU.
+`colab_aesthetic_ranker.ipynb` is the one to run. It looks at the whole photo once and scores
+every box in it, so it is quick even without a big GPU. `mac_aesthetic_ranker.ipynb` is the older
+frozen-backbone version: its box order is fixed, but it has not been re-run.
 
-Both download GAICD themselves: 1,236 images, 111,240 annotated crops, mean opinion
-scores 1-5, with 4,387 rows carrying a -2.00 sentinel that must be filtered out.
+Both download GAICD themselves: 1,236 images, 111,240 annotated crops, mean opinion scores 1-5,
+with 4,387 rows carrying a -2.00 sentinel that must be filtered out. Boxes are stored as
+`y1 x1 y2 x2`, **not** `x1 y1 x2 y2`.
 
 Order of work:
-1. Open colab.research.google.com, New notebook, Runtime -> T4 GPU.
-2. Paste the notebook, press Run.
-3. Download `aesthetic_ranker.tflite` and send it back.
+1. Open the notebook in Colab, Runtime -> T4 GPU.
+2. Set `QUICK = True` in cell 5 and run everything: this checks each cell, export included.
+3. Set `QUICK = False`, run again, and use `crop_ranker.tflite` only if cell 6 prints PASS.
 
 ## Why a ranker and not a beauty score
 
