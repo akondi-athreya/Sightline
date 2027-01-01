@@ -104,8 +104,9 @@ internal fun BottomRow(
             ) {
                 if (lastPhoto != null) {
                     Image(lastPhoto.asImageBitmap(), null, Modifier.fillMaxSize().turnedFor(turns), contentScale = ContentScale.Crop)
+                } else {
+                    Canvas(Modifier.fillMaxSize()) { noPhotoYet() }
                 }
-                Canvas(Modifier.fillMaxSize()) { photoEdge(empty = lastPhoto == null) }
             }
             Shutter(onShutter, enabled, Modifier.align(Alignment.Center))
             if (onFlip != null) {
@@ -203,11 +204,11 @@ private fun ZoomButton(zoom: String, touch: ZoomTouch, modifier: Modifier, lying
     }
 }
 
-/** A thin line around the last photo, so that a dark one is still seen; fainter while there is none. */
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.photoEdge(empty: Boolean) {
+/** An empty place for the last photo. The photo itself has no edge: it should be seen bare. */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.noPhotoYet() {
     val line = 2.dp.toPx()
     drawRoundRect(
-        Hand.White.copy(alpha = if (empty) 0.6f else 0.9f),
+        Hand.White.copy(alpha = 0.6f),
         topLeft = Offset(line / 2, line / 2),
         size = Size(size.width - line, size.height - line),
         cornerRadius = CornerRadius(PHOTO_ROUND.toPx() - line / 2),
