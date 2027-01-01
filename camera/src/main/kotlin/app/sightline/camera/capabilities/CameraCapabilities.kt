@@ -1,30 +1,8 @@
 package app.sightline.camera.capabilities
 
-import app.sightline.camera.aspect.ShotAspect
 import app.sightline.camera.probe.LensCapabilities
 import java.util.Locale
 import java.util.logging.Logger
-
-/**
- * Aspect ratios the UI is allowed to offer for one lens.
- *
- * Declared here, instead of reusing androidx.camera.core.AspectRatio, so that the gating logic in
- * this file stays free of Android types and can be exercised by plain JVM unit tests. A binding
- * layer can map these values onto CameraX constants without this file knowing about them.
- *
- * Orientation: these are *sensor* ratios, landscape, width:height. The product-facing shot shapes
- * are portrait and live in [ShotAspect]; [AspectMapping] is the only supported translation between
- * the two, because they are not one-to-one (a 4:3 sensor yields both 3:4 and 4:5 shots).
- */
-enum class CaptureAspectRatio(val widthUnits: Int, val heightUnits: Int) {
-    RATIO_4_3(4, 3),
-    RATIO_16_9(16, 9),
-    RATIO_1_1(1, 1);
-
-    /** Long edge divided by short edge, used to test whether a crop fits the sensor. */
-    val ratio: Float
-        get() = widthUnits.toFloat() / heightUnits.toFloat()
-}
 
 /**
  * The camera2 hardware level, as a closed set.
@@ -234,53 +212,6 @@ data class CameraCapabilities(
         get() = canSetIso || canSetShutter || canSetManualFocus
 
     /**
-     * Aspect ratios that can be produced from this sensor without upscaling.
-     *
-     * The sensor's longest edge is fixed, so every ratio narrower than the sensor is reachable by
-     * cropping; anything wider would need invented pixels. A ratio is also dropped when the crop
-     * would fall below [MIN_SUPPORTED_EDGE_PX], because a thumbnail-sized "16:9 mode" is worse
-     * than not offering it. Returns an empty list when the sensor geometry is unknown.
-     *
-     * This list is in *sensor* orientation. The product-facing portrait shapes are
-     * [availableShotAspects].
-     */
-    val aspectRatios: List<CaptureAspectRatio>
-        get() {
-            val longEdge = maxOf(sensorJpegWidth, sensorJpegHeight)
-            val shortEdge = minOf(sensorJpegWidth, sensorJpegHeight)
-            if (longEdge <= 0 || shortEdge <= 0) return emptyList()
-
-            val sensorRatio = longEdge.toFloat() / shortEdge.toFloat()
-            val supported = mutableListOf<CaptureAspectRatio>()
-
-            // 4:3 needs a sensor at least 4:3 wide; a square or portrait-only sensor cannot give it.
-            if (sensorRatio >= MIN_SENSOR_RATIO_FOR_4_3) {
-                supported.add(CaptureAspectRatio.RATIO_4_3)
-            }
-            // 16:9 is a vertical crop of the full width, so its height is 9/16 of the long edge.
-            // The product is formed in Long: a 3e8-pixel-wide sensor overflows an Int here, which
-            // silently dropped 16:9 for that sensor even though the crop is 1.7e8 px tall.
-            if (longEdge.toLong() * 9L / 16L >= MIN_SUPPORTED_EDGE_PX) {
-                supported.add(CaptureAspectRatio.RATIO_16_9)
-            }
-            // 1:1 is a centre crop whose side is the sensor's short edge.
-            if (shortEdge >= MIN_SUPPORTED_EDGE_PX) {
-                supported.add(CaptureAspectRatio.RATIO_1_1)
-            }
-            return supported
-        }
-
-    /**
-     * Every portrait shot shape this lens can actually deliver, in [ShotAspect] terms.
-     *
-     * This is the list a ratio picker must render. It exists because [aspectRatios] is expressed in
-     * sensor orientation and cannot name 4:5 or 9:16 at all, so a UI gated on [aspectRatios] alone
-     * could never offer two of the four shapes the product defines. See [AspectMapping].
-     */
-    val availableShotAspects: List<ShotAspect>
-        get() = aspectRatios.flatMap { ratio -> AspectMapping.shotAspectsFor(ratio) }
-
-    /**
      * Returns a copy carrying the exposure-compensation support the session read from CameraX's
      * `ExposureState`, so [canSetEv] reflects the binding rather than an assumption.
      *
@@ -290,11 +221,6 @@ data class CameraCapabilities(
     fun withExposureCompensation(steps: IntRange?): CameraCapabilities = copy(exposureCompensationSteps = steps)
 
     companion object {
-        /** Smallest crop edge we are willing to call a supported mode. */
-        const val MIN_SUPPORTED_EDGE_PX: Int = 480
-
-        private const val MIN_SENSOR_RATIO_FOR_4_3: Float = 1.30f
-
         /**
          * A range is only offered when its span is at least `max / MIN_SPAN_DIVISOR`, i.e. 5% of
          * the top of the range. A one-position slider (`800..800`) is rejected by the `max > min`
@@ -482,35 +408,3 @@ private const val NO_HEADROOM_ZOOM: Float = 1.0f
 
 /** Tag for the one warning this file can raise; kept as a constant so logcat filtering works. */
 private val SAFE_ZOOM_LOG: Logger = Logger.getLogger("app.sightline.camera.capabilities.SafeZoom")
-
-/**
- * The one supported translation between the sensor ratios a lens can produce
- * ([CaptureAspectRatio], landscape) and the portrait shot shapes the product offers ([ShotAspect]).
- *
- * Why this exists: the two enums cannot express each other. A 4:3 sensor gives both a 3:4 and a 4:5
- * crop, a 16:9 sensor gives a 9:16 crop, and 1:1 gives 1:1 - so the forward direction is
- * one-to-many and the reverse direction is many-to-one. Without this mapping a ratio picker gated
- * on [CameraCapabilities.aspectRatios] could never offer 4:5 or 9:16, two of the four shapes the
- * product defines.
- *
- * Round-tripping is stable in the sense the geometry needs: for every shot aspect `a`,
- * `captureRatioFor(a)` is a sensor ratio whose crop contains `a`'s crop (same long edge, so
- * `CropGeometry.centerCrop` cuts exactly the requested shape out of it).
- */
-object AspectMapping {
-
-    /** Portrait shot shapes obtainable from a sensor [ratio], in display order. */
-    fun shotAspectsFor(ratio: CaptureAspectRatio): List<ShotAspect> = when (ratio) {
-        CaptureAspectRatio.RATIO_4_3 -> listOf(ShotAspect.RATIO_3_4, ShotAspect.RATIO_4_5)
-        CaptureAspectRatio.RATIO_16_9 -> listOf(ShotAspect.RATIO_9_16)
-        CaptureAspectRatio.RATIO_1_1 -> listOf(ShotAspect.RATIO_1_1)
-    }
-
-    /** The sensor ratio a shot [aspect] is cropped out of. Total, and the inverse of [shotAspectsFor]. */
-    fun captureRatioFor(aspect: ShotAspect): CaptureAspectRatio = when (aspect) {
-        ShotAspect.RATIO_3_4 -> CaptureAspectRatio.RATIO_4_3
-        ShotAspect.RATIO_4_5 -> CaptureAspectRatio.RATIO_4_3
-        ShotAspect.RATIO_1_1 -> CaptureAspectRatio.RATIO_1_1
-        ShotAspect.RATIO_9_16 -> CaptureAspectRatio.RATIO_16_9
-    }
-}

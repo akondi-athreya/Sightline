@@ -30,7 +30,7 @@ import org.junit.runner.RunWith
  *
  * ## Why this test exists
  *
- * `SelfTestRunner` already runs fourteen checks against the real camera, the real detector, the real
+ * `SelfTestRunner` already runs its checks against the real camera, the real detector, the real
  * projection and a real capture, and writes a report the developer reads. Until now the only way to
  * run it was for the person holding the phone to tap a chip, or for a human to type an `adb` line -
  * so in practice it ran when someone remembered. This test runs the same suite, through the same
@@ -48,8 +48,8 @@ import org.junit.runner.RunWith
  *     difference between "the phone was pointed at a wall" and "this check has a null pointer in
  *     it", and only the second one is a defect in the app.
  *  3. **Verdicts, where an emulator can give one.** `camera_bind` must PASS: if the AVD's emulated
- *     camera does not bind, the whole job is theatre and should be red, and `detector_model` and
- *     `geometry_projection` join it because neither touches the sensor. Every other check depends
+ *     camera does not bind, the whole job is theatre and should be red, and `person_model` and
+ *     `crop_model` join it because neither touches the sensor. Every other check depends
  *     on what the emulated sensor can *do*, so its verdict is reported in the artifact and is not
  *     asserted here. The list is written out below with a reason per check, because an allowance
  *     nobody can audit becomes an allowance that hides everything.
@@ -91,7 +91,7 @@ class SelfTestInstrumentedTest {
      * The suite is not made vacuous by that: the structural tests below still require a row per
      * check, `noCheckThrew` still requires every reason to be a verdict rather than a stack trace,
      * `theChecksThatMustNotFailOnAnEmulatorReachAVerdict` still requires the bind, the model and the
-     * projection to pass, and the capture path is exercised end to end by [CaptureFlowTest] on a
+     * projection to pass, and the capture path is exercised end to end by [WalkTest] on a
      * real device, where it is a gate.
      */
     private val environmentDependentOnAnEmulator: Set<String> = setOf(
@@ -99,17 +99,11 @@ class SelfTestInstrumentedTest {
         // emulator decides; a slow software renderer is an environment fact, not an app defect.
         SelfTestIds.ANALYSIS_FRAMES,
         SelfTestIds.ANALYSIS_FRAME_SHAPE,
-        // TFLite inference on the emulator's x86_64 build of the MediaPipe library. The library is
-        // packaged (see `detector_model`, which is fatal) but whether the host renders a frame the
-        // segmenter finds a subject in is not something this job can promise.
-        SelfTestIds.DETECTOR_RUNS,
-        SelfTestIds.DETECTOR_FINDS_SUBJECT,
-        // The coach is driven from analysis frames, so both inherit the two entries above.
-        SelfTestIds.COACH_SCAN,
-        SelfTestIds.COACH_ALIGNS,
+        // Needs a camera picture, so it inherits the two entries above.
+        SelfTestIds.COACH_LOOK,
         // Whether the emulated sensor exposes a zoom range at all is a property of that sensor.
         SelfTestIds.ZOOM_RANGE,
-        // The JPEG write itself, which [CaptureFlowTest] requires on hardware. Here it may SKIP
+        // The JPEG write itself, which [WalkTest] requires on hardware. Here it may SKIP
         // when an earlier camera check did not reach a verdict, or FAIL on a renderer that never
         // delivers a frame.
         SelfTestIds.CAPTURE_WRITES,
@@ -128,13 +122,13 @@ class SelfTestInstrumentedTest {
      *
      * `camera_bind` is a camera check, and it is fatal on purpose: if the AVD's emulated camera
      * cannot be bound, every other camera row in the report is describing a camera that was never
-     * opened, and the honest outcome is a red job that says so. `detector_model` reads the bundled
-     * model asset (a packaging failure, not a sensor one) and `geometry_projection` is pure maths.
+     * opened, and the honest outcome is a red job that says so. `person_model` and `crop_model` run the bundled
+     * models on a made-up picture, which needs no sensor.
      */
     private val mustNotFail: Set<String> = setOf(
         SelfTestIds.CAMERA_BIND,
-        SelfTestIds.DETECTOR_MODEL,
-        SelfTestIds.GEOMETRY_PROJECTION,
+        SelfTestIds.PERSON_MODEL,
+        SelfTestIds.CROP_MODEL,
     )
 
     /**
@@ -245,16 +239,12 @@ class SelfTestInstrumentedTest {
      * The suite's own contract: the two checks it declares informational still are.
      *
      * WHY this is worth asserting: the allowances above are only honest while the suite agrees with
-     * them. If a future change makes `detector_finds_subject` fatal, this test fails and someone
+     * them. If a future change makes `gl_surface` fatal, this test fails and someone
      * has to decide deliberately whether an emulator pointed at a rendered scene should fail a
      * build - rather than discovering it as a flaky job.
      */
     @Test
     fun theSuitesOwnInformationalChecksAreStillInformational() {
-        assertTrue(
-            "'detector_finds_subject' is no longer marked informational in the report",
-            check(SelfTestIds.DETECTOR_FINDS_SUBJECT).informational,
-        )
         assertTrue(
             "'gl_surface' is no longer marked informational in the report",
             check(SelfTestIds.GL_SURFACE).informational,

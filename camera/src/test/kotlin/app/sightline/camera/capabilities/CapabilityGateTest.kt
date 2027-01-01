@@ -1,6 +1,5 @@
 package app.sightline.camera.capabilities
 
-import app.sightline.camera.aspect.ShotAspect
 import app.sightline.camera.probe.LensCapabilities
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -214,70 +213,6 @@ class CapabilityGateTest {
         assertTrue(base.withExposureCompensation(-2..2).canSetEv)
         assertFalse("a single-step range is not a slider", base.withExposureCompensation(3..3).canSetEv)
         assertFalse("no exposure state means no EV", base.withExposureCompensation(null).canSetEv)
-    }
-
-    // ---------------------------------------------------------------- finding 14: aspect mapping
-
-    @Test
-    fun everyShotAspectMapsToTheSensorRatioItIsCutFrom() {
-        assertEquals(CaptureAspectRatio.RATIO_4_3, AspectMapping.captureRatioFor(ShotAspect.RATIO_3_4))
-        assertEquals(CaptureAspectRatio.RATIO_4_3, AspectMapping.captureRatioFor(ShotAspect.RATIO_4_5))
-        assertEquals(CaptureAspectRatio.RATIO_1_1, AspectMapping.captureRatioFor(ShotAspect.RATIO_1_1))
-        assertEquals(CaptureAspectRatio.RATIO_16_9, AspectMapping.captureRatioFor(ShotAspect.RATIO_9_16))
-    }
-
-    @Test
-    fun everySensorRatioOffersTheShotAspectsItCanProduce() {
-        assertEquals(
-            listOf(ShotAspect.RATIO_3_4, ShotAspect.RATIO_4_5),
-            AspectMapping.shotAspectsFor(CaptureAspectRatio.RATIO_4_3),
-        )
-        assertEquals(listOf(ShotAspect.RATIO_9_16), AspectMapping.shotAspectsFor(CaptureAspectRatio.RATIO_16_9))
-        assertEquals(listOf(ShotAspect.RATIO_1_1), AspectMapping.shotAspectsFor(CaptureAspectRatio.RATIO_1_1))
-    }
-
-    @Test
-    fun theMappingIsRoundTripConsistent() {
-        for (aspect in ShotAspect.values()) {
-            val ratio = AspectMapping.captureRatioFor(aspect)
-            assertTrue(
-                "$aspect must be offered by the sensor ratio it is cut from",
-                AspectMapping.shotAspectsFor(ratio).contains(aspect),
-            )
-        }
-    }
-
-    @Test
-    fun aFourByThreeSensorOffersAllFourProductShapes() {
-        // QA finding 14: 4:5 and 9:16 could never be offered before.
-        val offered = caps("FULL").availableShotAspects
-        assertEquals(
-            listOf(ShotAspect.RATIO_3_4, ShotAspect.RATIO_4_5, ShotAspect.RATIO_9_16, ShotAspect.RATIO_1_1),
-            offered,
-        )
-    }
-
-    @Test
-    fun aSensorTooSmallForAModeDoesNotOfferIt() {
-        // 640x480 cannot give a 480-px-tall 16:9 crop (360 px), so 9:16 is absent.
-        val offered = CameraCapabilities.from(lens("FULL", maxJpegWidth = 640, maxJpegHeight = 480)).availableShotAspects
-        assertFalse(offered.contains(ShotAspect.RATIO_9_16))
-        assertTrue(offered.contains(ShotAspect.RATIO_3_4))
-    }
-
-    // ---------------------------------------------------------------- finding 21: overflow
-
-    @Test
-    fun sixteenByNineSurvivesAHugeSensorWithoutIntOverflow() {
-        // QA finding 21: longEdge * 9 / 16 overflowed Int and silently dropped 16:9.
-        val value = CameraCapabilities.from(lens("FULL", maxJpegWidth = 300_000_000, maxJpegHeight = 2_000))
-        assertTrue(value.aspectRatios.contains(CaptureAspectRatio.RATIO_16_9))
-    }
-
-    @Test
-    fun unknownSensorGeometryOffersNothing() {
-        assertTrue(CameraCapabilities.from(lens("FULL", maxJpegWidth = 0, maxJpegHeight = 0)).aspectRatios.isEmpty())
-        assertTrue(CameraCapabilities.from(lens("FULL", maxJpegWidth = 0, maxJpegHeight = 0)).availableShotAspects.isEmpty())
     }
 
     // ---------------------------------------------------------------- zoom, unchanged behaviour

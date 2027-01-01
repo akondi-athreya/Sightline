@@ -251,11 +251,7 @@ class ShotStore(
         val evicted = updated.evicted
         if (evicted.isNotEmpty()) {
             for (row in evicted) {
-                deleteOwnedFile(row.originalPath)
-                val thumbnail = row.thumbnailPath
-                if (thumbnail != null) {
-                    deleteOwnedFile(thumbnail)
-                }
+                row.ownedPaths.forEach { deleteOwnedFile(it) }
             }
             loaded = updated.clearedEvictions()
         }
@@ -292,11 +288,7 @@ class ShotStore(
 
         commit(current.remove(id))
 
-        deleteOwnedFile(entry.originalPath)
-        val thumbnail = entry.thumbnailPath
-        if (thumbnail != null) {
-            deleteOwnedFile(thumbnail)
-        }
+        entry.ownedPaths.forEach { deleteOwnedFile(it) }
         return true
     }
 
@@ -447,11 +439,7 @@ class ShotStore(
     private fun referencedFileNames(index: ShotIndex): Set<String> {
         val names = LinkedHashSet<String>(index.size * 2)
         for (row in index.entries) {
-            names.add(nameOf(row.originalPath))
-            val thumbnail = row.thumbnailPath
-            if (thumbnail != null) {
-                names.add(nameOf(thumbnail))
-            }
+            row.ownedPaths.forEach { names.add(nameOf(it)) }
         }
         return names
     }

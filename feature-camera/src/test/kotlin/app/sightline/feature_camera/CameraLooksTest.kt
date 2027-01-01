@@ -1,0 +1,150 @@
+package app.sightline.feature_camera
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.os.Looper
+import android.view.View
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import app.sightline.coach.detect.DetectRect
+import app.sightline.coach.loop.Cue
+import app.sightline.coach.loop.LoopPhase
+import app.sightline.coach.loop.LoopState
+import app.sightline.core_ui.hand.Hand
+import kotlinx.coroutines.delay
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.time.Duration
+import kotlin.math.abs
+
+/**
+ * Draws the camera screen with real pixels and looks at them. Every picture is also written to
+ * `build/looks`, so a person can look too. Set LOOKS_PHOTO to a jpg to see it over a real photo.
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35])
+class CameraLooksTest {
+
+    private val guiding = DetectRect(0.3f, 0.25f, 0.82f, 0.66f)
+
+    @Test
+    fun `outside the box is grey and inside keeps its colour`() {
+        val shot = draw("guiding", LoopState(LoopPhase.GUIDING, guiding, Cue.RIGHT, 1))
+        val area = (shot.height * PREVIEW_HEIGHT).toInt()
+        val outside = shot.getPixel((shot.width * 0.08f).toInt(), (area * 0.45f).toInt())
+        val inside = shot.getPixel((shot.width * 0.56f).toInt(), (area * 0.45f).toInt())
+        assertTrue("outside is coloured: " + Integer.toHexString(outside), colour(outside) < 12)
+        assertTrue("inside lost its colour: " + Integer.toHexString(inside), colour(inside) > 40)
+    }
+
+    @Test
+    fun `nothing is grey while searching`() {
+        val shot = draw("searching", LoopState())
+        assertTrue(colour(shot.getPixel((shot.width * 0.08f).toInt(), (shot.height * 0.4f).toInt())) > 40)
+    }
+
+    @Test
+    fun `every word fits on every screen`() {
+        for ((name, qualifiers) in SCREENS) {
+            for (cue in listOf(Cue.RIGHT, Cue.TRY_ELSEWHERE)) {
+                draw("$name-$cue", LoopState(LoopPhase.GUIDING, guiding, cue, 1), qualifiers)
+            }
+        }
+    }
+
+    @Test
+    fun `the rest of the looks`() {
+        val middle = DetectRect(0.24f, 0.3f, 0.76f, 0.7f)
+        draw("hold", LoopState(LoopPhase.LOCKED, middle, Cue.HOLD, 1))
+        screen("gotit") {
+            val states = remember { mutableStateOf(LoopState(LoopPhase.LOCKED, middle, Cue.HOLD, 1)) }
+            LaunchedEffect(Unit) {
+                delay(600)
+                states.value = LoopState(LoopPhase.RESTING, null, Cue.GOT_IT, 1)
+            }
+            Stage(states)
+        }
+        screen("intro") { Intro({}) }
+        screen("intro-bigtext", "w360dp-h640dp-xhdpi", 2f) { Intro({}) }
+        screen("more") {
+            Stage(LoopState())
+            MorePanel(
+                listOf(MoreItem("Flash", "Off") {}, MoreItem("Use the selfie camera") {}, MoreItem("Shape", "Auto") {}, MoreItem("Grid", "Off") {}),
+                {},
+            )
+        }
+    }
+
+    private fun draw(name: String, state: LoopState, qualifiers: String = PHONE) = screen(name, qualifiers) { Stage(state) }
+
+    @Composable
+    private fun Stage(state: LoopState) = Stage(remember { mutableStateOf(state) })
+
+    @Composable
+    private fun Stage(loop: State<LoopState>) {
+        val photo = remember { picture() }
+        val state = loop.value
+        CameraLayout(state.cue, null, "1x", true, {}, {}, {}, {}) {
+            Box(Modifier.fillMaxWidth().fillMaxHeight(PREVIEW_HEIGHT)) {
+                Image(photo.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                Spotlight(loop, { loop.value.box }, false, Modifier.fillMaxSize())
+            }
+        }
+    }
+
+    private fun screen(name: String, qualifiers: String = PHONE, text: Float = 1f, content: @Composable () -> Unit): Bitmap {
+        RuntimeEnvironment.setQualifiers(qualifiers)
+        RuntimeEnvironment.setFontScale(text)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controller.get().setContent { Box(Modifier.fillMaxSize().background(Hand.Night)) { content() } }
+        repeat(40) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50)) }
+        val view: View = controller.get().findViewById(android.R.id.content)
+        val shot = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(shot))
+        File("build/looks").apply { mkdirs() }.resolve("$name.png").outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        controller.destroy()
+        return shot
+    }
+
+    /** How far a pixel is from grey. */
+    private fun colour(pixel: Int): Int {
+        val (r, g, b) = Triple(pixel shr 16 and 255, pixel shr 8 and 255, pixel and 255)
+        return maxOf(r, g, b) - minOf(r, g, b)
+    }
+
+    private fun picture(): Bitmap = System.getenv("LOOKS_PHOTO")?.let(BitmapFactory::decodeFile)
+        ?: Bitmap.createBitmap(300, 400, Bitmap.Config.ARGB_8888).apply {
+            for (y in 0 until 400) for (x in 0 until 300) {
+                setPixel(x, y, android.graphics.Color.rgb(200 - y / 4, 90 + x / 4, 60 + abs(x - y) / 4))
+            }
+        }
+
+    private companion object {
+        const val PHONE = "w393dp-h851dp-440dpi"
+        val SCREENS = mapOf("small" to "w320dp-h568dp-xhdpi", "tall" to "w411dp-h960dp-420dpi", "tablet" to "w800dp-h1280dp-xhdpi")
+    }
+}

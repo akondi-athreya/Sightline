@@ -39,7 +39,7 @@ class SelfTestReportTest {
                 SelfTestCheckResult("camera_bind", SelfTestState.PASS, "bound in 812 ms", 812L),
                 SelfTestCheckResult("analysis_frames", SelfTestState.FAIL, "no frame in 5000 ms", 5003L),
                 SelfTestCheckResult(
-                    "detector_finds_subject",
+                    "coach_look",
                     SelfTestState.SKIP,
                     "no subject in view",
                     1204L,
@@ -75,7 +75,7 @@ class SelfTestReportTest {
         assertEquals(false, MiniJson.bool(first["informational"]))
 
         val third = MiniJson.obj(checks[2])
-        assertEquals("detector_finds_subject", MiniJson.string(third["id"]))
+        assertEquals("coach_look", MiniJson.string(third["id"]))
         assertEquals("SKIP", MiniJson.string(third["state"]))
         assertEquals(true, MiniJson.bool(third["informational"]))
     }
@@ -194,7 +194,7 @@ class SelfTestReportTest {
             "analysis_frame_shape",
             "detector_model",
             "detector_runs",
-            "detector_finds_subject",
+            "coach_look",
             "geometry_projection",
             "coach_scan",
             "coach_aligns",

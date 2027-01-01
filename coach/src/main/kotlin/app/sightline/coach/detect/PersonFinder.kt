@@ -23,6 +23,10 @@ class PersonFinder(private val context: Context) : Closeable {
     private var segmenter: ImageSegmenter? = null
     private var broken = false
 
+    /** False once the model could not be opened or run. */
+    val works: Boolean get() = segmenter != null && !failed
+    private var failed = false
+
     /** Everyone in [scene] as one box in the upright picture, or null. */
     fun find(scene: SceneView): DetectRect? {
         val pixels = scene.colour(INPUT) ?: return null
@@ -35,6 +39,7 @@ class PersonFinder(private val context: Context) : Closeable {
             PersonMask.box(ByteBufferExtractor.extract(mask).asFloatBuffer(), mask.width, mask.height)
         } catch (failure: RuntimeException) {
             Trace.error(Trace.AREA_COACH, "person.failed", failure)
+            failed = true
             null
         }
     }

@@ -49,6 +49,7 @@ dependencies {
     // PackageManager, but no camera, and it is the one place the "a request before the launcher was
     // registered must not be recorded as an ask" bug can be pinned down in a second.
     testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.exifinterface)
     testImplementation(libs.androidx.test.core)
     // JUnit 5 is available so a test may use either API; the vintage engine runs the JUnit 4
     // tests that make up most of this module.

@@ -2,6 +2,7 @@ package app.sightline
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import app.sightline.camera.session.CaptureResult
 import app.sightline.feature_library.thumbnailSampleSizeFor
 import app.sightline.library.CorruptIndexException
@@ -112,7 +113,8 @@ internal fun shotEntryFor(
     is CaptureResult.Failure -> null
 
     is CaptureResult.Success -> {
-        val masterPath = result.uri.path
+        val photoPath = result.uri.path
+        val masterPath = result.originalUri.path ?: photoPath
         if (masterPath.isNullOrBlank()) {
             null
         } else {
@@ -125,6 +127,7 @@ internal fun shotEntryFor(
                 width = result.width,
                 height = result.height,
                 deviceModel = deviceModel,
+                photoPath = photoPath?.takeIf { it != masterPath },
             )
         }
     }
@@ -259,7 +262,7 @@ internal class LibraryWiring(
             // A missing thumbnail is a placeholder cell, not a lost shot, so a failure here is
             // logged and the row is still written. The class name is logged, never a path.
             try {
-                thumbnailWriter(entry.originalPath, thumbnailPath)
+                thumbnailWriter(entry.shownPath, thumbnailPath)
             } catch (failure: Throwable) {
                 log("thumbnail not written: " + failure.javaClass.name)
             }
@@ -274,6 +277,17 @@ internal class LibraryWiring(
         } catch (failure: Exception) {
             log("shot not recorded: " + failure.javaClass.name)
             null
+        }
+    }
+
+    /** Hands the newest photo to [onFound], or null when there is none. */
+    fun newestPhoto(onFound: (Uri?) -> Unit) {
+        scheduler.schedule {
+            loadOnce()
+            if (!store.isBlocked()) {
+                val newest = store.index().entries.maxByOrNull { it.capturedAt }
+                onFound(newest?.let { Uri.fromFile(File(it.shownPath)) })
+            }
         }
     }
 

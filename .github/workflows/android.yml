@@ -94,11 +94,19 @@ jobs:
           retention-days: 14
 
   emulator:
-    name: Launch on an emulator
+    name: Walk through on a ${{ matrix.phone }} phone
     needs: build
     concurrency:
-      group: emulator-${{ github.ref }}
+      group: emulator-${{ matrix.phone }}-${{ github.ref }}
       cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Android we support, a small screen, little memory, two slow cores.
+          - { phone: basic, api: 28, profile: 'Nexus S', cores: 2, ram: 2048M, heap: 192M }
+          - { phone: mid, api: 31, profile: pixel_5, cores: 4, ram: 3072M, heap: 256M }
+          - { phone: flagship, api: 36, profile: pixel_7_pro, cores: 4, ram: 4096M, heap: 512M }
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -141,24 +149,24 @@ jobs:
       - name: Run the instrumented tests on the emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: ${{ matrix.api }}
           target: google_apis
           arch: x86_64
-          profile: pixel_5
+          profile: ${{ matrix.profile }}
           disable-animations: true
-          cores: 4
-          ram-size: 4096M
+          cores: ${{ matrix.cores }}
+          ram-size: ${{ matrix.ram }}
+          heap-size: ${{ matrix.heap }}
           emulator-boot-timeout: 900
           emulator-options: >-
             -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
-            -no-snapshot -camera-back emulated -camera-front emulated
-          script: >-
-            set +e ; mkdir -p emulator-artifacts ; find app/build/outputs/apk -name '*.apk' > emulator-artifacts/apk-inventory.txt 2>&1 ; adb devices > emulator-artifacts/devices.txt 2>&1 ; adb install -r -t app/build/outputs/apk/debug/app-debug.apk > emulator-artifacts/install-app.txt 2>&1 ; APP_INSTALL_RC=$? ; adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk > emulator-artifacts/install-test.txt 2>&1 ; TEST_INSTALL_RC=$? ; adb shell pm grant app.sightline android.permission.CAMERA > emulator-artifacts/grant.txt 2>&1 ; GRANT_RC=$? ; adb logcat -c ; adb shell am instrument -w -r -e class app.sightline.LaunchTest,app.sightline.SelfTestInstrumentedTest app.sightline.test/androidx.test.runner.AndroidJUnitRunner > emulator-artifacts/instrument.txt 2>&1 ; INSTR_RC=$? ; adb logcat -d -v threadtime > emulator-artifacts/logcat.txt 2>&1 ; adb shell pm list packages > emulator-artifacts/packages.txt 2>&1 ; adb shell dumpsys media.camera > emulator-artifacts/camera.txt 2>&1 ; adb shell run-as app.sightline ls -t files/selftest > emulator-artifacts/selftest-ls.txt 2>&1 ; REPORT=$(adb shell run-as app.sightline ls -t files/selftest 2>/dev/null | tr -d '\r' | grep '^report-' | head -1) ; if [ -n "$REPORT" ] ; then adb shell run-as app.sightline cat "files/selftest/$REPORT" | tr -d '\r' > emulator-artifacts/selftest-report.json 2>&1 ; fi ; FAILED=0 ; if [ "$APP_INSTALL_RC" -ne 0 ] ; then FAILED=1 ; echo "GATE FAIL app-install rc=$APP_INSTALL_RC" ; fi ; if [ "$TEST_INSTALL_RC" -ne 0 ] ; then FAILED=1 ; echo "GATE FAIL test-install rc=$TEST_INSTALL_RC" ; fi ; if grep -q 'FAILURES!!!' emulator-artifacts/instrument.txt ; then FAILED=1 ; echo "GATE FAIL failures-banner" ; fi ; if grep -q 'INSTRUMENTATION_FAILED' emulator-artifacts/instrument.txt ; then FAILED=1 ; echo "GATE FAIL instrumentation-failed" ; fi ; if grep -q 'Process crashed' emulator-artifacts/instrument.txt ; then FAILED=1 ; echo "GATE FAIL process-crashed" ; fi ; if ! grep -q 'OK (' emulator-artifacts/instrument.txt ; then FAILED=1 ; echo "GATE FAIL no-ok-line" ; fi ; if [ "$GRANT_RC" -ne 0 ] ; then echo "GATE WARN grant rc=$GRANT_RC" ; fi ; echo "am instrument exit=$INSTR_RC and that is NOT the verdict" ; if [ "$FAILED" -eq 0 ] ; then echo "SIGHTLINE_EMULATOR_GATE=PASS" ; else echo "SIGHTLINE_EMULATOR_GATE=FAIL" ; fi ; exit "$FAILED"
+            -no-snapshot -camera-back virtualscene -camera-front emulated
+          script: bash .github/emulator.sh
 
       - name: Upload the emulator diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: emulator-artifacts
+          name: emulator-${{ matrix.phone }}
           path: emulator-artifacts/
           if-no-files-found: warn

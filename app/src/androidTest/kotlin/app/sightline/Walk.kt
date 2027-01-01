@@ -1,0 +1,92 @@
+package app.sightline
+
+import android.Manifest
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.os.Build
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+
+internal fun grantCameraPermission() {
+    val instrumentation = InstrumentationRegistry.getInstrumentation()
+    val app = instrumentation.targetContext.packageName
+    instrumentation.uiAutomation.grantRuntimePermission(app, Manifest.permission.CAMERA)
+    // Android 9 and older need this to put a photo in the gallery.
+    if (Build.VERSION.SDK_INT <= 28) {
+        instrumentation.uiAutomation.grantRuntimePermission(app, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
+}
+
+/**
+ * Uses the app the way a person with a screen reader does: finds things by their words and presses
+ * them. Works while the camera picture never stops moving, which the Compose test rule does not.
+ */
+internal object Walk {
+    private val automation get() = InstrumentationRegistry.getInstrumentation().uiAutomation
+    private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    fun words(): List<String> = nodes().mapNotNull { it.label() }
+
+    fun sees(text: String): Boolean = find(text) != null
+
+    fun waitFor(text: String, ms: Long = 20_000) = waitUntil("\"$text\" on screen", ms) { sees(text) }
+
+    fun waitUntil(what: String, ms: Long = 20_000, done: () -> Boolean) {
+        val end = SystemClock.uptimeMillis() + ms
+        while (!done()) {
+            if (SystemClock.uptimeMillis() > end) {
+                picture("failed")
+                throw AssertionError("waited ${ms / 1000} s for $what; on screen: ${words()}")
+            }
+            SystemClock.sleep(150)
+        }
+    }
+
+    fun press(text: String) {
+        waitFor(text)
+        val place = Rect().also { find(text)!!.getBoundsInScreen(it) }
+        tap(place.exactCenterX(), place.exactCenterY())
+        SystemClock.sleep(500)
+    }
+
+    fun tap(x: Float, y: Float) {
+        val down = SystemClock.uptimeMillis()
+        for ((action, at) in listOf(MotionEvent.ACTION_DOWN to down, MotionEvent.ACTION_UP to down + 60)) {
+            val event = MotionEvent.obtain(down, at, action, x, y, 0).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
+            automation.injectInputEvent(event, true)
+            event.recycle()
+        }
+    }
+
+    fun back() {
+        automation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+        SystemClock.sleep(700)
+    }
+
+    /** Saves what is on screen; CI hands these out with the other results. */
+    fun picture(name: String): Bitmap? {
+        val shot = automation.takeScreenshot() ?: return null
+        val folder = File(context.filesDir, "walk").apply { mkdirs() }
+        File(folder, "$name.png").outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        return shot
+    }
+
+    private fun find(text: String): AccessibilityNodeInfo? = nodes().firstOrNull { it.label()?.contains(text, true) == true }
+
+    private fun AccessibilityNodeInfo.label(): String? = (contentDescription ?: text)?.toString()
+
+    private fun nodes(): List<AccessibilityNodeInfo> {
+        val out = ArrayList<AccessibilityNodeInfo>()
+        fun add(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            out.add(node)
+            for (i in 0 until node.childCount) add(node.getChild(i))
+        }
+        add(automation.rootInActiveWindow)
+        return out
+    }
+}

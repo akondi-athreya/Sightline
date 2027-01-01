@@ -36,7 +36,7 @@ import org.robolectric.annotation.Config
  *
  * Does not cover: the call site in `SightlineApp`. If someone bypassed [shellAfterCapture] and
  * wrote `destination = SightlineDestination.Develop` directly, this test would still pass - which is
- * why `CaptureFlowTest` asserts on a device that the viewfinder is still displayed after a shutter
+ * why `WalkTest` asserts on a device that the viewfinder is still displayed after a shutter
  * press. The two together are the guard; either alone has a hole.
  */
 @RunWith(RobolectricTestRunner::class)

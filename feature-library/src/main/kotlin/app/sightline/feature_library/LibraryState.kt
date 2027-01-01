@@ -16,7 +16,7 @@ import app.sightline.library.ShotIndex
  * The gallery address is carried but is deliberately *not* what a tap opens; see [openPathOf].
  *
  * @property id the row's stable id. The grid's key, and what a delete names.
- * @property masterPath the private full-resolution master under `filesDir/originals`. This is what
+ * @property masterPath the full-resolution photo as framed under `filesDir/originals`. This is what
  *   the editor replays from, and it is what a tap opens.
  * @property thumbnailPath the stored thumbnail, or null when the capture never wrote one. Null is a
  *   normal state, not an error: the cell draws a placeholder.
@@ -47,7 +47,7 @@ data class LibraryShot(
         /** Narrows one index row to the cell it is drawn as. */
         fun of(entry: ShotEntry): LibraryShot = LibraryShot(
             id = entry.id,
-            masterPath = entry.originalPath,
+            masterPath = entry.shownPath,
             thumbnailPath = entry.thumbnailPath,
             capturedAt = entry.capturedAt,
             width = entry.width,

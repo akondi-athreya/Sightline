@@ -43,7 +43,7 @@ import org.junit.Test
  * The Compose call site in `SightlineApp` - the destination, the route, the thumb's tap - cannot
  * be compiled or run without the Android and Compose toolchains. Everything that decision depends
  * on is here, but a shell that wired the same functions up to the wrong button would still pass.
- * `CaptureFlowTest` on a device is the other half of that guard.
+ * `WalkTest` on a device is the other half of that guard.
  */
 // Robolectric, because the wiring touches Uri and Bitmap: a plain JVM test gets Android's
 // stub jar, whose methods throw "not mocked" instead of running.

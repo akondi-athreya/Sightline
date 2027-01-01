@@ -17,6 +17,9 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
@@ -173,6 +176,16 @@ class CameraSession(
      */
     @Volatile
     private var pendingAnalyzer: ((AnalysisFrame) -> Unit)? = null
+
+    /** See [lensReachOf]. */
+    @Volatile
+    var lensReach: Float? = null
+        private set
+
+    /** See [sharesSensorClock]. */
+    @Volatile
+    var picturesUseSensorClock: Boolean = false
+        private set
 
     private val mutableAnalysisAvailable = MutableStateFlow(false)
 
@@ -828,8 +841,11 @@ class CameraSession(
             return BindResult.FAILED
         }
 
-        val preview = Preview.Builder().build()
+        // One shape for all three, so that a place in one picture is the same place in the others.
+        val preview = Preview.Builder().setResolutionSelector(fourByThree()).build()
         val imageCapture = ImageCapture.Builder()
+            .setResolutionSelector(fourByThree())
+            .setJpegQuality(JPEG_QUALITY)
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .build()
         val imageAnalysis = buildImageAnalysis()
@@ -898,6 +914,8 @@ class CameraSession(
                 previewUseCase = preview
                 imageCaptureUseCase = imageCapture
                 boundCamera = camera
+                lensReach = lensReachOf(camera.cameraInfo)
+                picturesUseSensorClock = sharesSensorClock(camera.cameraInfo)
                 // The pipeline is built here, inside the lock, so it can never be published behind
                 // a teardown that has already cleared the binding: either this block wins and the
                 // controller is visible to setAnalyzer and to teardown, or the generation check
@@ -1033,6 +1051,16 @@ class CameraSession(
         )
     }
 
+    /** The sensor's own shape: nothing it sees is thrown away before the app has looked at it. */
+    private fun fourByThree(size: Size? = null): ResolutionSelector = ResolutionSelector.Builder()
+        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+        .apply {
+            if (size != null) {
+                setResolutionStrategy(ResolutionStrategy(size, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
+            }
+        }
+        .build()
+
     /**
      * Builds the analysis use case: keep-only-latest backpressure, a 640x480 target and a YUV plane.
      *
@@ -1062,7 +1090,7 @@ class CameraSession(
     @Suppress("DEPRECATION")
     private fun buildImageAnalysis(): ImageAnalysis = ImageAnalysis.Builder()
         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-        .setTargetResolution(ANALYSIS_RESOLUTION)
+        .setResolutionSelector(fourByThree(ANALYSIS_RESOLUTION))
         .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
         .build()
 
@@ -1121,6 +1149,30 @@ class CameraSession(
         provider.unbindAll()
         val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
         return BoundUseCases(camera = camera, analysisBound = false)
+    }
+
+    /**
+     * Focal length as a share of the upright picture's width at 1x: how far the picture slides when
+     * the phone turns. Null when the phone doesn't say.
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun lensReachOf(cameraInfo: CameraInfo): Float? = try {
+        val info = Camera2CameraInfo.from(cameraInfo)
+        val focal = info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        val sensor = info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val side = if (sensor == null) 0f else minOf(sensor.width, sensor.height)
+        if (focal == null || side <= 0f) null else (focal / side).takeIf { it in 0.3f..5f }
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
+    /** True when picture times count from boot like the motion sensor's, not from the last sleep. */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun sharesSensorClock(cameraInfo: CameraInfo): Boolean = try {
+        Camera2CameraInfo.from(cameraInfo).getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+            CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+    } catch (_: IllegalArgumentException) {
+        false
     }
 
     /**
@@ -1595,6 +1647,8 @@ class CameraSession(
 
     private companion object {
         const val TAG = "CameraSession"
+
+        const val JPEG_QUALITY = 97
 
         /**
          * Analysis target resolution, 640x480.

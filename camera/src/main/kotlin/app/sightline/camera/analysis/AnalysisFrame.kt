@@ -26,7 +26,7 @@ package app.sightline.camera.analysis
  *   full resolution will be wrong about the scale of what it sees.
  * - [luma] is the Y plane, tightly packed, exactly `width * height` bytes, one unsigned byte per
  *   pixel: `0` black, `255` white. It carries no row padding, so index arithmetic is
- *   `y * width + x` and nothing else. This is what [LumaHistogram] consumes.
+ *   `y * width + x` and nothing else.
  * - [rotationDegrees] is `ImageProxy.imageInfo.rotationDegrees`: the clockwise rotation that must
  *   be applied to the buffer to make it upright for the *current display rotation*. It is the
  *   display-relative number the detector needs, and it changes when the phone is turned even though
@@ -60,7 +60,15 @@ class AnalysisFrame(
     val rotationDegrees: Int,
     val timestampMs: Long,
     val sensorOrientation: Int,
+    /** See [colour]. */
+    private val readColour: (Int) -> IntArray? = { null },
 ) {
+
+    /**
+     * The upright picture squeezed to [size] x [size], packed 0xRRGGBB. Read from the camera's own
+     * buffer, so it only works while the analyzer is running on this frame; null afterwards.
+     */
+    fun colour(size: Int): IntArray? = readColour(size)
 
     /** Number of pixels the frame covers, i.e. the expected size of [luma]. */
     val pixelCount: Int
