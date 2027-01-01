@@ -35,6 +35,7 @@ class WalkTest {
     fun firstVisit() {
         grantCameraPermission()
         context.getSharedPreferences("sightline", Context.MODE_PRIVATE).edit().clear().commit()
+        app.sightline.update.Updates.source = null
 
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
             Walk.waitFor("Let's go")
@@ -128,6 +129,7 @@ class WalkTest {
     fun everyButton() {
         grantCameraPermission()
         app.sightline.feature_camera.IntroSeen.set(context)
+        app.sightline.update.Updates.source = null
         val reports = File(context.filesDir, "session")
 
         ActivityScenario.launch(MainActivity::class.java).use {

@@ -54,6 +54,37 @@ for part in walk originals selftest session; do
   timeout 60 adb exec-out run-as "$APP" tar c "files/$part" 2>/dev/null | tar x -C "$OUT" 2>/dev/null
 done
 
+# A real update to the next version, which ends the app and so the test too.
+NEXT=next/app-debug.apk
+if [ -f "$NEXT" ]; then
+  old=$(adb shell dumpsys package "$APP" | grep -o -m1 'versionCode=[0-9]*' | cut -d= -f2)
+  want=$((old + 1))
+  size=$(stat -c %s "$NEXT"); sum=$(sha256sum "$NEXT" | cut -d' ' -f1)
+  bad=$(printf '0%.0s' $(seq 64))
+  describe() { echo "{\"versionCode\":$want,\"versionName\":\"next\",\"file\":\"next.apk\",\"size\":$size,\"sha256\":\"$1\",\"notes\":[\"A test of the update\"]}"; }
+  describe "$bad" > "$OUT/update-damaged.json"; describe "$sum" > "$OUT/update.json"
+  adb push "$NEXT" /data/local/tmp/next.apk > /dev/null
+  adb push "$OUT/update-damaged.json" "$OUT/update.json" /data/local/tmp/ > /dev/null
+  adb shell chmod 644 /data/local/tmp/next.apk /data/local/tmp/update.json /data/local/tmp/update-damaged.json
+  adb shell appops set "$APP" REQUEST_INSTALL_PACKAGES allow
+  timeout 60 adb logcat -c
+  for test in aDamagedFileIsRefused theUpdateGoesIn; do
+    timeout 300 adb shell am instrument -w -r -e class "$APP.UpdateTest#$test" \
+      "$APP.test/androidx.test.runner.AndroidJUnitRunner" > "$OUT/update-$test.txt"
+    echo "== $test"; grep -v 'STATUS: \(class\|current\|id\|numtests\)' "$OUT/update-$test.txt" | head -30
+  done
+  sleep 5
+  now=$(adb shell dumpsys package "$APP" | grep -o -m1 'versionCode=[0-9]*' | cut -d= -f2)
+  echo "== update: from $old to $now, wanted $want"
+  timeout 60 adb logcat -d -v threadtime | grep -i "update\.\|PackageInstaller\|SightlineWalk" | cut -c1-260 | tail -40
+  grep -q 'OK (1' "$OUT/update-aDamagedFileIsRefused.txt" || echo "UPDATE FAILED: the damaged file" >> "$OUT/instrument.txt"
+  [ "$now" = "$want" ] || echo "UPDATE FAILED: still $now" >> "$OUT/instrument.txt"
+  timeout 60 adb exec-out run-as "$APP" tar c files/walk 2>/dev/null | tar x -C "$OUT" 2>/dev/null
+  # The new version opens, with the photos still there.
+  adb shell am start -W -n "$APP/.MainActivity" > /dev/null; sleep 5
+  [ -n "$(adb shell pidof "$APP")" ] || echo "UPDATE FAILED: the new version does not open" >> "$OUT/instrument.txt"
+fi
+
 echo "== self-test"; cat "$OUT"/files/selftest/* 2>/dev/null | cut -c1-600 | head -200
 echo "== walk"; grep "SightlineWalk" "$OUT/logcat.txt" | cut -c1-300
 echo "== events"; grep -v "analysis.frame" "$OUT/files/walk/events.txt" 2>/dev/null | cut -c1-300 | tail -250
@@ -65,7 +96,7 @@ echo "== frames"; head -40 "$OUT/gfxinfo.txt"
 
 if ! grep -q "Monkey finished" "$OUT/monkey.txt"; then echo "RANDOM TAPS FAILED" >> "$OUT/instrument.txt"; fi
 if grep -q "ANR in app.sightline" "$OUT/logcat.txt" "$OUT/logcat-taps.txt"; then echo "RANDOM TAPS FAILED: Sightline froze" >> "$OUT/instrument.txt"; fi
-if grep -q 'RANDOM TAPS FAILED\|FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || [ "$(grep -c 'OK (' "$OUT/instrument.txt")" -ne 3 ]; then
+if grep -q 'UPDATE FAILED\|RANDOM TAPS FAILED\|FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || [ "$(grep -c 'OK (' "$OUT/instrument.txt")" -ne 3 ]; then
   echo "EMULATOR CHECK FAILED"
   exit 1
 fi

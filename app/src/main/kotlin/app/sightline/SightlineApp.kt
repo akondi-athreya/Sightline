@@ -74,11 +74,13 @@ internal enum class SightlineDestination { Viewfinder, Library, Edit, Probe }
 /**
  * The whole app: the camera, the photos and the editor.
  *
+ * @param covered something lies over the app; no photo may be taken behind it.
  * @param testItems extra lines for the camera's More panel; empty in a release build.
  */
 @Composable
 fun SightlineApp(
     modifier: Modifier = Modifier,
+    covered: Boolean = false,
     testItems: (LoopDriver) -> List<MoreItem> = { emptyList() },
 ) {
     var destination by rememberSaveable { mutableStateOf(SightlineDestination.Viewfinder) }
@@ -176,6 +178,7 @@ fun SightlineApp(
                     },
                     lastPhoto = lastShotUri,
                     onSessionReady = { session = it },
+                    covered = covered,
                     extras = { driver ->
                         if (!BuildConfig.DEBUG) emptyList()
                         else testItems(driver) + MoreItem("Camera facts") { destination = SightlineDestination.Probe }

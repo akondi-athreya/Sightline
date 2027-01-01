@@ -20,6 +20,7 @@ class SidewaysTest {
     fun aPhotoTakenSidewaysIsWide() {
         val context: Context = InstrumentationRegistry.getInstrumentation().targetContext
         grantCameraPermission()
+        app.sightline.update.Updates.source = null
         app.sightline.feature_camera.IntroSeen.set(context)
         val originals = File(context.filesDir, "originals")
         fun taken() = originals.listFiles { file -> file.name.endsWith(".jpg") && "." !in file.nameWithoutExtension && file.length() > 0 }

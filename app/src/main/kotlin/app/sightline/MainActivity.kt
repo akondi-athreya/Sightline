@@ -24,6 +24,7 @@ import app.sightline.camera.probe.toJson
 import app.sightline.core_ui.theme.SightlineTheme
 import app.sightline.feature_camera.ClipWriter
 import app.sightline.feature_camera.MoreItem
+import app.sightline.update.Updates
 import app.sightline.selftest.SELF_TEST_INTENT_ACTION
 import app.sightline.selftest.SELF_TEST_INTENT_EXTRA
 import app.sightline.selftest.SELF_TEST_TAG
@@ -227,8 +228,8 @@ private fun SightlineRoot() {
         }
         return
     }
-    SightlineApp(testItems = { driver ->
-        listOf(
+    SightlineApp(covered = Updates.isShowing, testItems = { driver ->
+        listOfNotNull(
             if (driver.clip == null) {
                 MoreItem("Record a test clip") { driver.clip = ClipWriter(TestClips.newFile(context)) }
             } else {
@@ -242,6 +243,8 @@ private fun SightlineRoot() {
                 scope.launch { TraceExport.share(context, SelfTestSession.text()) }
             },
             MoreItem("Self-test") { selfTestOpen = true },
+            Updates.moreItem(),
         )
     })
+    Updates.Popup()
 }

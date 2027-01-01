@@ -63,6 +63,15 @@ internal object Walk {
         SystemClock.sleep(thenWait)
     }
 
+    /** For Android's own boxes, whose words differ a little from phone to phone. */
+    fun pressIfThere(vararg texts: String) {
+        val node = nodes().firstOrNull { node -> node.isClickable && texts.any { it.equals(node.label(), ignoreCase = true) } } ?: return
+        picture("43-android-asks")
+        val place = Rect().also { node.getBoundsInScreen(it) }
+        tap(place.exactCenterX(), place.exactCenterY())
+        SystemClock.sleep(1_000)
+    }
+
     fun tap(x: Float, y: Float) {
         val down = SystemClock.uptimeMillis()
         for ((action, at) in listOf(MotionEvent.ACTION_DOWN to down, MotionEvent.ACTION_UP to down + 60)) {

@@ -43,3 +43,18 @@ also builds and publishes the release APK.
 Robolectric draws the real screens and decodes real JPEGs; the loop runs in simulation. Set
 `LOOKS_PHOTO=<jpg>` to see the camera and editor screens with a real photo behind them.
 `RatedPhotosTest` needs the GAICD photos and says how in its comment.
+
+## Test builds update themselves
+
+- When a test build is opened it reads `update.json` from the GitHub release `test-app`, and offers a newer
+  version in a pop-up. "Update" downloads it, checks it and hands it to Android, which closes the app.
+- To ship one: raise `sightline.versionName`, write its points in `CHANGELOG.md` (the pop-up shows the
+  first four), push, and start the workflow by hand. After all virtual phones pass, `.github/share.sh`
+  builds a small APK (`-Psightline.forPhones`, arm only) and uploads it. The files are public.
+- The debug key is public, so the signature proves nothing. The app takes files only over https from that
+  one release, and only when size, SHA-256, app name and version match `update.json`.
+- `versionCode` is the commit count: merge with a merge commit. A squash would lower it, and phones
+  refuse an older version.
+- All of it lives in `app/src/debug`. The release app has no internet permission, and "no network calls"
+  still holds for it. Google Play forbids apps that update themselves.
+- `UpdateTest` and `.github/emulator.sh` do a real update on every virtual phone, and a damaged one.

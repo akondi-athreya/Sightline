@@ -82,6 +82,7 @@ internal const val PREVIEW_HEIGHT = 0.88f
  *
  * @param onCapture takes one photo and keeps the part the cut chooses (null keeps all). True when
  *   the photo is safe in storage.
+ * @param covered something lies over the camera; don't look for photos behind it.
  * @param extras more lines for the More panel, for test builds.
  */
 @Composable
@@ -91,6 +92,7 @@ fun ViewfinderScreen(
     modifier: Modifier = Modifier,
     lastPhoto: Uri? = null,
     onSessionReady: (CameraSession) -> Unit = {},
+    covered: Boolean = false,
     extras: (LoopDriver) -> List<MoreItem> = { emptyList() },
 ) {
     val context = LocalContext.current
@@ -105,7 +107,7 @@ fun ViewfinderScreen(
         }
         val permission = rememberCameraPermissionState()
         when {
-            permission.isGranted -> Camera(onCapture, onOpenLibrary, lastPhoto, onSessionReady, extras)
+            permission.isGranted -> Camera(onCapture, onOpenLibrary, lastPhoto, onSessionReady, covered, extras)
             permission.hasRequestedOnce -> CameraPermissionPanel(permission)
         }
     }
@@ -119,6 +121,7 @@ private fun Camera(
     onOpenLibrary: () -> Unit,
     lastPhoto: Uri?,
     onSessionReady: (CameraSession) -> Unit,
+    covered: Boolean,
     extras: (LoopDriver) -> List<MoreItem>,
 ) {
     val context = LocalContext.current
@@ -201,7 +204,7 @@ private fun Camera(
     }
     LaunchedEffect(grid) { settings.grid = grid }
     LaunchedEffect(flash) { settings.flash = flash }
-    LaunchedEffect(moreOpen) { driver.active = !moreOpen }
+    LaunchedEffect(moreOpen, covered) { driver.active = !moreOpen && !covered }
     LaunchedEffect(flash, capabilities) {
         session.flashMode = if (hasFlash) flash else ImageCapture.FLASH_MODE_OFF
     }
