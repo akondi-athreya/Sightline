@@ -13,7 +13,7 @@ import java.nio.channels.FileChannel
 
 /**
  * The trained model that looks at a picture once and says two things about each box: how well it is
- * framed, and whether it is worth a photo at all (see project_docs/04). Works offline, on the
+ * framed, and whether it is worth a photo at all; it also outlines whatever is in the middle (see project_docs/04). Works offline, on the
  * caller's thread.
  */
 class CropModel(private val context: Context) : CropRanker, Closeable {
@@ -23,6 +23,7 @@ class CropModel(private val context: Context) : CropRanker, Closeable {
     private val picture = floats(3 * SIDE * SIDE)
     private val places = floats(BATCH * 4)
     private val ratings = floats(BATCH * 2)
+    private val middle = floats(SubjectFit.SIDE * SubjectFit.SIDE)
 
     override fun rate(scene: SceneView, boxes: List<DetectRect>): Ratings? {
         if (boxes.isEmpty()) return Ratings(FloatArray(0), FloatArray(0))
@@ -39,7 +40,7 @@ class CropModel(private val context: Context) : CropRanker, Closeable {
 
     private fun run(model: Interpreter, fill: (java.nio.FloatBuffer) -> Unit, boxes: List<DetectRect>): Ratings {
         fill(picture.asFloatBuffer())
-        val out = Ratings(FloatArray(boxes.size), FloatArray(boxes.size))
+        val out = Ratings(FloatArray(boxes.size), FloatArray(boxes.size), FloatArray(SubjectFit.SIDE * SubjectFit.SIDE))
         for (start in boxes.indices step BATCH) {
             val places = places.asFloatBuffer()
             for (i in 0 until BATCH) {
@@ -50,18 +51,21 @@ class CropModel(private val context: Context) : CropRanker, Closeable {
             inputs[pictureInput] = picture.also { it.rewind() }
             inputs[1 - pictureInput] = this.places.also { it.rewind() }
             ratings.rewind()
-            model.runForMultipleInputsOutputs(inputs, mapOf(0 to ratings))
+            middle.rewind()
+            model.runForMultipleInputsOutputs(inputs, mapOf(ratingsOutput to ratings, 1 - ratingsOutput to middle))
             val rated = ratings.also { it.rewind() }.asFloatBuffer()
             for (i in start until minOf(start + BATCH, boxes.size)) {
                 out.framing[i] = rated.get(2 * (i - start))
                 out.worth[i] = rated.get(2 * (i - start) + 1)
             }
         }
+        middle.also { it.rewind() }.asFloatBuffer().get(out.middle!!)
         return out
     }
 
-    /** Which input takes the picture; the converter doesn't promise an order. */
+    /** Which input takes the picture and which output has the ratings; the converter doesn't promise an order. */
     private var pictureInput = 0
+    private var ratingsOutput = 0
 
     private fun create(): Interpreter? {
         if (broken) return null
@@ -73,6 +77,7 @@ class CropModel(private val context: Context) : CropRanker, Closeable {
             }
             val made = Interpreter(model, Interpreter.Options().setNumThreads(THREADS))
             pictureInput = if (made.getInputTensor(0).shape().size == 4) 0 else 1
+            ratingsOutput = if (made.getOutputTensor(0).shape().size == 2) 0 else 1
             interpreter = made
             return made
         } catch (failure: RuntimeException) {
@@ -132,6 +137,13 @@ internal object CropModelInput {
         return Ratings(
             FloatArray(boxes.size) { (straight.framing[it] + mirrored.framing[it]) / 2f },
             FloatArray(boxes.size) { (straight.worth[it] + mirrored.worth[it]) / 2f },
+            bothWays(straight.middle, mirrored.middle),
         )
+    }
+
+    private fun bothWays(straight: FloatArray?, mirrored: FloatArray?): FloatArray? {
+        if (straight == null || mirrored == null) return null
+        val side = SubjectFit.SIDE
+        return FloatArray(straight.size) { (straight[it] + mirrored[it / side * side + side - 1 - it % side]) / 2f }
     }
 }

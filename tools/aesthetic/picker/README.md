@@ -36,3 +36,13 @@ do better. Order of work:
 
 Open Images lists its photos as CC BY 2.0 (labels CC BY 4.0), but Google gives no warranty for each photo.
 `test_photos.json` names the author and page of every test photo.
+
+## The outline of the thing in the middle, 2027-01-02
+
+1. `middle_get.py`: 3,600 more photos with outlined things, all from the *validation* part of Open Images.
+2. `middle_make.py`, `middle_make_branches.py`, `middle_make_empty.py`: things near the middle of an upright view (as
+   photographed, or cut out and put into another view), drawn leafy branches over foliage, and scenes with no one subject.
+3. `middle_train.py`: a small head on the frozen features, five rounds; longer made it follow the made-up leaves and miss real ones.
+4. `export_middle.py`: one file with both answers. `serve.py` lets the two photo tests ask it (`RATED_MODEL`).
+
+`check_photos.py FOLDER` shows what the app would pick on your own photos, as numbers only.

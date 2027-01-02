@@ -41,7 +41,8 @@ class RatedPhotosTest {
                 for (b in places) for (v in listOf(b.left, b.top, b.right, b.bottom)) send.writeFloat(v)
                 send.flush()
                 val both = Array(places.size) { floatArrayOf(answer.readFloat(), answer.readFloat()) }
-                Ratings(FloatArray(places.size) { both[it][0] }, FloatArray(places.size) { both[it][1] })
+                val middle = FloatArray(SubjectFit.SIDE * SubjectFit.SIDE) { answer.readFloat() }
+                Ratings(FloatArray(places.size) { both[it][0] }, FloatArray(places.size) { both[it][1] }, middle)
             }
         }
         val whole = DetectRect(0f, 0f, 1f, 1f)

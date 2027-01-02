@@ -20,6 +20,38 @@ worth a photo at all.
 
 If the model can't run, the rules alone still frame people.
 
+## Closer around what the phone points at (2027-01-02, after the walk)
+
+On the clip the box still took 53% of the picture, nearly the biggest allowed, because the framing ratings like big
+boxes and nothing said where the branch ends. Changing the size weight only traded size against cut leaves.
+
+- **The outline.** `frame_picker.tflite` has a second answer: 32 x 32 chances that a spot belongs to the thing in the
+  middle. It is a small head on the features the model already computes, so the ratings are exactly as before; the
+  file grew by 1 MB and a look takes about 10% longer (computer, not yet timed on a phone). Trained on cut-out things and made-up
+  leafy branches over foliage, plus 1,800 views of scenes without one subject (answer: nothing). Without those it
+  also "found" things in 23 of 36 views; with them in 5.
+- **The fit** (`SubjectFit`). First everything is decided as before, including whether a box appears at all. Then, without a person
+  and with a clear outline near the middle, the box becomes the smallest allowed one that holds the outline with
+  some air, as near to the chosen box as possible. A box the user just dismissed is not offered again.
+
+Through the app's code, on pictures not used for training (the clip was used for tuning):
+
+| | before the fit | now |
+|---|---|---|
+| box size, natural birds, insects, flowers (65) | 0.51 | 0.43 |
+| box size, things put into outdoor views (80) | 0.49 | 0.41 |
+| the thing more than 90% inside, natural / put in | 89% / 98% | 83% / 94% |
+| the thing more than 80% inside, natural / put in | 97% / 98% | 92% / 99% |
+| box size on the clip (13 looks) | 0.53 | 0.44 |
+| good scenes with a box, dull refused, bare walls quiet | 93%, 83%, 28 of 28 | the same |
+| people's rating of the chosen box (200, GAICD) | 3.39 | 3.32 |
+
+The last line is the price. Few crops people rated in GAICD are as small as these boxes, so a tight box gets the
+mark of the nearest bigger one; part of the drop may be that, part is real. `CLEAR` in `SubjectFit` is the knob: higher fits less often.
+
+To check the picks on photos that must stay on a computer: `tools/aesthetic/picker/check_photos.py FOLDER` prints
+numbers only. On 50 test photos it made the app's decision every time and the same box 48 times.
+
 ## First walk outdoors with 0.9.17, and what changed after it (2027-01-02)
 
 62 looks gave 2 boxes, and boxes asked for by double tap mostly sat in the open sky next to the plant the
