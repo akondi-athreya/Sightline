@@ -52,7 +52,10 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
         }
         if (ratings == null && person == null) return null
 
-        val totals = FloatArray(boxes.size) { total(boxes[it], it, ratings, person, thing) }
+        val view = request.visible.rotatedQuarterTurns(scene.turns)
+        val totals = FloatArray(boxes.size) {
+            total(boxes[it], it, ratings, person, thing) - if (person == null) AIM_WEIGHT * offAim(boxes[it], view) else 0f
+        }
         val first = boxes.indices.maxByOrNull { totals[it] } ?: return null
         fun needed(index: Int) = when {
             person != null -> WORTH_WITH_A_PERSON
@@ -96,6 +99,16 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
         return 0.5f * whole * whole + 0.5f * (shared / (box.width * box.height) / ENOUGH_OF_IT).coerceAtMost(1f)
     }
 
+    /**
+     * How far [box] is from where the phone points, the middle of the screen. The detector doesn't know a branch
+     * or a wall flower, but the person pointing at one does.
+     */
+    private fun offAim(box: DetectRect, view: DetectRect): Float {
+        val x = (box.cx - view.cx) / view.width
+        val y = (box.cy - view.cy) / view.height
+        return x * x + y * y
+    }
+
     /** Nearly whole in the photo and not lost in it. */
     private fun isSubjectOf(box: DetectRect, thing: DetectRect): Boolean {
         val shared = shared(box, thing)
@@ -114,10 +127,10 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
 
     companion object {
         /**
-         * With the two limits below: turns down 87 of 100 dull internet photos and keeps 89 of 100 good ones
+         * With the two limits below: turns down 83 of 100 dull internet photos and keeps 93 of 100 good ones
          * (project_docs/04). Lower shows boxes more often; someone who asks gets one anyway.
          */
-        const val WORTH_A_PHOTO = 0.7f
+        const val WORTH_A_PHOTO = 0.5f
 
         /** A single bottle or cat on a plain background is a photo, though the model finds it a bit plain. */
         const val WORTH_WITH_A_SUBJECT = 0.2f
@@ -127,6 +140,9 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
 
         private const val WORTH_WEIGHT = 0.5f
         private const val THING_WEIGHT = 4f
+
+        /** A box a quarter of the screen off the middle loses 1, about what separates a good frame from a fair one. */
+        private const val AIM_WEIGHT = 16f
 
         /** A thing that fills this much of the photo is clearly what it is about. */
         private const val ENOUGH_OF_IT = 0.35f

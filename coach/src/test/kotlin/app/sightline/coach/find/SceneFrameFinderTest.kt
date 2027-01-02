@@ -66,9 +66,23 @@ class SceneFrameFinderTest {
     @Test
     fun `the model picks in a scene without people`() {
         val wanted = DetectRect(0.5f, 0.5f, 1f, 1f)
-        val ranker = rated { -kotlin.math.abs(it.cx - wanted.cx) }
+        val ranker = rated { -10f * kotlin.math.abs(it.cx - wanted.cx) }
         val box = SceneFrameFinder(ranker).find(scene(null), FindRequest(visible, FrameShape.SQUARE))!!
         assertTrue("$box", box.cx > 0.6f)
+    }
+
+    @Test
+    fun `the box stays on what the phone points at, also held sideways`() {
+        // A branch in the middle that no detector knows, and open sky at the top that the model likes a bit more.
+        for (turns in 0..3) {
+            val held = object : SceneView {
+                override val gray = if (turns % 2 == 0) GrayImage(96, 128, FloatArray(96 * 128)) else GrayImage(128, 96, FloatArray(96 * 128))
+                override val subject: DetectRect? = null
+                override val turns = turns
+            }
+            val box = SceneFrameFinder(rated { -2f * it.cy }).find(held, FindRequest(visible, null))!!
+            assertTrue("$turns $box", kotlin.math.abs(box.cx - 0.5f) < 0.12f && kotlin.math.abs(box.cy - 0.5f) < 0.12f)
+        }
     }
 
     @Test
