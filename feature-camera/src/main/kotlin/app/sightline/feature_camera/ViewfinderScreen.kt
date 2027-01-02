@@ -240,8 +240,9 @@ private fun Camera(
     // Behind a share sheet or another box of Android's the camera still runs, but nobody is aiming it.
     val life by owner.lifecycle.currentStateFlow.collectAsState()
     val inFront = life.isAtLeast(Lifecycle.State.RESUMED)
-    val active = !moreOpen && !covered && inFront
-    LaunchedEffect(active) { driver.active = active }
+    val coveredBy = if (moreOpen) "more" else if (covered) "popup" else if (!inFront) "another app" else null
+    val active = coveredBy == null
+    LaunchedEffect(driver, coveredBy) { driver.coveredBy = coveredBy }
     var standHere by remember { mutableStateOf(settings.standHere) }
     LaunchedEffect(standHere) {
         settings.standHere = standHere

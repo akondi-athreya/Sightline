@@ -86,9 +86,9 @@ class LoopDriver(
     @Volatile
     var shape: FrameShape? = null
 
-    /** False while something covers the camera, so no photo is taken behind it. */
+    /** What lies over the camera, in a word for the log; no photo is taken behind it. Null when nothing does. */
     @Volatile
-    var active: Boolean = true
+    var coveredBy: String? = null
 
     /** Quarter turns clockwise the phone is held at, compared with its screen. */
     var turns: Int by mutableIntStateOf(0)
@@ -104,7 +104,8 @@ class LoopDriver(
     private var closed = false
     private var config: LoopConfig? = null
     private var lastTimeMs = 0L
-    private var wasActive = true
+    private var wasCovered: String? = null
+    private var coveredAt = 0L
     private var paused = false
     private var warm = false
 
@@ -122,6 +123,7 @@ class LoopDriver(
         hold.stop()
         strain.stop()
         tilt.stop()
+        letGo()
         mutableStand.value = null
         mutableForgotten.value = false
         asks.add { it.reset(); emptyList() }
@@ -156,10 +158,14 @@ class LoopDriver(
         private set
 
     fun hold(hand: Hand, held: Boolean) {
-        if (held) busy.add(hand) else busy.remove(hand)
+        val changed = if (held) busy.add(hand) else busy.remove(hand)
+        if (changed) Trace.info(Trace.AREA_COACH, "hand." + (if (held) "on" else "off"), hand.name.lowercase(Locale.ROOT))
         adjusting = Hand.ZOOM in busy || Hand.LIGHT in busy
         ask { it.held = busy.isNotEmpty(); emptyList() }
     }
+
+    /** Nobody touches a camera that is not on screen, even if Android never said that the finger went up. */
+    private fun letGo() = Hand.entries.forEach { if (it in busy) hold(it, false) }
 
     /** How far the phone turned between two moments of the system clock; null without a gyroscope. */
     fun turnedBetween(fromNs: Long, toNs: Long): PhoneTurn? = motion.turns.between(fromNs, toNs)
@@ -226,15 +232,20 @@ class LoopDriver(
             pacing.busy(frame.timestampMs)
             carryOut(ask(loop))
         }
-        if (!active) {
-            if (wasActive) {
+        val cover = coveredBy
+        if (cover != wasCovered) {
+            // Otherwise a long look at a menu reads like a camera that hangs.
+            val until = SystemClock.elapsedRealtime()
+            val before = wasCovered?.let { " after " + (until - coveredAt) + " ms of " + it }.orEmpty()
+            Trace.info(Trace.AREA_COACH, if (cover == null) "loop.uncovered" else "loop.covered", (cover?.let { "by=$it" } ?: "looking again") + before)
+            if (wasCovered == null) {
                 loop.reset()
                 mutableState.value = loop.state
             }
-            wasActive = false
-            return
+            wasCovered = cover
+            coveredAt = until
         }
-        wasActive = true
+        if (cover != null) return
 
         val todo = pacing.next(frame.timestampMs, loop.state.phase, loop.state.boxId, strain.now)
         mutableForgotten.value = pacing.isForgotten(frame.timestampMs)

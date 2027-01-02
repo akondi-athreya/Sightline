@@ -5,7 +5,7 @@ import java.util.Locale
 /**
  * One line every ten seconds: pictures a second through the loop. The ones with the box on are also
  * counted alone, because looking for a box and resting are slow on purpose and would hide how smooth
- * the box is. A stop of the camera gets a line of its own: counted in, a minute in the photo list once
+ * the box is. A stop, for a menu or another app, gets a line of its own: counted in, a minute in the photo list once
  * read as "0.5 a second".
  */
 internal class PaceMeter {
@@ -20,7 +20,7 @@ internal class PaceMeter {
     /** The line to log, when it is time for one. */
     fun frame(nowMs: Long, box: Boolean): String? {
         if (since != 0L && nowMs - before >= STOPPED_MS) {
-            val stop = String.format(Locale.ROOT, "no pictures for %.1f s", (nowMs - before) / 1000f)
+            val stop = String.format(Locale.ROOT, "no looking for %.1f s", (nowMs - before) / 1000f)
             val line = if (frames == 0) stop else stop + "; " + line(before, " before")
             restart(nowMs, box)
             return line

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Log
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -314,10 +315,39 @@ class WalkTest {
             }
             Walk.waitFor("Take the photo now")
 
+        }
+    }
+
+    /** However the camera was left, it looks for photos again once it is back. */
+    @Test
+    fun looksAgainAfterEveryWayBack() {
+        grantCameraPermission()
+        app.sightline.feature_camera.IntroSeen.set(context)
+        app.sightline.update.Updates.source = null
+        fun lines(word: String) = Trace.snapshot().map(TraceReport::formatLine).filter { word in it }
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            Walk.waitFor("Take the photo now")
+            Walk.waitUntil("the loop at work", 60_000) { lines("loop.pace").isNotEmpty() }
+
+            // Once on a real phone the loop stood still for 18 s; a menu left open does exactly that.
             Walk.press("More")
             Walk.waitFor("Where to stand")
+            SystemClock.sleep(12_000)
             Walk.press("Close")
-            SystemClock.sleep(9_000)
+            Walk.waitUntil("the stop in the log", 30_000) { lines("loop.pace").any { "no looking for" in it } }
+            val cover = lines("loop.").filter { "covered" in it }
+            Log.i("SightlineWalk", "$cover ${lines("loop.pace").takeLast(2)}")
+            assertTrue("$cover", "by=more" in cover[cover.size - 2] && "loop.uncovered" in cover.last())
+
+            for (round in 1..3) {
+                scenario.moveToState(if (round == 2) Lifecycle.State.STARTED else Lifecycle.State.CREATED)
+                SystemClock.sleep(3_000)
+                scenario.moveToState(Lifecycle.State.RESUMED)
+                Walk.waitFor("Take the photo now")
+                val seen = lines("loop.pace").size
+                Walk.waitUntil("the loop at work after coming back, round $round", 60_000) { lines("loop.pace").size >= seen + 2 }
+                Log.i("SightlineWalk", "round $round " + lines("loop.pace").last())
+            }
         }
     }
 

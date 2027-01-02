@@ -34,7 +34,7 @@ class PaceMeterTest {
         meter.frame(1_000, true)
         meter.play(1_000, 5_000, 50, box = true)
         // A minute in the photo list, then back.
-        assertEquals("no pictures for 60.0 s; 20.0 a second before, with the box 20.0 over 5.0 s, longest gap 50 ms", meter.frame(66_000, true))
+        assertEquals("no looking for 60.0 s; 20.0 a second before, with the box 20.0 over 5.0 s, longest gap 50 ms", meter.frame(66_000, true))
         assertEquals("20.0 a second, with the box 20.0 over 10.0 s, longest gap 50 ms", meter.play(66_000, 10_000, 50, box = true))
     }
 }
