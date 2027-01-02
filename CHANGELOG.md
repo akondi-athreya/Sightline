@@ -11,6 +11,8 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 - Hold the big button: it finds more frames in photos taken at home.
 - The speed in a report no longer counts the time you were away from the camera, and it says what lay over the camera and for how long.
 - A touch that was cut off by leaving the app can no longer hold back the next photo.
+- The yellow box stays on what you point at, like a branch or leaves, and no longer slides off to the sky behind.
+- It shows up by itself more often outdoors.
 
 ## 0.9.17 — 2027-01-02
 

@@ -13,11 +13,38 @@ worth a photo at all.
    main other thing.
 4. `SceneFrameFinder` adds it up: framing, half of worth, a small bonus for size, and `PersonRules` (whole,
    air above the head, near a third line) or, without people, a bonus for showing the main thing whole.
-5. If the worth of the winner is under 0.7 (0.2 around a clear subject like a bottle or a cat, 0 with a
+   Without people, a box also loses points the further it is from the middle of the screen, where the phone points.
+5. If the worth of the winner is under 0.5 (0.2 around a clear subject like a bottle or a cat, 0 with a
    person), the best box tight around such a subject gets a second chance. If there is none, the answer is
    "Try another spot". Someone who taps twice gets the best box anyway.
 
 If the model can't run, the rules alone still frame people.
+
+## First walk outdoors with 0.9.17, and what changed after it (2027-01-02)
+
+62 looks gave 2 boxes, and boxes asked for by double tap mostly sat in the open sky next to the plant the
+phone pointed at. A recorded clip played back on a computer shows two causes:
+
+- **Place.** The detector knows birds and bottles, not branches, so nothing said what the subject was, and the
+  model likes open background. Now the middle of the screen counts (`AIM_WEIGHT`). Two saliency models
+  (u2netp, ISNet) did not see the branch either; a colour-based guess did no better than the plain middle.
+- **Limit.** Live pictures rate lower than finished photos. The same 36 photos pass 0.7 in 100% as they are, 94% cut to
+  the phone's shape, 89% also paler, 78% also softer. The limit went from 0.7 to 0.5. On the walk, corridors and
+  rooms stayed under 0.23.
+
+| through the app's own code | 0.9.17 | now |
+|---|---|---|
+| looks in the clip that bring a box by itself (13) | 0 | 11 |
+| looks in the clip with most of the branch in the best box (13) | 7 | 10 |
+| made-up: a thing in the middle of a busy outdoor view, whole in the box (80) | 92% | 98% |
+| birds, insects, flowers near the middle, whole in the box (65 photos) | 85% | 89% |
+| box on good internet photos (446) | 89% | 93% |
+| quiet on dull internet photos (171) | 87% | 83% |
+| quiet on bare walls (28) | 100% | 100% |
+| people's rating of the chosen box (200, GAICD) | 3.42 | 3.39 |
+
+The weight and the limit were chosen on practice photos and this clip, so the clip's numbers are not a fresh test.
+The box around the branch is still big, most of the screen. Scripts: `aim.py`, `paste.py`, `aimr.py`, `live.py`.
 
 ## Measured on internet photos, 2027-01-02
 
@@ -25,7 +52,7 @@ If the model can't run, the rules alone still frame people.
 in front of a plain wall, through the app's own Kotlin code (`KindsOfScenesTest`). None was used for training
 or for choosing a limit. Upright 3:4 pictures are judged with the part a tall phone screen shows.
 
-| box shown on good scenes | 0.9.16 | now |
+| box shown on good scenes | 0.9.16 | 0.9.17 |
 |---|---|---|
 | people (28) | 89% | 100% |
 | pets (38) | 63% | 100% |
