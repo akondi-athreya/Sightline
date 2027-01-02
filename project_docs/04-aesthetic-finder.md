@@ -36,21 +36,20 @@ boxes and nothing said where the branch ends. Changing the size weight only trad
 
 Through the app's code, on pictures not used for training (the clip was used for tuning):
 
-| | before the fit | now |
-|---|---|---|
-| box size, natural birds, insects, flowers (65) | 0.51 | 0.43 |
-| box size, things put into outdoor views (80) | 0.49 | 0.41 |
-| the thing more than 90% inside, natural / put in | 89% / 98% | 83% / 94% |
-| the thing more than 80% inside, natural / put in | 97% / 98% | 92% / 99% |
-| box size on the clip (13 looks) | 0.53 | 0.44 |
-| good scenes with a box, dull refused, bare walls quiet | 93%, 83%, 28 of 28 | the same |
-| people's rating of the chosen box (200, GAICD) | 3.39 | 3.32 |
+| | before the fit | always fitted (a7c59c3) | now |
+|---|---|---|---|
+| box size, natural birds, insects, flowers (65) | 0.51 | 0.43 | 0.45 |
+| box size, things put into outdoor views (80) | 0.49 | 0.41 | 0.43 |
+| the thing more than 90% inside, natural / put in | 89% / 98% | 83% / 94% | 88% / 98% |
+| box size on the clip (13 looks) | 0.53 | 0.44 | 0.47 |
+| people's rating of the chosen box (200, GAICD) | 3.39 | 3.32 | 3.38 |
 
-The last line is the price. Few crops people rated in GAICD are as small as these boxes, so a tight box gets the
-mark of the nearest bigger one; part of the drop may be that, part is real. `CLEAR` in `SubjectFit` is the knob: higher fits less often.
+Good scenes with a box (93%), dull ones refused (83%) and bare walls (28 of 28 quiet) are the same in all three. The two
+checks were chosen on 500 GAICD training photos (change in rating -0.005, give or take 0.005; always fitted -0.033)
+and the practice pictures. A limit of 0.8 or 1 is tighter still, but the rating starts to drop.
 
 To check the picks on photos that must stay on a computer: `tools/aesthetic/picker/check_photos.py FOLDER` prints
-numbers only. On 50 test photos it made the app's decision every time and the same box 48 times.
+numbers only. On 50 test photos it made the app's decision every time and the same box 47 times.
 
 ## First walk outdoors with 0.9.17, and what changed after it (2027-01-02)
 

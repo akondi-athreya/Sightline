@@ -85,15 +85,15 @@ class SceneFrameFinderTest {
         }
     }
 
-    /** The model likes the biggest boxes, and outlines [thing], given as the upright picture shows it. */
-    private fun outlining(thing: DetectRect?, worth: Float = 3f) = CropRanker { _, boxes ->
+    /** The model likes big boxes, [bigger] says how much, and outlines [thing], given as the upright picture shows it. */
+    private fun outlining(thing: DetectRect?, worth: Float = 3f, bigger: Float = 0.5f) = CropRanker { _, boxes ->
         val side = SubjectFit.SIDE
         val middle = FloatArray(side * side) {
             val x = (it % side + 0.5f) / side
             val y = (it / side + 0.5f) / side
             if (thing != null && x in thing.left..thing.right && y in thing.top..thing.bottom) 0.9f else 0.05f
         }
-        Ratings(FloatArray(boxes.size) { 20f * boxes[it].width }, FloatArray(boxes.size) { worth }, middle)
+        Ratings(FloatArray(boxes.size) { bigger * boxes[it].width * boxes[it].height }, FloatArray(boxes.size) { worth }, middle)
     }
 
     @Test
@@ -122,6 +122,15 @@ class SceneFrameFinderTest {
         val wide = SceneFrameFinder(outlining(null)).find(scene(null), request)
         assertEquals(wide, SceneFrameFinder(outlining(DetectRect(0.7f, 0.05f, 0.95f, 0.15f))).find(scene(null), request))
         assertNull(SceneFrameFinder(outlining(DetectRect(0.4f, 0.4f, 0.6f, 0.6f), worth = 0f)).find(scene(null), request))
+    }
+
+    @Test
+    fun `the box stays wide when the model finds the close one much worse`() {
+        val request = FindRequest(visible, null)
+        val branch = DetectRect(0.42f, 0.4f, 0.6f, 0.62f)
+        fun find(thing: DetectRect?, bigger: Float) = SceneFrameFinder(outlining(thing, bigger = bigger)).find(scene(null), request)!!
+        assertEquals(find(null, 20f), find(branch, 20f))
+        assertTrue(find(null, 0.5f) != find(branch, 0.5f))
     }
 
     @Test

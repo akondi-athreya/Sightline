@@ -74,7 +74,7 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
         } ?: first.takeIf { request.asked }
         val told = best ?: first
         val chosen = best?.let { boxes[it].rotatedQuarterTurns(-scene.turns) }
-        val closer = if (chosen == null || person != null) null else closer(chosen, scene, ratings, request, pictureAspect)
+        val closer = if (chosen == null || person != null || ratings == null) null else closer(chosen, told, scene, boxes, ratings, request, pictureAspect)
         Trace.info(
             Trace.AREA_COACH,
             "finder.best",
@@ -87,18 +87,26 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
         return closer ?: chosen
     }
 
-    /** [chosen] brought close around what the phone points at; null when nothing stands out or they don't want that box again. */
+    /**
+     * [chosen], which is box [index], brought close around what the phone points at. Null when nothing stands out,
+     * they don't want that box again, or the model finds the nearest box it rated clearly worse framed.
+     */
     private fun closer(
         chosen: DetectRect,
+        index: Int,
         scene: SceneView,
-        ratings: Ratings?,
+        boxes: List<DetectRect>,
+        ratings: Ratings,
         request: FindRequest,
         pictureAspect: Float,
     ): DetectRect? {
-        val thing = ratings?.middle?.let(SubjectFit::outline)?.rotatedQuarterTurns(-scene.turns)
+        val thing = ratings.middle?.let(SubjectFit::outline)?.rotatedQuarterTurns(-scene.turns)
             ?.takeIf { SubjectFit.isAimedAt(it, request.visible) } ?: return null
-        return SubjectFit.around(thing, chosen, request, pictureAspect)
-            ?.takeIf { box -> request.avoid.none { alike(box, it) > SAME_BOX } }
+        return SubjectFit.around(thing, chosen, request, pictureAspect) { box ->
+            val seen = box.rotatedQuarterTurns(scene.turns)
+            val nearest = boxes.indices.maxBy { alike(boxes[it], seen) }
+            ratings.framing[nearest] >= ratings.framing[index] - WORSE_FRAMED && request.avoid.none { alike(box, it) > SAME_BOX }
+        }
     }
 
     private fun total(box: DetectRect, index: Int, ratings: Ratings?, person: DetectRect?, thing: DetectRect?): Float {
@@ -168,6 +176,9 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
 
         /** Between two boxes that look equally good, the bigger one keeps more of the sensor. */
         private const val SIZE_WEIGHT = 0.2f
+
+        /** Coming closer may cost this much framing. At 0.5 people's ratings don't drop (project_docs/04); 1 is tighter but they do. */
+        private const val WORSE_FRAMED = 0.5f
 
         /** Boxes more alike than this are the same photo to the eye. */
         private const val SAME_BOX = 0.55f
