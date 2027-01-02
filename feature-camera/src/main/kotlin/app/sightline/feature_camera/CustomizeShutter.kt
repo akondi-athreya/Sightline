@@ -89,14 +89,16 @@ internal fun CustomizeShutter(chosen: ShutterStyle, onChoose: (ShutterStyle) -> 
             .clickable(remember { MutableInteractionSource() }, null, enabled = false) { }
             .systemBarsPadding(),
     ) {
+        // All four looks are in sight on a low screen too.
         val low = maxHeight < 700.dp
+        val words = if (low) 26.dp else 30.dp
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             HandButton("Back", onBack, Modifier.align(Alignment.Start).padding(start = 12.dp), size = 30.dp)
-            HandText("Customize shutter", 44.dp, Modifier.align(Alignment.Start).padding(horizontal = 24.dp))
-            ShutterPicture(chosen, big, Modifier.padding(top = 12.dp).size(if (low) 132.dp else 184.dp).clearAndSetSemantics { })
+            HandText("Customize shutter", if (low) 36.dp else 44.dp, Modifier.align(Alignment.Start).padding(horizontal = 24.dp))
+            ShutterPicture(chosen, big, Modifier.padding(top = if (low) 4.dp else 12.dp).size(if (low) 96.dp else 184.dp).clearAndSetSemantics { })
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
                 for (one in ShutterPlay.entries) HandButton(
                     one.label,
@@ -107,7 +109,7 @@ internal fun CustomizeShutter(chosen: ShutterStyle, onChoose: (ShutterStyle) -> 
                     align = Alignment.Center,
                 )
             }
-            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).selectableGroup(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).selectableGroup(), verticalArrangement = Arrangement.spacedBy(if (low) 6.dp else 14.dp)) {
                 for (pair in ShutterStyle.entries.chunked(2)) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     for (style in pair) Column(
                         Modifier.weight(1f).selectable(style == chosen, role = Role.RadioButton) {
@@ -116,8 +118,8 @@ internal fun CustomizeShutter(chosen: ShutterStyle, onChoose: (ShutterStyle) -> 
                         },
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        ShutterPicture(style, small[style.ordinal], Modifier.size(if (low) 92.dp else 128.dp).clearAndSetSemantics { })
-                        HandText(style.label, 30.dp, Modifier.padding(top = 8.dp), color = if (style == chosen) Hand.Yellow else Hand.White)
+                        ShutterPicture(style, small[style.ordinal], Modifier.size(if (low) 72.dp else 128.dp).clearAndSetSemantics { })
+                        HandText(style.label, words, Modifier.padding(top = if (low) 2.dp else 8.dp), color = if (style == chosen) Hand.Yellow else Hand.White)
                     }
                 }
             }

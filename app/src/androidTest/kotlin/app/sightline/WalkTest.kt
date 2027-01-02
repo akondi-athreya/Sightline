@@ -357,7 +357,7 @@ class WalkTest {
         grantCameraPermission()
         app.sightline.feature_camera.IntroSeen.set(context)
         app.sightline.update.Updates.source = null
-        val kept = context.getSharedPreferences("sightline", Context.MODE_PRIVATE)
+        val kept = context.getSharedPreferences("camera-settings", Context.MODE_PRIVATE)
         fun pace() = Trace.snapshot().map(TraceReport::formatLine).filter { "loop.pace" in it }
         try {
             // First with the animations off, as the thing to compare with.
@@ -394,7 +394,9 @@ class WalkTest {
                         })
                     }
                     val from = SystemClock.elapsedRealtime()
-                    SystemClock.sleep(12_000)
+                    // Three, because the first counts from before the box.
+                    val lines = pace().size
+                    Walk.waitUntil("the speed", 60_000) { pace().size >= lines + 3 }
                     val rate = frames.get() * 1000f / (SystemClock.elapsedRealtime() - from)
                     goes.set(false)
                     Log.i("SightlineWalk", "shutter $style scale=$scale kept=${kept.getString("shutter", null)} screen=$rate ${pace().takeLast(3)}")
