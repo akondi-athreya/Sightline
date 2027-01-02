@@ -4,16 +4,16 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
-## Next
+## 0.9.17 — 2027-01-02
 
 - Hold the big button: it takes the photo and finds more good photos inside it. "Find more" does the same after a normal photo.
-- Each one can be kept from here, or taken again with "Go closer". The whole photo always stays.
+- Better yellow boxes for pets, food, night lights and small things.
 - Where to stand: an orange circle on the floor shows by itself when a few steps make a better photo. Switch it off under More.
-- "Wide" borrows your phone's own camera for phones that keep their wide lens to themselves.
+- "Wide" opens your phone's own camera, for phones that keep their wide lens to themselves.
+- Each photo inside a photo can be kept from here, or taken again with "Go closer". The whole photo always stays.
 - The tick at the zoom stops is one that every phone can play.
 - On the way to a photo the shutter takes what is in the yellow box.
-- The yellow box shows up for more good scenes: pets, night lights, cups and other things. It stays quiet on bare walls.
-- A small thing on a plain wall gets a tighter box.
+- A small thing on a plain wall gets a tighter box. Bare walls stay quiet.
 
 ## 0.9.16 — 2027-01-02
 
