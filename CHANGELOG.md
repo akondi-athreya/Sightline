@@ -6,14 +6,13 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 
 ## 0.9.16 — 2027-01-02
 
+- New zoom: a half circle around the shutter. Slide right to zoom in, left to zoom out.
+- Tap 2, 5 or 10 to jump there. Tap the yellow number to go back to 1x.
 - When a photo is taken, colour runs out of the box over the whole screen.
 - A photo from the shutter no longer shows an old yellow box with "Got it!".
 - Where to stand (trial): it asks you to tip the phone down when the circle is too low to see.
 
-## 0.9.15 — 2027-01-01
-
-- New zoom: a half circle around the shutter. Slide right to zoom in, left to zoom out.
-- Tap 2, 5 or 10 to jump there. Tap the yellow number to go back to 1x.
+(0.9.15 was never handed over.)
 
 ## 0.9.14 — 2027-01-01
 

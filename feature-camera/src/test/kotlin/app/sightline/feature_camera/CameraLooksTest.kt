@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -153,6 +154,7 @@ class CameraLooksTest {
         for ((name, qualifiers) in SCREENS + ("phone" to PHONE)) {
             val zoom = mutableStateOf(ZoomNow(1f, 1f, 10f))
             val asked = ArrayList<Float>()
+            var picture = 0
             val touch = object : ZoomTouch {
                 override fun sliding(on: Boolean) = Unit
                 override fun zoom(to: Float) {
@@ -168,6 +170,8 @@ class CameraLooksTest {
                 }
                 finger(view, at(0f, 0f), at(0f, 0f))
                 finger(view, at(10f, 40f), at(80f, 70f))
+                for (beside in listOf(48f, 51f)) finger(view, at(-20f, beside), at(-20f, beside))
+                assertEquals("the picture behind was touched on $name", 0, picture)
                 assertEquals("the shutter zoomed on $name", emptyList<Float>(), asked)
 
                 finger(view, at(0f), at(80f)) { look("$name-sliding", view) }
@@ -180,7 +184,7 @@ class CameraLooksTest {
                     at(arc.angleOf(mark, zoom.value.now) / ZoomArc.DEGREE).let { finger(view, it, it) }
                     assertEquals("$name, tapped", mark, zoom.value.now, 0f)
                 }
-            }) { Stage(remember { mutableStateOf(LoopState()) }, zoom = zoom.value, touch = touch) }
+            }) { Box(Modifier.clickable { picture++ }) { Stage(remember { mutableStateOf(LoopState()) }, zoom = zoom.value, touch = touch) } }
         }
         screen("zoom-wide") { Stage(remember { mutableStateOf(LoopState()) }, zoom = ZoomNow(1f, 0.6f, 10f)) }
         screen("zoom-between") { Stage(remember { mutableStateOf(LoopState(LoopPhase.GUIDING, guiding, Cue.RIGHT, 1)) }, zoom = ZoomNow(2.4f, 1f, 8f)) }

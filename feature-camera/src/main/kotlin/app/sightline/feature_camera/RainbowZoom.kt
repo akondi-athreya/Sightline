@@ -82,8 +82,6 @@ internal fun RainbowZoom(zoom: ZoomNow, radius: Dp, touch: ZoomTouch, modifier: 
     val hand by rememberUpdatedState(touch)
     val text = rememberTextMeasurer()
     val scope = rememberCoroutineScope()
-    val clear = with(LocalDensity.current) { CLEAR.toPx() }
-    val ring = remember(clear) { ring(clear) }
 
     var slide by remember { mutableStateOf<ZoomArc.Slide?>(null) }
     var angle by remember { mutableFloatStateOf(0f) }
@@ -121,7 +119,7 @@ internal fun RainbowZoom(zoom: ZoomNow, radius: Dp, touch: ZoomTouch, modifier: 
         Box(
             Modifier
                 .fillMaxSize()
-                .clip(ring)
+                .clip(Dome)
                 .testTag(SightlineTestTags.ZOOM)
                 .semantics {
                     contentDescription = "Zoom, now ${current.label}"
@@ -146,6 +144,11 @@ internal fun RainbowZoom(zoom: ZoomNow, radius: Dp, touch: ZoomTouch, modifier: 
                         down.consume()
                         fun seen(at: Offset) = Offset((at.x - size.width / 2f) / density, (at.y - size.height) / density)
                         val start = seen(down.position)
+                        if (start.getDistance() < CLEAR.value) {
+                            // Just beside the shutter: most likely meant for it, so neither the zoom nor the picture gets it.
+                            do { val event = awaitPointerEvent().also { all -> all.changes.forEach { it.consume() } } } while (event.changes.any { it.pressed })
+                            return@awaitEachGesture
+                        }
                         var last = start
                         var moving: ZoomArc.Slide? = null
                         try {
@@ -192,13 +195,8 @@ internal fun RainbowZoom(zoom: ZoomNow, radius: Dp, touch: ZoomTouch, modifier: 
 private val CLEAR = 52.dp
 private const val SLOP = 6f
 
-/** The part of the place that answers: a thick half ring around the shutter; outside it the picture gets the touch. */
-private fun ring(clear: Float) = GenericShape { size, _ ->
-    val middle = Offset(size.width / 2, size.height)
-    fillType = PathFillType.EvenOdd
-    addOval(Rect(middle, size.height))
-    addOval(Rect(middle, clear))
-}
+/** The part of the place that answers: round like the arc; outside it the picture gets the touch. */
+private val Dome = GenericShape { size, _ -> addOval(Rect(Offset(size.width / 2, size.height), size.height)) }
 
 private fun DrawScope.drawArc(
     radius: Float,

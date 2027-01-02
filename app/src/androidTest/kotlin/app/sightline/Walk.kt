@@ -111,10 +111,16 @@ internal object Walk {
     fun dragUp(up: Float, name: String, at: PointF) = drag(at, PointF(at.x, at.y - up), name)
 
     /** Slides along the half circle around the shutter: to the right is closer, to the left wider. */
-    fun slideZoom(aside: Float, name: String) {
+    fun slideZoom(aside: Float, name: String) = topOfZoom().let { drag(it, PointF(it.x + aside, it.y), name) }
+
+    fun tapZoom() {
+        topOfZoom().let { tap(it.x, it.y) }
+        SystemClock.sleep(1_500)
+    }
+
+    private fun topOfZoom(): PointF {
         val shutter = bounds("Take the photo now")
-        val top = PointF(shutter.exactCenterX(), shutter.exactCenterY() - 78 * context.resources.displayMetrics.density)
-        drag(top, PointF(top.x + aside, top.y), name)
+        return PointF(shutter.exactCenterX(), shutter.exactCenterY() - 74 * context.resources.displayMetrics.density)
     }
 
     fun bounds(text: String): Rect = Rect().also { find(text)!!.getBoundsInScreen(it) }

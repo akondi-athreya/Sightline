@@ -177,9 +177,9 @@ class WalkTest {
                 // The same way left brings it back, and so does a tap.
                 Walk.slideZoom(-50 * dp, "23-zoomed-out")
                 Walk.waitUntil("1x after the finger went left") { Walk.label("Zoom, now") == "Zoom, now 1×" }
-                Walk.press("Zoom, now", thenWait = 1_500)
+                Walk.tapZoom()
                 Walk.waitUntil("2x after a tap") { Walk.label("Zoom, now") == "Zoom, now 2×" }
-                Walk.press("Zoom, now", thenWait = 1_500)
+                Walk.tapZoom()
                 Walk.waitUntil("1x again") { Walk.label("Zoom, now") == "Zoom, now 1×" }
             }
 
