@@ -318,6 +318,39 @@ class WalkTest {
         }
     }
 
+    /** Asking for the best spot gives a circle, or one line that says why there is none. */
+    @Test
+    fun bestSpotAlwaysAnswers() {
+        grantCameraPermission()
+        app.sightline.feature_camera.IntroSeen.set(context)
+        app.sightline.update.Updates.source = null
+        val lines = app.sightline.feature_camera.StandLines.all
+        fun asked() = Trace.snapshot().map(TraceReport::formatLine).filter { "stand.asked" in it }
+        fun answered() = Walk.sees("to the circle") || Walk.sees("Step closer") || lines.any(Walk::sees)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            Walk.waitFor("Take the photo now")
+            SystemClock.sleep(4_000)
+            val picture = Walk.bounds("Camera picture")
+            for ((n, height) in listOf(0.7f, 0.25f).withIndex()) {
+                Walk.waitUntil("the button") { Walk.sees("Best spot") || Walk.sees("Stand here") }
+                val known = Walk.sees("Stand here")
+                Walk.press(if (known) "Stand here" else "Best spot", 0)
+                Walk.waitUntil("an answer") { answered() }
+                Walk.picture("70-best-spot-$n")
+                if (!known) {
+                    val before = asked().size
+                    Walk.tap(picture.exactCenterX(), picture.top + picture.height() * height)
+                    Walk.waitUntil("an answer in the log", 30_000) { asked().size > before }
+                    SystemClock.sleep(1_500)
+                    Walk.picture("71-best-spot-tapped-$n")
+                }
+                Log.i("SightlineWalk", "best spot: ${asked().lastOrNull()} ${Walk.words()}")
+                if (Walk.sees("Stop")) Walk.press("Stop")
+            }
+            Walk.waitUntil("the camera as before", 15_000) { Walk.sees("Best spot") || Walk.sees("Stand here") }
+        }
+    }
+
     /** However the camera was left, it looks for photos again once it is back. */
     @Test
     fun looksAgainAfterEveryWayBack() {

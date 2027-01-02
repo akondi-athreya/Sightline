@@ -87,6 +87,7 @@ import app.sightline.trace.Trace
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -95,6 +96,8 @@ internal const val PREVIEW_HEIGHT = 0.88f
 
 /** Blown up further than this, nothing is left of a photo. */
 private const val FURTHEST_ZOOM = 10f
+/** How long a line about the floor stays. */
+private const val LINE_MS = 5_000L
 private val ZOOM_TICKS = listOf(1f, 2f, 5f)
 
 /**
@@ -263,6 +266,13 @@ private fun Camera(
 
     val loop = driver.state.collectAsState()
     val stand = driver.stand.collectAsState()
+    val standSays by driver.standSays.collectAsState()
+    LaunchedEffect(standSays) {
+        if (standSays.line != null && !standSays.pointing) {
+            delay(LINE_MS)
+            driver.standLineRead()
+        }
+    }
     val forgotten by driver.forgotten.collectAsState()
     LaunchedEffect(forgotten) { preview.keepScreenOn = !forgotten }
     val ratio by session.zoomRatio.collectAsState()
@@ -360,7 +370,7 @@ private fun Camera(
     Box(Modifier.fillMaxSize()) {
         CameraLayout(
             // Words wait while a thumb zooms or sets the light; they would be in the way.
-            cue = if (driver.adjusting) Cue.NONE else loop.value.cue,
+            cue = if (driver.adjusting || standSays.pointing) Cue.NONE else loop.value.cue,
             lastPhoto = rememberSmallPhoto(lastPhoto),
             zoom = ratio?.takeIf { capabilities?.canZoom == true || session.wideRatio != null }
                 ?.let { ZoomNow(if (session.isWide) it * (session.wideRatio ?: 1f) else it, widest(), furthest()) },
@@ -377,13 +387,22 @@ private fun Camera(
                 else -> null
             },
             turns = driver.turns,
+            spot = when {
+                closer != null || capturing || !standHere -> null
+                standSays.pointing || loop.value.walk?.asked == true -> "Stop" to driver::stopStanding
+                session.activeLensFacing == CameraSelector.LENS_FACING_FRONT -> null
+                standSays.better -> "Stand here" to driver::askWhereToStand
+                else -> "Best spot" to driver::askWhereToStand
+            },
         ) {
             CameraPicture(preview, driver, loop, grid, spot, stand, fixed = closer != null, onPinch = { factor -> zoomTo((session.zoomRatio.value ?: 1f) * factor) })
         }
 
         if (closer != null) Wanted(wanted, closer.state.boxes[closer.frame], onCloserDone, Modifier.align(Alignment.TopStart))
-        else if (!driver.adjusting) stand.value?.let {
-            StandWords(it, Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 24.dp, end = 96.dp, top = 8.dp))
+        else if (!driver.adjusting) {
+            val place = Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 24.dp, end = 96.dp, top = 8.dp)
+            val now = stand.value
+            if (now != null) StandWords(now, place) else standSays.line?.let { StandLine(it, place) }
         }
 
         if (driver.clip != null) HandText(
@@ -424,6 +443,7 @@ internal fun CameraLayout(
     turns: Int = 0,
     onHold: () -> Unit = {},
     extra: Pair<String, () -> Unit>? = null,
+    spot: Pair<String, () -> Unit>? = null,
     picture: @Composable () -> Unit,
 ) {
     Box(Modifier.fillMaxSize()) {
@@ -461,6 +481,20 @@ internal fun CameraLayout(
                     .width(88.dp)
                     .turnedFor(turns)
                     .testTag(SightlineTestTags.FIND_MORE),
+            )
+            // The same corner on the other side, above Flip.
+            if (spot != null) HandButton(
+                text = spot.first,
+                onClick = spot.second,
+                size = 26.dp,
+                color = StandOrange,
+                align = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 10.dp, bottom = 100.dp)
+                    .width(88.dp)
+                    .turnedFor(turns)
+                    .testTag(SightlineTestTags.BEST_SPOT),
             )
         }
         if (onMore != null) HandButton(
@@ -533,10 +567,15 @@ private fun CameraPicture(
 
             override val lit get() = spot.open
 
-            override fun tapped(at: Offset) = spot.tap(at, near)
+            override fun tapped(at: Offset) {
+                if (!driver.standSays.value.pointing) return spot.tap(at, near)
+                val (x, y) = at.x / area.width to at.y / area.height
+                driver.mapping().toPicture(DetectRect(x, y, x, y)).let { driver.standFor(it.left, it.top) }
+            }
 
             override fun tappedTwice() {
                 if (fixed) return
+                if (driver.standSays.value.pointing) driver.stopStanding()
                 spot.clear()
                 if (box != null) driver.dismiss()
                 driver.look()

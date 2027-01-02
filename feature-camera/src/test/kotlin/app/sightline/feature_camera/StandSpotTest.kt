@@ -76,4 +76,48 @@ class StandSpotTest {
         assertNull("no step to take", asked(listOf(someone(1.6f, 25f)), fit = 1.5f, down = 25f))
         assertNull("too far", asked(listOf(someone(18f, 3f)), down = 3f))
     }
+
+    private val full = 0.626f to 0.626f
+
+    @Test
+    fun `a tap on the ground leads halfway to whatever stands there`() {
+        val spot = StandSpot()
+        val foot = high(6f, 0f, 8f)
+        val goal = spot.tapped(emptyList(), 0.5f, foot, hold(8f), focal, whole, full)!!
+        spot.start(goal, hold(8f), focal)
+        assertEquals(4, spot.now(goal.subject, hold(8f), focal, whole)!!.steps)
+        assertEquals(6f, spot.distance, 0.1f)
+        assertEquals(3f, spot.walk, 0.1f)
+        // The photo is around it, with the foot just inside.
+        assertEquals(0.5f, goal.photo.cx, 0.001f)
+        assertTrue(foot in goal.photo.top..goal.photo.bottom && goal.photo.bottom - foot < goal.photo.height * 0.2f)
+        // A photo made half as big is there to be walked up to.
+        spot.aim(4f)
+        spot.now(goal.subject, hold(8f), focal, whole)
+        assertEquals(4.5f, spot.walk, 0.1f)
+    }
+
+    @Test
+    fun `a tap on somebody means their feet`() {
+        val far = someone(6f, 8f)
+        val goal = StandSpot().tapped(listOf(far), 0.5f, far.box.cy, hold(8f), focal, whole, full)!!
+        assertEquals(far.box, goal.subject)
+        assertTrue(goal.fit > 1.5f)
+        assertEquals(far.box, StandSpot().nearby(listOf(far), hold(8f), focal, whole, full)?.subject)
+    }
+
+    @Test
+    fun `every no says why`() {
+        fun why(y: Float, down: Float, things: List<Found> = emptyList()): NoSpot? = StandSpot().run {
+            assertNull(tapped(things, 0.5f, y, hold(down), focal, whole, full))
+            why
+        }
+        assertEquals(NoSpot.NOT_FLOOR, why(0.2f, 5f))
+        assertEquals(NoSpot.TOO_FAR, why(high(20f, 0f, 3f), 3f))
+        assertEquals(NoSpot.NEAR, why(high(1.2f, 0f, 40f), 40f))
+        assertEquals(NoSpot.TRAFFIC, why(0.7f, 8f, listOf(Found("car", 0.45f, DetectRect(0.1f, 0.4f, 0.3f, 0.5f)))))
+        val spot = StandSpot()
+        assertNull(spot.nearby(listOf(Found("cup", 0.9f, DetectRect(0.4f, 0.4f, 0.5f, 0.5f))), hold(8f), focal, whole, full))
+        assertEquals(NoSpot.NOTHING_KNOWN, spot.why)
+    }
 }

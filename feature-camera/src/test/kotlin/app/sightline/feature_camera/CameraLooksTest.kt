@@ -256,6 +256,10 @@ class CameraLooksTest {
         for ((name, qualifiers) in SCREENS + ("phone" to PHONE)) screen("stand-$name", qualifiers) {
             Stage(remember { mutableStateOf(LoopState(LoopPhase.GUIDING, guiding, Cue.GOOD, 1)) }, stand = Stand(ring, 3, name == "small"), extra = "Find more" to {})
         }
+        for ((name, qualifiers) in SCREENS + ("phone" to PHONE)) screen("stand-ask-$name", qualifiers) {
+            Stage(remember { mutableStateOf(LoopState()) }, best = "Stop" to {}, line = NoSpot.TRAFFIC.line)
+        }
+        screen("stand-better") { Stage(remember { mutableStateOf(LoopState(cue = Cue.TRY_ELSEWHERE)) }, best = "Stand here" to {}, extra = "Find more" to {}) }
         for (turns in listOf(1, 3)) screen("more-side$turns") { Stage(remember { mutableStateOf(LoopState()) }, turns = turns, extra = "Find more" to {}) }
         screen("closer") {
             Stage(remember { mutableStateOf(LoopState(LoopPhase.GUIDING, null, Cue.FIND_AGAIN, 1)) })
@@ -335,10 +339,10 @@ class CameraLooksTest {
     private fun Stage(state: LoopState) = Stage(remember { mutableStateOf(state) })
 
     @Composable
-    private fun Stage(loop: State<LoopState>, behind: Bitmap? = null, turns: Int = 0, spot: LightSpot? = null, zoom: ZoomNow = ZoomNow(1f, 1f, 10f), touch: ZoomTouch = NoTouch, stand: Stand? = null, extra: Pair<String, () -> Unit>? = null, onShutter: () -> Unit = {}, onHold: () -> Unit = {}) {
+    private fun Stage(loop: State<LoopState>, behind: Bitmap? = null, turns: Int = 0, spot: LightSpot? = null, zoom: ZoomNow = ZoomNow(1f, 1f, 10f), touch: ZoomTouch = NoTouch, stand: Stand? = null, extra: Pair<String, () -> Unit>? = null, best: Pair<String, () -> Unit>? = "Best spot" to {}, line: String? = null, onShutter: () -> Unit = {}, onHold: () -> Unit = {}) {
         val photo = remember { behind ?: picture() }
         val state = loop.value
-        CameraLayout(state.cue, if (turns == 0 && spot == null) remember { Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF6A8CA8.toInt()) } } else null, zoom, true, {}, onShutter, touch, {}, {}, turns, onHold, extra) {
+        CameraLayout(state.cue, if (turns == 0 && spot == null) remember { Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF6A8CA8.toInt()) } } else null, zoom, true, {}, onShutter, touch, {}, {}, turns, onHold, extra, best) {
             Box(Modifier.fillMaxWidth().fillMaxHeight(PREVIEW_HEIGHT)) {
                 Image(photo.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 Spotlight(loop, { loop.value.box }, false, Modifier.fillMaxSize())
@@ -347,6 +351,7 @@ class CameraLooksTest {
             }
         }
         if (stand != null) StandWords(stand, Modifier.statusBarsPadding().padding(start = 24.dp, end = 96.dp, top = 8.dp))
+        if (line != null) StandLine(line, Modifier.statusBarsPadding().padding(start = 24.dp, end = 96.dp, top = 8.dp))
     }
 
     private fun screen(name: String, qualifiers: String = PHONE, text: Float = 1f, during: (View, Float) -> Unit = { _, _ -> }, content: @Composable () -> Unit): Bitmap {

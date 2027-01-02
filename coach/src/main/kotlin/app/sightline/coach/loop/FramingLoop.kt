@@ -114,20 +114,20 @@ class FramingLoop(
 
     /**
      * The user wants to walk up to [box], seen in [picture] at [zoom], and photograph it from there.
-     * The phone may point anywhere by now.
+     * The phone may point anywhere by now. [subject] is what stands on the floor there, if that is known.
      */
-    fun goCloser(box: DetectRect, picture: ScenePicture, zoom: Float): List<LoopEffect> {
+    fun goCloser(box: DetectRect, picture: ScenePicture, zoom: Float, subject: DetectRect? = null): List<LoopEffect> {
         if (!box.hasFiniteCoordinates() || box.width <= 0f || box.height <= 0f) return emptyList()
         reset()
         chosen = box
         boxId++
         captureTries = 0
         baseZoom = zoom
-        way = Way(null, asked = true, zoom = zoom)
+        way = Way(subject, asked = true, zoom = zoom)
         tracker.begin(picture, zoom, anywhere = true, subject = box)
         log("closer", describe(box))
         setPhase(LoopPhase.GUIDING, Cue.NONE)
-        state = state.copy(boxId = boxId, walk = Walk(null, 1f, true))
+        state = state.copy(boxId = boxId, walk = Walk(subject, 1f, true))
         return listOf(LoopEffect.SetZoom(zoom))
     }
 

@@ -14,6 +14,7 @@ import app.sightline.camera.analysis.AnalysisFrame
 import app.sightline.camera.session.CameraSession
 import app.sightline.coach.ViewMapping
 import app.sightline.coach.detect.DetectRect
+import app.sightline.coach.detect.Found
 import app.sightline.coach.detect.PersonFinder
 import app.sightline.coach.find.CropModel
 import app.sightline.coach.find.SceneFrameFinder
@@ -33,8 +34,16 @@ import app.sightline.trace.Trace
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
+
+/**
+ * @property better something known stands there that looks better from nearer by.
+ * @property pointing the next tap on the picture says what to walk to.
+ * @property line what to tell the user.
+ */
+data class StandSays(val better: Boolean = false, val pointing: Boolean = false, val line: String? = null)
 
 /**
  * Joins the camera, the motion sensor and [FramingLoop].
@@ -68,6 +77,11 @@ class LoopDriver(
 
     /** Where on the floor to stand for a better photo, while that is known. */
     val stand: StateFlow<Stand?> = mutableStand.asStateFlow()
+
+    private val mutableStandSays = MutableStateFlow(StandSays())
+
+    /** What the camera has to say about that circle, while there is none. */
+    val standSays: StateFlow<StandSays> = mutableStandSays.asStateFlow()
 
     /** False when the user doesn't want to be shown where to stand. */
     @Volatile
@@ -124,6 +138,8 @@ class LoopDriver(
         strain.stop()
         tilt.stop()
         letGo()
+        askStand = null
+        mutableStandSays.value = StandSays()
         mutableStand.value = null
         mutableForgotten.value = false
         asks.add { it.reset(); emptyList() }
@@ -142,14 +158,17 @@ class LoopDriver(
     }
 
     /** Another lens: nothing seen so far still holds. */
-    fun otherLens() = ask { it.reset(); emptyList() }
+    fun otherLens() {
+        stopStanding()
+        ask { it.reset(); emptyList() }
+    }
 
     fun look() = ask { it.look(); emptyList() }
 
     fun dismiss() = ask { it.dismiss() }
 
     /** What a finger can be busy with; no photo is taken by itself meanwhile. */
-    enum class Hand { BOX, ZOOM, LIGHT }
+    enum class Hand { BOX, ZOOM, LIGHT, SPOT }
 
     private val busy = java.util.Collections.synchronizedSet(HashSet<Hand>())
 
@@ -170,7 +189,78 @@ class LoopDriver(
     /** How far the phone turned between two moments of the system clock; null without a gyroscope. */
     fun turnedBetween(fromNs: Long, toNs: Long): PhoneTurn? = motion.turns.between(fromNs, toNs)
 
-    fun resize(box: DetectRect) = ask { it.resize(box); emptyList() }
+    fun resize(box: DetectRect) = ask {
+        it.resize(box)
+        resized = true
+        emptyList()
+    }
+
+    /** The user wants to know where to stand. Without a known thing in sight, a tap on the ground says for what. */
+    fun askWhereToStand() {
+        val better = mutableStandSays.value.better
+        if (better) askStand = Ask(null) else pointing(true)
+        ask { emptyList() }
+    }
+
+    /** A tap at [x], [y] of the picture, after [StandSays.pointing] asked for one. */
+    fun standFor(x: Float, y: Float) {
+        askStand = Ask(x to y)
+        ask { emptyList() }
+    }
+
+    fun stopStanding() {
+        val walking = mutableState.value.walk?.asked == true
+        pointing(false)
+        if (walking) dismiss()
+    }
+
+    /** The line has been up long enough to be read. */
+    fun standLineRead() = mutableStandSays.update { if (it.pointing) it else it.copy(line = null) }
+
+    /** No photo is taken by itself while the user looks for the place to tap. */
+    private fun pointing(on: Boolean, line: String? = if (on) NoSpot.NOTHING_KNOWN.line else null) {
+        mutableStandSays.value = StandSays(pointing = on, line = line)
+        hold(Hand.SPOT, on)
+    }
+
+    private class Ask(val at: Pair<Float, Float>?)
+
+    @Volatile
+    private var askStand: Ask? = null
+    private var resized = false
+
+    private fun answer(ask: Ask, scene: Scene, picture: ScenePicture, zoom: Float): List<LoopEffect> {
+        if (loop.state.phase == LoopPhase.CAPTURING) return emptyList()
+        val hold = scene.held
+        val focal = scene.focal
+        val cannot = scene.cannotStand
+        val goal = if (cannot != null || hold == null || focal == null) null else ask.at.let { at ->
+            if (at == null) spot.nearby(scene.all, hold, focal, mapping().visible, fullPhoto())
+            else spot.tapped(scene.all, at.first, at.second, hold, focal, mapping().visible, fullPhoto())
+        }
+        val why = cannot ?: spot.why
+        Trace.info(Trace.AREA_COACH, "stand.asked", (if (ask.at == null) "known" else "tapped") + (goal?.let { " fit=" + it.fit } ?: " no=$why") + " things=" + scene.all.joinToString { it.kind })
+        if (goal == null || hold == null || focal == null) {
+            // Another tap may do better, except where no tap can.
+            val again = why != null && why !in HOPELESS
+            main.post { if (!closed) pointing(again, why?.line) }
+            return emptyList()
+        }
+        main.post { if (!closed) pointing(false) }
+        val effects = loop.goCloser(goal.photo, picture, zoom, goal.subject)
+        stoodBox = loop.state.boxId
+        spot.start(goal, hold, focal)
+        return effects
+    }
+
+    /** The size of a photo that fills the screen, as shares of the picture, in the shape the user wants. */
+    private fun fullPhoto(): Pair<Float, Float> {
+        val seen = mapping().visible
+        val wide = seen.width * FramingLoop.FILL_WIDTH
+        val high = seen.height * FramingLoop.FILL_HEIGHT
+        val ratio = (shape?.ratio ?: PICTURE_ASPECT) / PICTURE_ASPECT
+        return if (wide / ratio <= high) wide to wide / ratio else high * ratio to high
+    }
 
     fun userZoom(ratio: Float) = ask { it.onUserZoom(ratio); emptyList() }
 
@@ -293,11 +383,16 @@ class LoopDriver(
         // Times from the picture itself: when the app was held up, the loop must see the gap.
         lastTimeMs = frame.timestampMs
         clip?.frame(gray, frame.timestampMs, zoom, sensed)
+        askStand?.let {
+            askStand = null
+            carryOut(answer(it, scene, ScenePicture(gray), zoom))
+        }
         val effects = loop.onFrame(LoopFrame(ScenePicture(gray), frame.timestampMs, zoom, scene, sensed))
         if (scene.looked) {
             clip?.look(frame.colour(CropModel.SIDE), loop.state.box)
             Trace.info(Trace.AREA_COACH, "look.took", (SystemClock.elapsedRealtime() - scene.lookedAt).toString() + " ms")
         }
+        if (scene.looked) hint(scene)
         mutableStand.value = whereToStand(scene)
         mutableState.value = loop.state
         carryOut(effects)
@@ -306,6 +401,18 @@ class LoopDriver(
 
     private var stoodBox = 0
     private var saidAt = 0L
+
+    /** After every look: is there something known that is worth walking up to? */
+    private fun hint(scene: Scene) {
+        if (!showsWhereToStand || loop.state.walk != null) return
+        val hold = scene.held
+        val focal = scene.focal
+        val cannot = scene.cannotStand
+        val goal = if (cannot != null || hold == null || focal == null) null else spot.nearby(scene.all, hold, focal, mapping().visible, fullPhoto())
+        val why = if (goal != null) null else cannot ?: spot.why
+        Trace.info(Trace.AREA_COACH, "stand.hint", (goal?.let { "fit=" + it.fit } ?: "no=$why") + " things=" + scene.all.joinToString { it.kind })
+        mutableStandSays.update { it.copy(better = goal != null) }
+    }
 
     private fun whereToStand(scene: Scene): Stand? {
         val state = loop.state
@@ -316,6 +423,10 @@ class LoopDriver(
         }
         val hold = scene.held ?: return null
         val focal = scene.focal ?: return null
+        if (resized) {
+            resized = false
+            if (walk.asked) spot.aim(walk.left)
+        }
         val stand = spot.now(walk.subject, hold, focal, mapping().visible)
         if (SystemClock.elapsedRealtime() - saidAt > SAY_EVERY_MS) {
             saidAt = SystemClock.elapsedRealtime()
@@ -384,12 +495,26 @@ class LoopDriver(
         val focal: Float? = session.lensReach?.takeIf { Lens.isSane(it / (session.wideRatio?.takeIf { session.isWide } ?: 1f)) }
             ?.times(session.zoomRatio.value ?: 1f)
 
+        val all: List<Found> get() = seen?.all.orEmpty()
+
+        /** What keeps this phone, held like this, from knowing where the floor is. */
+        val cannotStand: NoSpot? get() = when {
+            isFront() -> NoSpot.SELFIE
+            turns != 0 || session.displayTurns != 0 -> NoSpot.SIDEWAYS
+            held == null || focal == null -> NoSpot.NO_SENSOR
+            else -> null
+        }
+
         override fun standing(box: DetectRect, fit: Float): DetectRect? {
             // Only for a phone held upright: on its side the floor is where the buttons are.
-            if (!showsWhereToStand || isFront() || turns != 0 || session.displayTurns != 0) return null
+            if (!showsWhereToStand || cannotStand != null) return null
             val hold = held ?: return null
             val lens = focal ?: return null
-            val found = spot.standing(seen?.all.orEmpty(), box, fit, hold, lens) ?: return null
+            val found = spot.standing(all, box, fit, hold, lens)
+            if (found == null) {
+                Trace.info(Trace.AREA_COACH, "stand.none", "fit=" + fit + " no=" + spot.why)
+                return null
+            }
             stoodBox = loop.state.boxId + if (loop.state.walk == null) 1 else 0
             Trace.info(Trace.AREA_COACH, "stand.found", "fit=" + fit + " things=" + seen?.all?.joinToString { it.kind })
             return found
@@ -406,6 +531,8 @@ class LoopDriver(
             2 -> IntArray(pixels.size) { pixels[pixels.size - 1 - it] }
             else -> IntArray(pixels.size) { pixels[it % side * side + side - 1 - it / side] }
         }
+
+        private val HOPELESS = setOf(NoSpot.NO_SENSOR, NoSpot.SELFIE, NoSpot.SIDEWAYS, NoSpot.TRAFFIC)
 
         private const val SAY_EVERY_MS = 1_000L
 

@@ -89,7 +89,7 @@ How the model was trained: [tools/aesthetic/picker](../tools/aesthetic/picker/RE
 ## Several frames in one photo
 
 `SeveralFrames` rates about 450 boxes within the whole photo, then looks at the best dozen as photos of their
-own. A frame has to reach `GOOD` = 1.0, which is stricter than the yellow box: most parts of a photo are not
+own. A frame has to reach `GOOD` = 0.8, which is stricter than the yellow box: most parts of a photo are not
 photos themselves. Measured on a computer with the picker's 105 good and 82 dull COCO photos:
 
 | model, limit | good photos with a frame | frames per good photo | dull photos with a frame |
@@ -109,7 +109,18 @@ small things from the picker's own test photos), because 1.2 found nothing in th
 | 1.0 | 55% | 1.15 | 8% |
 | 1.2 (0.9.17) | 47% | 0.88 | 6% |
 
-1.0 is the middle way. The owner's three photos had 0.67 at best, so no sensible limit finds a frame there.
+And 160 outdoor photos from Open Images (not sorted into good and dull):
+
+| limit | photos with a frame | frames per photo |
+| --- | --- | --- |
+| 0.6 | 69% | 1.48 |
+| 0.8 | 65% | 1.26 |
+| 1.0 | 55% | 0.96 |
+| 1.2 (0.9.17) | 48% | 0.76 |
+
+0.8 is where looser stops helping. On the owner's walk, holding found frames once in seven times; two of the
+misses (a house with a creeper, a street) had 0.83 at best. A dull photo gets a frame more often than at 1.0,
+which costs little here: the user asked for frames, picks them by hand, and the whole photo is always kept.
 A phone gives the same values as the computer (2.24 against 2.29 for the best frame of the same photo).
 
 Measure again whenever the model changes: the scale of worth moves with it.

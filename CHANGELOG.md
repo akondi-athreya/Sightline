@@ -6,9 +6,10 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 
 ## Next
 
+- New button "Best spot": tap where a tree, a pot or a person meets the ground, and an orange circle shows where to stand. If there is none, it says why.
+- Hold the big button: it finds frames in more photos, outdoors too.
 - The "Wide" button is gone. Wide is in the rainbow, left of 1x, on phones that share their wide lens with apps.
 - More phones get that: also those that offer the wide lens through a second camera that zooms out by itself.
-- Hold the big button: it finds more frames in photos taken at home.
 - The speed in a report no longer counts the time you were away from the camera, and it says what lay over the camera and for how long.
 - A touch that was cut off by leaving the app can no longer hold back the next photo.
 
