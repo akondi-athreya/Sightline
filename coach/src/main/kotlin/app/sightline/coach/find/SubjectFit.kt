@@ -32,9 +32,12 @@ internal object SubjectFit {
     /** Air on each side, as a share of the thing. */
     private const val AIR = 0.2f
 
-    /** What cutting the thing, or the air around it, costs against the size of the box: between shapes, the whole thing wins. */
-    private const val CUTTING = 2f
+    /** What air missing around the thing costs against the size of the box. */
     private const val CUTTING_AIR = 0.5f
+
+    /** A box this close to the chosen one in size is not worth the change. */
+    private const val CLEARLY_SMALLER = 0.95f
+    private const val AS_WHOLE = 0.01f
 
     /** The box around the outlined thing, or null when nothing stands out. */
     fun outline(middle: FloatArray): DetectRect? {
@@ -67,9 +70,16 @@ internal object SubjectFit {
 
     /**
      * The smallest allowed box that holds [thing] with some air, as near to [chosen] as that allows, so a thing that
-     * was off the middle of the photo stays there. Everything in shares of the picture as the camera gives it.
+     * was off the middle of the photo stays there. Null when every smaller box would show less of the thing than
+     * [chosen] does, or is not [fine]. Everything in shares of the picture as the camera gives it.
      */
-    fun around(thing: DetectRect, chosen: DetectRect, request: FindRequest, pictureAspect: Float): DetectRect? {
+    fun around(
+        thing: DetectRect,
+        chosen: DetectRect,
+        request: FindRequest,
+        pictureAspect: Float,
+        fine: (DetectRect) -> Boolean,
+    ): DetectRect? {
         val view = request.visible
         val left = max(view.left, thing.left - AIR * thing.width)
         val right = min(view.right, thing.right + AIR * thing.width)
@@ -84,9 +94,11 @@ internal object SubjectFit {
             val x = place(left, right, width, chosen.cx)
             val y = place(top, bottom, height, chosen.cy)
             DetectRect(x, y, x + width, y + height)
+        }.filter { box ->
+            box.width * box.height < CLEARLY_SMALLER * chosen.width * chosen.height &&
+                partInside(box, thing) >= partInside(chosen, thing) - AS_WHOLE && fine(box)
         }.minByOrNull { box ->
-            box.width * box.height + CUTTING * max(0f, 0.97f - partInside(box, thing)) +
-                CUTTING_AIR * (1f - partInside(box, DetectRect(left, top, right, bottom)))
+            box.width * box.height + CUTTING_AIR * (1f - partInside(box, DetectRect(left, top, right, bottom)))
         }
     }
 

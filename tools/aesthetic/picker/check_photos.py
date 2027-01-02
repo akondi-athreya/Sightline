@@ -6,7 +6,8 @@
 Needs Python 3.11+ and: pip install numpy pillow ai-edge-litert
 Reads the two model files from this repository's coach/src/main/assets.
 
-It follows SceneFrameFinder.kt and SubjectFit.kt for a phone held upright. "old" is 0.9.17's rules, "new" today's.
+It follows SceneFrameFinder.kt and SubjectFit.kt for a phone held upright. "0.9.17" is that version's rules, "aimed"
+keeps to the middle of the screen, "closer" also comes close around the thing there, as the app does now.
 The photos are finished ones, so each is treated as if the camera were pointed at its middle.
 """
 import pathlib, sys
@@ -101,7 +102,7 @@ def outline(m, view):
     return g if aimed else None
 
 
-def fit(g, chosen, aspect, view):
+def fit(g, chosen, aspect, view, C, framing, index):
     w, h = g[2] - g[0], g[3] - g[1]
     q = np.array([max(view[0], g[0] - .2 * w), max(.01, g[1] - .2 * h), min(view[2], g[2] + .2 * w), min(.99, g[3] + .2 * h)]); best = None
     if q[2] <= q[0] or q[3] <= q[1]: return None
@@ -111,9 +112,11 @@ def fit(g, chosen, aspect, view):
     for shape in SHAPES.values():
         r = shape / aspect; narrow, widest = widths(r, view); w = min(max(q[2] - q[0], (q[3] - q[1]) * r, narrow), widest); h = w / r
         x = place(q[0], q[2], w, (chosen[0] + chosen[2]) / 2); y = place(q[1], q[3], h, (chosen[1] + chosen[3]) / 2); b = np.array([x, y, x + w, y + h])
-        cost = area(b) + 2 * max(0, .97 - shared(b, g) / area(g)) + .5 * (1 - shared(b, q) / area(q))
+        nearest = (shared(C, b) / (area(C) + area(b) - shared(C, b))).argmax()
+        if area(b) >= .95 * area(chosen) or shared(b, g) < shared(chosen, g) - .01 * area(g) or framing[nearest] < framing[index] - .5: continue
+        cost = area(b) + .5 * (1 - shared(b, q) / area(q))
         if best is None or cost < best[0]: best = cost, b
-    return best[1]
+    return None if best is None else best[1]
 
 
 def choose(C, r, person, thing, subjects, view, new):
@@ -144,10 +147,10 @@ def main(folder):
         if rest: main_ = max(rest, key=lambda o: o[1] * area(o[2]) ** .5)[0]; thing = together([b for k, _, b in rest if k == main_])
         subjects = [b for k, s, b in rest if s >= .5 and k not in HOUSEHOLD]; g = outline(m, view)
         print(f"\nphoto {n}: {im.width}x{im.height} person={person is not None} thing={thing is not None} middle={m.max():.2f} outline={'none' if g is None else np.round(g, 2).tolist()}")
-        for name, new in (("old", False), ("new", True)):
+        for name, new, close in (("0.9.17", 0, 0), ("aimed ", 1, 0), ("closer", 1, 1)):
             k, shown, need = choose(C, r, person, thing, subjects, view, new); b = C[k]
-            if new and person is None and g is not None:
-                closer = fit(g, b, aspect, view); b = b if closer is None else closer
+            if close and person is None and g is not None:
+                closer = fit(g, b, aspect, view, C, r[:, 0], k); b = b if closer is None else closer
             off = np.hypot(((b[0] + b[2]) / 2 - .5) / (view[2] - view[0]), (b[1] + b[3]) / 2 - .5)
             kept = "" if g is None else f" kept={shared(b, g) / area(g):.2f}"
             print(f"  {name}: shown={'yes' if shown else 'no '} worth={r[k, 1]:.2f}/{need:.2f} box={np.round(b, 2).tolist()} size={area(b):.2f} off={off:.2f}{kept}")
