@@ -337,7 +337,7 @@ class WalkTest {
                 Walk.press(if (known) "Stand here" else "Best spot", 0)
                 Walk.waitUntil("an answer") { answered() }
                 Walk.picture("70-best-spot-$n")
-                if (!known) {
+                if (!known && Walk.sees("Tap where")) {
                     val before = asked().size
                     Walk.tap(picture.exactCenterX(), picture.top + picture.height() * height)
                     Walk.waitUntil("an answer in the log", 30_000) { asked().size > before }

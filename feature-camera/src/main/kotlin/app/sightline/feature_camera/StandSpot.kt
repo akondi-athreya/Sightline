@@ -31,6 +31,7 @@ data class Stand(val ring: List<Pair<Float, Float>>, val steps: Int, val isBelow
 /** Why there is no circle: [line] is for the user, the name for the log. */
 internal enum class NoSpot(val line: String) {
     NO_SENSOR("This phone can't measure the ground"),
+    NO_LENS("This phone can't measure the ground"),
     SELFIE("Only with the back camera"),
     SIDEWAYS("Hold the phone upright for this"),
     TRAFFIC("Traffic here. Better stay where you are"),
@@ -129,6 +130,9 @@ internal class StandSpot(private val aspect: Float = LoopDriver.PICTURE_ASPECT) 
         return no(first ?: NoSpot.NOTHING_KNOWN)
     }
 
+    /** Never an answer, only whether [why] is traffic. */
+    fun traffic(seen: List<Found>): Goal? = no(if (seen.any { it.kind in TRAFFIC }) NoSpot.TRAFFIC else NoSpot.NOTHING_KNOWN)
+
     /** Somebody tapped [x], [y]: the thing that stands there, or else the ground itself, to get twice as close to. */
     fun tapped(seen: List<Found>, x: Float, y: Float, hold: Hold, focal: Float, visible: DetectRect, full: Pair<Float, Float>): Goal? {
         nearby(seen, hold, focal, visible, full, x to y)?.let { return it }
@@ -182,7 +186,7 @@ internal class StandSpot(private val aspect: Float = LoopDriver.PICTURE_ASPECT) 
         if (spot.walk < Floor.STEP_M / 2) return null
         val middle = lens.show(spot.middle)
         val ring = spot.ring.map { lens.show(it) }.takeIf { all -> all.all { it != null } }.orEmpty().filterNotNull().map { (x, y) -> x to y * aspect }
-        return Stand(ring, maxOf(1, (spot.walk / Floor.STEP_M).roundToInt()), middle == null || middle.second * aspect > visible.bottom)
+        return Stand(ring, maxOf(1, (spot.walk / Floor.STEP_M).roundToInt()), middle == null || middle.second * aspect > visible.top + visible.height * CLEAR)
     }
 
     /** Lengths in picture widths. */
@@ -203,6 +207,9 @@ internal class StandSpot(private val aspect: Float = LoopDriver.PICTURE_ASPECT) 
         const val SURE = 0.5f
         const val NEAREST_M = 1.5f
         const val CLOSEST_M = 1f
+
+        /** Lower on the screen than this, the big button hides the circle. */
+        const val CLEAR = 0.9f
 
         /** Less than this is as well done by zooming. */
         const val WORTH_WALKING = 1.5f

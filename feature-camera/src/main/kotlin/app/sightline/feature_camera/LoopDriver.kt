@@ -197,8 +197,7 @@ class LoopDriver(
 
     /** The user wants to know where to stand. Without a known thing in sight, a tap on the ground says for what. */
     fun askWhereToStand() {
-        val better = mutableStandSays.value.better
-        if (better) askStand = Ask(null) else pointing(true)
+        askStand = Ask(null)
         ask { emptyList() }
     }
 
@@ -235,15 +234,16 @@ class LoopDriver(
         val focal = scene.focal
         val cannot = scene.cannotStand
         val goal = if (cannot != null || hold == null || focal == null) null else ask.at.let { at ->
-            if (at == null) spot.nearby(scene.all, hold, focal, mapping().visible, fullPhoto())
+            if (at == null) (if (mutableStandSays.value.better) spot.nearby(scene.all, hold, focal, mapping().visible, fullPhoto()) else spot.traffic(scene.all))
             else spot.tapped(scene.all, at.first, at.second, hold, focal, mapping().visible, fullPhoto())
         }
         val why = cannot ?: spot.why
         Trace.info(Trace.AREA_COACH, "stand.asked", (if (ask.at == null) "known" else "tapped") + (goal?.let { " fit=" + it.fit } ?: " no=$why") + " things=" + scene.all.joinToString { it.kind })
         if (goal == null || hold == null || focal == null) {
             // Another tap may do better, except where no tap can.
-            val again = why != null && why !in HOPELESS
-            main.post { if (!closed) pointing(again, why?.line) }
+            val again = why !in HOPELESS
+            // Nothing was pointed at yet, so nothing was wrong with it either.
+            main.post { if (!closed) pointing(again, (if (again && ask.at == null) NoSpot.NOTHING_KNOWN else why)?.line) }
             return emptyList()
         }
         main.post { if (!closed) pointing(false) }
@@ -485,8 +485,8 @@ class LoopDriver(
         override val thing: DetectRect? get() = seen?.thing
         override val subjects: List<DetectRect> get() = seen?.subjects.orEmpty()
 
-        /** Null on a phone that can't feel its tilt. */
-        val held: Hold? by lazy {
+        /** Null on a phone that can't feel its tilt. Asked at once: after a slow look the moment would be forgotten. */
+        val held: Hold? = run {
             val offset = if (session.picturesUseSensorClock) 0L else SystemClock.elapsedRealtimeNanos() - System.nanoTime()
             tilt.at(frame.timestampMs * 1_000_000 + offset)
         }
@@ -501,7 +501,8 @@ class LoopDriver(
         val cannotStand: NoSpot? get() = when {
             isFront() -> NoSpot.SELFIE
             turns != 0 || session.displayTurns != 0 -> NoSpot.SIDEWAYS
-            held == null || focal == null -> NoSpot.NO_SENSOR
+            held == null -> NoSpot.NO_SENSOR
+            focal == null -> NoSpot.NO_LENS
             else -> null
         }
 
@@ -532,7 +533,7 @@ class LoopDriver(
             else -> IntArray(pixels.size) { pixels[it % side * side + side - 1 - it / side] }
         }
 
-        private val HOPELESS = setOf(NoSpot.NO_SENSOR, NoSpot.SELFIE, NoSpot.SIDEWAYS, NoSpot.TRAFFIC)
+        private val HOPELESS = setOf(NoSpot.NO_SENSOR, NoSpot.NO_LENS, NoSpot.SELFIE, NoSpot.SIDEWAYS, NoSpot.TRAFFIC)
 
         private const val SAY_EVERY_MS = 1_000L
 
