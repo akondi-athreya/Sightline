@@ -16,8 +16,9 @@ import kotlin.math.min
  * @property framing how well the box is framed, compared with other boxes of the same picture.
  * @property worth how much it is worth a photo at all, comparable between pictures. Bare walls come out
  *   near -1, see [SceneFrameFinder.WORTH_A_PHOTO] for what is good.
+ * @property middle the outline of whatever is in the middle of the picture, see [SubjectFit.outline]; null when not asked for.
  */
-class Ratings(val framing: FloatArray, val worth: FloatArray)
+class Ratings(val framing: FloatArray, val worth: FloatArray, val middle: FloatArray? = null)
 
 /** Rates boxes of one picture. Null when it cannot look at this picture. */
 fun interface CropRanker {
@@ -72,16 +73,32 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
                 .maxByOrNull { totals[it] }
         } ?: first.takeIf { request.asked }
         val told = best ?: first
+        val chosen = best?.let { boxes[it].rotatedQuarterTurns(-scene.turns) }
+        val closer = if (chosen == null || person != null) null else closer(chosen, scene, ratings, request, pictureAspect)
         Trace.info(
             Trace.AREA_COACH,
             "finder.best",
             String.format(
-                Locale.ROOT, "of %d boxes, framing=%s worth=%s needs=%.2f asked=%s person=%s second=%s",
+                Locale.ROOT, "of %d boxes, framing=%s worth=%s needs=%.2f asked=%s person=%s second=%s closer=%s",
                 boxes.size, ratings?.framing?.get(told), ratings?.worth?.get(told), needed(told), request.asked, person != null,
-                best != null && best != first,
+                best != null && best != first, closer != null,
             ),
         )
-        return best?.let { boxes[it].rotatedQuarterTurns(-scene.turns) }
+        return closer ?: chosen
+    }
+
+    /** [chosen] brought close around what the phone points at; null when nothing stands out or they don't want that box again. */
+    private fun closer(
+        chosen: DetectRect,
+        scene: SceneView,
+        ratings: Ratings?,
+        request: FindRequest,
+        pictureAspect: Float,
+    ): DetectRect? {
+        val thing = ratings?.middle?.let(SubjectFit::outline)?.rotatedQuarterTurns(-scene.turns)
+            ?.takeIf { SubjectFit.isAimedAt(it, request.visible) } ?: return null
+        return SubjectFit.around(thing, chosen, request, pictureAspect)
+            ?.takeIf { box -> request.avoid.none { alike(box, it) > SAME_BOX } }
     }
 
     private fun total(box: DetectRect, index: Int, ratings: Ratings?, person: DetectRect?, thing: DetectRect?): Float {

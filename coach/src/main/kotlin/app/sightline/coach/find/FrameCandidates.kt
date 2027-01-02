@@ -28,13 +28,9 @@ object FrameCandidates {
         for (shape in request.shape?.let(::listOf) ?: FrameShape.entries) {
             // Width over height as shares of the picture.
             val ratio = shape.ratio / pictureAspect
-            val widest = minOf(
-                request.visible.width * 0.98f,
-                request.visible.height * 0.86f * ratio,
-                1f - 2 * EDGE,
-                (1f - 2 * EDGE) * ratio,
-            )
-            val narrowest = maxOf(MIN_WIDTH, MIN_HEIGHT * ratio).coerceAtMost(widest)
+            val widths = widths(request, ratio)
+            val widest = widths.endInclusive
+            val narrowest = widths.start
             for (size in 0 until SIZES) {
                 val width = widest + (narrowest - widest) * size / (SIZES - 1)
                 val height = width / ratio
@@ -43,6 +39,17 @@ object FrameCandidates {
             }
         }
         return out
+    }
+
+    /** Narrowest to widest allowed box whose width is [ratio] times its height, both as shares of the picture. */
+    fun widths(request: FindRequest, ratio: Float): ClosedFloatingPointRange<Float> {
+        val widest = minOf(
+            request.visible.width * 0.98f,
+            request.visible.height * 0.86f * ratio,
+            1f - 2 * EDGE,
+            (1f - 2 * EDGE) * ratio,
+        )
+        return maxOf(MIN_WIDTH, MIN_HEIGHT * ratio).coerceAtMost(widest)..widest
     }
 
     private fun addPlaces(out: MutableList<DetectRect>, visible: DetectRect, width: Float, height: Float) {

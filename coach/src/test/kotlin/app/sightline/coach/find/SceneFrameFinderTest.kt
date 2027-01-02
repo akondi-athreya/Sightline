@@ -85,6 +85,53 @@ class SceneFrameFinderTest {
         }
     }
 
+    /** The model likes the biggest boxes, and outlines [thing], given as the upright picture shows it. */
+    private fun outlining(thing: DetectRect?, worth: Float = 3f) = CropRanker { _, boxes ->
+        val side = SubjectFit.SIDE
+        val middle = FloatArray(side * side) {
+            val x = (it % side + 0.5f) / side
+            val y = (it / side + 0.5f) / side
+            if (thing != null && x in thing.left..thing.right && y in thing.top..thing.bottom) 0.9f else 0.05f
+        }
+        Ratings(FloatArray(boxes.size) { 20f * boxes[it].width }, FloatArray(boxes.size) { worth }, middle)
+    }
+
+    @Test
+    fun `the box comes close around what the phone points at, however it is held`() {
+        for (turns in 0..3) for (shape in listOf(null, FrameShape.NINE_SIXTEEN)) {
+            val held = object : SceneView {
+                override val gray = if (turns % 2 == 0) GrayImage(96, 128, FloatArray(96 * 128)) else GrayImage(128, 96, FloatArray(96 * 128))
+                override val subject: DetectRect? = null
+                override val turns = turns
+            }
+            val branch = DetectRect(0.42f, 0.4f, 0.6f, 0.62f)
+            val request = FindRequest(visible, shape)
+            val wide = SceneFrameFinder(outlining(null)).find(held, request)!!
+            val box = SceneFrameFinder(outlining(branch)).find(held, request)!!
+            val seen = box.rotatedQuarterTurns(turns)
+            assertTrue("$turns $seen", seen.left < branch.left && seen.right > branch.right && seen.top < branch.top && seen.bottom > branch.bottom)
+            assertTrue("$turns $box in $wide", box.width * box.height < 0.7f * wide.width * wide.height)
+            assertTrue("$box", box.isValid() && box.width >= FrameCandidates.MIN_WIDTH - 0.001f && box.height >= FrameCandidates.MIN_HEIGHT - 0.001f)
+            assertTrue("$box", FrameShape.entries.any { kotlin.math.abs(box.width * 0.75f / box.height - it.ratio) < 0.002f })
+        }
+    }
+
+    @Test
+    fun `a thing at the edge doesn't pull the box in, and coming closer never brings a box to a dull scene`() {
+        val request = FindRequest(visible, null)
+        val wide = SceneFrameFinder(outlining(null)).find(scene(null), request)
+        assertEquals(wide, SceneFrameFinder(outlining(DetectRect(0.7f, 0.05f, 0.95f, 0.15f))).find(scene(null), request))
+        assertNull(SceneFrameFinder(outlining(DetectRect(0.4f, 0.4f, 0.6f, 0.6f), worth = 0f)).find(scene(null), request))
+    }
+
+    @Test
+    fun `asking again after the close box brings another one`() {
+        val finder = SceneFrameFinder(outlining(DetectRect(0.4f, 0.4f, 0.6f, 0.6f)))
+        val first = finder.find(scene(null), FindRequest(visible, null, asked = true))!!
+        val second = finder.find(scene(null), FindRequest(visible, null, asked = true, avoid = listOf(first)))!!
+        assertTrue("$first $second", first != second && kotlin.math.abs(first.width * first.height - second.width * second.height) > 0.05f)
+    }
+
     @Test
     fun `a dull view with a small thing in it gets a tighter box around the thing`() {
         val bottle = DetectRect(0.45f, 0.5f, 0.55f, 0.72f)
