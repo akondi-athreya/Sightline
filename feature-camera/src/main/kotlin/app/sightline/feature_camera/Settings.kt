@@ -21,6 +21,10 @@ internal class Settings(context: Context) {
         get() = kept.getBoolean("stand-here", true)
         set(on) = kept.edit().putBoolean("stand-here", on).apply()
 
+    var shutter: ShutterStyle
+        get() = kept.getString("shutter", null).let { name -> ShutterStyle.entries.firstOrNull { it.name == name } ?: ShutterStyle.PETALS }
+        set(style) = kept.edit().putString("shutter", style.name).apply()
+
     /** Null is Auto. */
     var shape: FrameShape?
         get() = kept.getString("shape", null).let { name -> FrameShape.entries.firstOrNull { it.name == name } }

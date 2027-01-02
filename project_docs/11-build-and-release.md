@@ -22,12 +22,22 @@ first time the stable key shipped (0.9.5); after that updates install normally.
 
 ## CI: `.github/workflows/android.yml`
 
-1. **Assemble and test**: debug build and all unit tests.
-2. **Walk through on a basic / mid / flagship phone** (main, nightly, or started by hand): Android 9
-   with 2 cores and 2 GB, Android 12, Android 16. `.github/emulator.sh` installs the app, runs
-   `WalkTest` (a first visit: intro, photos, editing, deleting, a hot phone) and the self-test, and
-   prints results, app log and frame times in the job log.
-3. **Save the screenshots** (started by hand only): one commit on the branch `ci-results`.
+1. **Assemble and test**: debug build and all unit tests. Every push to the pull request.
+2. **Walk through on a virtual phone** (by hand, or nightly on main): the phones are in `.github/phones.json`.
+   `.github/emulator.sh` installs the very APKs of step 1, runs `WalkTest` and the self-test, random taps and
+   a real update, and prints results, app log and frame times in the job log.
+3. **Save the screenshots** (by hand only): one commit on the branch `ci-results`.
+
+### How much to test (the owner's rule, 2027-01-02: runs cost time and tokens)
+
+- While building: only the computer tests that touch the change. No virtual phone for a small fix.
+- A risky change (camera, saving photos, speed): one phone, only the tests for it:
+  `gh api -X POST .../dispatches -f ref=<branch> -f 'inputs[phones]=basic' -f 'inputs[tests]=WalkTest#bestSpotAlwaysAnswers'`
+- All four, once, when the owner says build: `-f 'inputs[version]=0.9.18'`. It is shared if all pass.
+- One fails: fix it, run only that phone and test again, then share without another run:
+  `-f 'inputs[passed]=<first run> <second run>' -f 'inputs[version]=0.9.18'`. Every phone must have passed in
+  one of them; the code of the last run is built, so its commit count is the `versionCode`.
+  All four again only when the fix touches something they all depend on.
 
 Virtual phones prove that it works on those Android versions and screen sizes, not how fast a real
 phone is.
@@ -48,12 +58,11 @@ Robolectric draws the real screens and decodes real JPEGs; the loop runs in simu
 
 - When a test build is opened it reads `update.json` from the GitHub release `test-app`, and offers a newer
   version in a pop-up. "Update" downloads it, checks it and hands it to Android, which closes the app.
-- To ship one: raise `sightline.versionName`, write its points in `CHANGELOG.md` (the pop-up shows the
-  first four), push, and start the workflow by hand. After all virtual phones pass, `.github/share.sh`
-  builds a small APK (`-Psightline.forPhones`, arm only) and uploads it. The files are public.
-- The owner's rule (2027-01-02): no version for every small change. Changes collect under "Next" in
-  `CHANGELOG.md`, and the name is raised only after the owner has checked the version they have. Until then,
-  runs started by hand only test: `share.sh` skips a version name that is already out.
+- To ship one: start the workflow with a `version` (above). `.github/share.sh` builds a small APK
+  (`-Psightline.forPhones`, arm only) and uploads it. The files are public. Then give "## Next" in
+  `CHANGELOG.md` that name and raise `sightline.versionName`; the pop-up shows the first four points.
+- The owner's rule (2027-01-02): a version only when the owner asks for one. Until then changes collect
+  under "Next".
 - The debug key is public, so the signature proves nothing. The app takes files only over https from that
   one release, and only when size, SHA-256, app name and version match `update.json`.
 - `versionCode` is the commit count: merge with a merge commit. A squash would lower it, and phones

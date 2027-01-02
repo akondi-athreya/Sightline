@@ -78,6 +78,7 @@ import app.sightline.camera.session.CameraSession
 import app.sightline.coach.detect.DetectRect
 import app.sightline.coach.loop.Cue
 import app.sightline.coach.loop.FrameShape
+import app.sightline.coach.loop.FramingLoop
 import app.sightline.coach.loop.LoopPhase
 import app.sightline.coach.loop.LoopState
 import app.sightline.core_ui.hand.Hand
@@ -174,10 +175,12 @@ private fun Camera(
     val session = remember(preview, owner) { CameraSession(context, owner, preview) }
     val capture by rememberUpdatedState(onCapture)
     var capturing by remember { mutableStateOf(false) }
+    val shutter = remember { ShutterMotion() }
 
     val driver = remember(session) {
         lateinit var made: LoopDriver
         made = LoopDriver(context.applicationContext, session) { ask ->
+            shutter.snap(auto = true)
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             scope.launch {
                 capturing = true
@@ -229,6 +232,8 @@ private fun Camera(
     var grid by remember { mutableStateOf(settings.grid) }
     var shape by remember { mutableStateOf(settings.shape) }
     var moreOpen by remember { mutableStateOf(false) }
+    var style by remember { mutableStateOf(settings.shutter) }
+    var choosing by remember { mutableStateOf(false) }
     var changing by remember { mutableStateOf(false) }
     val spot = remember(session) { LightSpot { session.light.reach } }
     val capabilities by session.capabilities.collectAsState()
@@ -243,7 +248,7 @@ private fun Camera(
     // Behind a share sheet or another box of Android's the camera still runs, but nobody is aiming it.
     val life by owner.lifecycle.currentStateFlow.collectAsState()
     val inFront = life.isAtLeast(Lifecycle.State.RESUMED)
-    val coveredBy = if (moreOpen) "more" else if (covered) "popup" else if (!inFront) "another app" else null
+    val coveredBy = if (moreOpen) "more" else if (choosing) "shutter styles" else if (covered) "popup" else if (!inFront) "another app" else null
     val active = coveredBy == null
     LaunchedEffect(driver, coveredBy) { driver.coveredBy = coveredBy }
     var standHere by remember { mutableStateOf(settings.standHere) }
@@ -265,6 +270,15 @@ private fun Camera(
     }
 
     val loop = driver.state.collectAsState()
+    LaunchedEffect(driver, shutter) {
+        driver.state.collect { now ->
+            val box = now.box
+            if (now.phase == LoopPhase.LOCKED) shutter.aimAt(1f, 0f, 0f)
+            else if (now.phase == LoopPhase.GUIDING && box != null) driver.mapping().toView(box).let { seen ->
+                shutter.aimAt(FramingLoop.closeness(box, LoopDriver.PICTURE_ASPECT), (seen.cx - 0.5f) / 0.33f, (seen.cy - 0.5f) / 0.12f)
+            } else shutter.noAim()
+        }
+    }
     val stand = driver.stand.collectAsState()
     val standSays by driver.standSays.collectAsState()
     LaunchedEffect(standSays) {
@@ -339,6 +353,7 @@ private fun Camera(
         if (loop.value.walk != null && loop.value.box != null) return driver.takeBox()
         if (closer != null) return view.tick()
         Trace.info(Trace.AREA_UI, "tap.shutter", "shape=" + (shape?.label ?: "auto"))
+        shutter.snap()
         capturing = true
         driver.userCapture()
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -354,6 +369,7 @@ private fun Camera(
         if (closer != null) return takeNow()
         if (capturing || changing || opening != Opening.READY) return
         Trace.info(Trace.AREA_UI, "hold.shutter", "")
+        shutter.snap()
         capturing = true
         driver.userCapture()
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -379,6 +395,12 @@ private fun Camera(
             onShutter = ::takeNow,
             onHold = ::takeForFrames,
             zoomTouch = zoomTouch,
+            // Its own photo is the best moment of all, so it isn't grey then.
+            shutter = ShutterLook(
+                style, shutter,
+                running = active && loop.value.cue != Cue.TOO_HOT,
+                grey = !capturing && (opening != Opening.READY || changing),
+            ),
             onFlip = if (closer == null && session.canFlipLens && capabilities != null) ({ changeLens { session.switchLens() } }) else null,
             onMore = if (closer == null) ({ moreOpen = true }) else null,
             extra = when {
@@ -421,9 +443,19 @@ private fun Camera(
                 })
                 add(MoreItem("Where to stand", if (standHere) "On" else "Off") { standHere = !standHere })
                 add(MoreItem("Grid", if (grid) "On" else "Off") { grid = !grid })
+                add(MoreItem("Customize shutter") { choosing = true })
                 addAll(extras(driver))
             },
             onClose = { moreOpen = false },
+        )
+
+        if (choosing) CustomizeShutter(
+            chosen = style,
+            onChoose = {
+                style = it
+                settings.shutter = it
+            },
+            onBack = { choosing = false },
         )
     }
 }
@@ -438,6 +470,7 @@ internal fun CameraLayout(
     onPhotos: () -> Unit,
     onShutter: () -> Unit,
     zoomTouch: ZoomTouch,
+    shutter: ShutterLook,
     onMore: (() -> Unit)?,
     onFlip: (() -> Unit)? = null,
     turns: Int = 0,
@@ -464,6 +497,7 @@ internal fun CameraLayout(
                 onShutter = onShutter,
                 onHold = onHold,
                 zoomTouch = zoomTouch,
+                shutter = shutter,
                 onFlip = onFlip,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp),
                 turns = turns,

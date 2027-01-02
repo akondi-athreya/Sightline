@@ -333,6 +333,15 @@ class CameraLooksTest {
         }
     }
 
+    @Test
+    fun `choosing a shutter fits every screen`() {
+        for ((name, qualifiers) in SCREENS + ("phone" to PHONE)) {
+            val style = mutableStateOf(ShutterStyle.PETALS)
+            screen("shutters-$name", qualifiers) { CustomizeShutter(style.value, { style.value = it }, {}) }
+        }
+        screen("shutters-large-text", PHONE, text = 1.5f) { CustomizeShutter(ShutterStyle.LINE, {}, {}) }
+    }
+
     private fun draw(name: String, state: LoopState, qualifiers: String = PHONE) = screen(name, qualifiers) { Stage(state) }
 
     @Composable
@@ -342,7 +351,7 @@ class CameraLooksTest {
     private fun Stage(loop: State<LoopState>, behind: Bitmap? = null, turns: Int = 0, spot: LightSpot? = null, zoom: ZoomNow = ZoomNow(1f, 1f, 10f), touch: ZoomTouch = NoTouch, stand: Stand? = null, extra: Pair<String, () -> Unit>? = null, best: Pair<String, () -> Unit>? = "Best spot" to {}, line: String? = null, onShutter: () -> Unit = {}, onHold: () -> Unit = {}) {
         val photo = remember { behind ?: picture() }
         val state = loop.value
-        CameraLayout(state.cue, if (turns == 0 && spot == null) remember { Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF6A8CA8.toInt()) } } else null, zoom, true, {}, onShutter, touch, {}, {}, turns, onHold, extra, best) {
+        CameraLayout(state.cue, if (turns == 0 && spot == null) remember { Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF6A8CA8.toInt()) } } else null, zoom, true, {}, onShutter, touch, ShutterLook(ShutterStyle.PETALS, remember { ShutterMotion() }), {}, {}, turns, onHold, extra, best) {
             Box(Modifier.fillMaxWidth().fillMaxHeight(PREVIEW_HEIGHT)) {
                 Image(photo.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 Spotlight(loop, { loop.value.box }, false, Modifier.fillMaxSize())

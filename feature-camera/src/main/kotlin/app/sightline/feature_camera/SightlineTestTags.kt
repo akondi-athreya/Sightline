@@ -12,6 +12,7 @@ object SightlineTestTags {
     const val WORDS = "sightline.viewfinder.words"
     const val STATUS_PANEL = "sightline.viewfinder.status"
     const val FIND_MORE = "sightline.viewfinder.findmore"
+    const val SHUTTER_STYLES = "sightline.viewfinder.shutterstyles"
     const val BEST_SPOT = "sightline.viewfinder.bestspot"
     const val FRAMES = "sightline.frames"
     const val INTRO = "sightline.intro"

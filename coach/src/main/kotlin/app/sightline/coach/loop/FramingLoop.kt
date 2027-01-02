@@ -633,6 +633,10 @@ class FramingLoop(
         private const val DARK_LEVEL = 18.0
 
         private const val MIDDLE_IN = 0.04f
+
+        /** How close [box] is to the middle of a picture [aspect] wide for its height: 1 is there, 0 is far off. */
+        fun closeness(box: DetectRect, aspect: Float): Float =
+            (1 - (hypot(box.cx - 0.5f, (box.cy - 0.5f) / aspect) - MIDDLE_IN) / 0.4f).coerceIn(0f, 1f)
         private const val MIDDLE_OUT = 0.06f
         private const val MIDDLE_MS = 180L
         private const val MIDDLE_LOST = 0.14f

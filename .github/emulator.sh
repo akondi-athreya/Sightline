@@ -7,8 +7,8 @@ OUT=emulator-artifacts
 APP=app.sightline
 mkdir -p "$OUT"
 
-adb install -r -t app/build/outputs/apk/debug/app-debug.apk || exit 1
-adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk || exit 1
+adb install -r -t phones/app-debug.apk || exit 1
+adb install -r -t phones/app-debug-androidTest.apk || exit 1
 # A computer that draws the screen in software is not a phone: fewer pixels for the slower ones, and
 # no "isn't responding" boxes about the system itself. A frozen Sightline is still looked for below.
 sdk=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
@@ -24,9 +24,13 @@ curl -fsS --retry 4 --max-time 60 -o several.jpg https://s3.amazonaws.com/images
 adb push several.jpg /data/local/tmp/several.jpg > /dev/null; adb shell chmod 644 /data/local/tmp/several.jpg
 adb logcat -G 16M
 adb logcat -c
-for test in WalkTest SidewaysTest SelfTestInstrumentedTest; do
+# All of it, or only what TESTS names, like "WalkTest#firstVisit SidewaysTest": then no random taps and no update.
+TESTS=${TESTS:-all}; TESTS=${TESTS//,/ }
+ALL="WalkTest SidewaysTest SelfTestInstrumentedTest"
+if [ "$TESTS" = all ]; then only=$ALL; else only=$TESTS; fi
+for test in $only; do
   # Gravity along the phone's side: someone holds it sideways.
-  if [ "$test" = SidewaysTest ]; then timeout 30 adb emu sensor set acceleration 9.81:0:0; fi
+  if [ "${test%%#*}" = SidewaysTest ]; then timeout 30 adb emu sensor set acceleration 9.81:0:0; fi
   timeout 600 adb shell am instrument -w -r -e class "$APP.$test" \
     "$APP.test/androidx.test.runner.AndroidJUnitRunner" > "$OUT/instrument-$test.txt"
   if [ $? -eq 124 ]; then
@@ -38,7 +42,7 @@ for test in WalkTest SidewaysTest SelfTestInstrumentedTest; do
     timeout 60 adb exec-out screencap -p > "$OUT/stuck-$test.png"
     timeout 60 adb shell am force-stop "$APP"
   fi
-  if [ "$test" = SidewaysTest ]; then timeout 30 adb emu sensor set acceleration 0:9.81:0; fi
+  if [ "${test%%#*}" = SidewaysTest ]; then timeout 30 adb emu sensor set acceleration 0:9.81:0; fi
   grep -v 'STATUS: \(class\|current\|id\|numtests\)' "$OUT/instrument-$test.txt"
 done
 cat "$OUT"/instrument-*.txt > "$OUT/instrument.txt"
@@ -46,12 +50,14 @@ cat "$OUT"/instrument-*.txt > "$OUT/instrument.txt"
 timeout 60 adb logcat -d -v threadtime > "$OUT/logcat.txt"
 timeout 60 adb logcat -c
 
+if [ "$TESTS" = all ]; then
 # Random taps and swipes: nothing may crash or freeze.
 timeout 600 adb shell monkey -p "$APP" -s 7 --throttle 120 --pct-syskeys 0 --pct-rotation 0 -v 2000 > "$OUT/monkey.txt" 2>&1
 echo "== random taps"; grep -E "CRASH|ANR|NOT RESPONDING|Short Msg|Long Msg|Events injected|finished|aborted|^// +at " "$OUT/monkey.txt" | head -40
 
 timeout 60 adb logcat -d -v threadtime > "$OUT/logcat-taps.txt"
 grep -A25 "FATAL EXCEPTION\|ANR in app.sightline" "$OUT/logcat-taps.txt" | cut -c1-250 | head -80
+fi
 timeout 60 adb shell dumpsys gfxinfo "$APP" > "$OUT/gfxinfo.txt"
 timeout 60 adb shell dumpsys media.camera > "$OUT/camera.txt"
 for part in walk originals selftest session; do
@@ -59,8 +65,8 @@ for part in walk originals selftest session; do
 done
 
 # A real update to the next version, which ends the app and so the test too.
-NEXT=next/app-debug.apk
-if [ -f "$NEXT" ]; then
+NEXT=phones/next/app-debug.apk
+if [ "$TESTS" = all ] && [ -f "$NEXT" ]; then
   old=$(adb shell dumpsys package "$APP" | grep -o -m1 'versionCode=[0-9]*' | cut -d= -f2)
   want=$((old + 1))
   size=$(stat -c %s "$NEXT"); sum=$(sha256sum "$NEXT" | cut -d' ' -f1)
@@ -98,9 +104,9 @@ echo "== camera warnings"; grep -E " [EW] ([^ ]*[Cc]amera|CXCP|ImageCapture|Buff
 echo "== camera log"; grep -E " (CXCP|CameraX|ImageCapture|CaptureSession|Camera3-|EmulatedCamera|CameraService|TakePicture)[^ ]* *:| [EW] [^ ]*[Cc]amera" "$OUT/logcat.txt" | cut -c1-330 | grep -v "^.*SightlineCapture.*	at" | grep -v "UseCaseCameraState\|RequestControlImpl\|UseCase \|resolveSpecs" | tail -200
 echo "== frames"; head -40 "$OUT/gfxinfo.txt"
 
-if ! grep -q "Monkey finished" "$OUT/monkey.txt"; then echo "RANDOM TAPS FAILED" >> "$OUT/instrument.txt"; fi
-if grep -q "ANR in app.sightline" "$OUT/logcat.txt" "$OUT/logcat-taps.txt"; then echo "RANDOM TAPS FAILED: Sightline froze" >> "$OUT/instrument.txt"; fi
-if grep -q 'UPDATE FAILED\|RANDOM TAPS FAILED\|FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || [ "$(grep -c 'OK (' "$OUT/instrument.txt")" -ne 3 ]; then
+if [ "$TESTS" = all ] && ! grep -q "Monkey finished" "$OUT/monkey.txt"; then echo "RANDOM TAPS FAILED" >> "$OUT/instrument.txt"; fi
+if grep -q "ANR in app.sightline" $(ls "$OUT"/logcat*.txt); then echo "RANDOM TAPS FAILED: Sightline froze" >> "$OUT/instrument.txt"; fi
+if grep -q 'UPDATE FAILED\|RANDOM TAPS FAILED\|FAILURES!!!\|INSTRUMENTATION_FAILED\|Process crashed' "$OUT/instrument.txt" || [ "$(grep -c 'OK (' "$OUT/instrument.txt")" -ne "$(wc -w <<< "$only")" ]; then
   echo "EMULATOR CHECK FAILED"
   exit 1
 fi

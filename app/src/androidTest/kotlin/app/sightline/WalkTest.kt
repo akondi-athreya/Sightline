@@ -351,6 +351,66 @@ class WalkTest {
         }
     }
 
+    /** Every look of the big button: choose it, see it kept, take a photo with it, and see what it costs. */
+    @Test
+    fun shutterStyles() {
+        grantCameraPermission()
+        app.sightline.feature_camera.IntroSeen.set(context)
+        app.sightline.update.Updates.source = null
+        val kept = context.getSharedPreferences("sightline", Context.MODE_PRIVATE)
+        fun pace() = Trace.snapshot().map(TraceReport::formatLine).filter { "loop.pace" in it }
+        try {
+            // First with the animations off, as the thing to compare with.
+            for ((scale, style) in listOf("0" to "Paper petals", "1" to "Paper petals", "1" to "Dot planet", "1" to "Living line", "1" to "Shape shifter")) {
+                val name = "80-" + style.replace(' ', '-') + "-" + scale
+                Walk.shell("settings put global animator_duration_scale $scale")
+                SystemClock.sleep(1_000)
+                ActivityScenario.launch(MainActivity::class.java).use {
+                    Walk.waitFor("Take the photo now")
+                    Walk.press("More")
+                    Walk.press("Customize shutter")
+                    Walk.waitFor(style)
+                    Walk.press(style)
+                    Walk.press("Find several", 1_500)
+                    Walk.picture("$name-chosen")
+                    Walk.back()
+                    Walk.waitFor("Take the photo now")
+                }
+                // Another start of the app still has it.
+                ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                    Walk.waitFor("Take the photo now")
+                    val picture = Walk.bounds("Camera picture")
+                    Walk.tap(picture.exactCenterX(), picture.exactCenterY())
+                    Walk.tap(picture.exactCenterX(), picture.exactCenterY())
+                    SystemClock.sleep(3_000)
+                    val frames = java.util.concurrent.atomic.AtomicInteger()
+                    val goes = java.util.concurrent.atomic.AtomicBoolean(true)
+                    scenario.onActivity {
+                        android.view.Choreographer.getInstance().postFrameCallback(object : android.view.Choreographer.FrameCallback {
+                            override fun doFrame(time: Long) {
+                                frames.incrementAndGet()
+                                if (goes.get()) android.view.Choreographer.getInstance().postFrameCallback(this)
+                            }
+                        })
+                    }
+                    val from = SystemClock.elapsedRealtime()
+                    SystemClock.sleep(12_000)
+                    val rate = frames.get() * 1000f / (SystemClock.elapsedRealtime() - from)
+                    goes.set(false)
+                    Log.i("SightlineWalk", "shutter $style scale=$scale kept=${kept.getString("shutter", null)} screen=$rate ${pace().takeLast(3)}")
+                    val before = photos()
+                    Walk.press("Take the photo now")
+                    Walk.picture("$name-clicked")
+                    Walk.waitUntil("a photo with $style", 45_000) { photos() > before }
+                }
+            }
+            assertTrue("SHIFTER" == kept.getString("shutter", null))
+        } finally {
+            Walk.shell("settings put global animator_duration_scale 0")
+            kept.edit().remove("shutter").commit()
+        }
+    }
+
     /** However the camera was left, it looks for photos again once it is back. */
     @Test
     fun looksAgainAfterEveryWayBack() {

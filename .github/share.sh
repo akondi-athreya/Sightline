@@ -1,9 +1,24 @@
 #!/usr/bin/env bash
-# Builds the test app for phones and puts it where the app's update pop-up looks (the release
-# "test-app"). Does nothing when this version name is there already.
+# Builds the test app for phones as version $VERSION and puts it where the app's update pop-up looks (the
+# release "test-app"). With $PASSED (run numbers), every virtual phone must have passed in one of those
+# runs, and the code of the last one is what gets built; nothing is tested again.
 set -euo pipefail
+# In one piece, because the checkout below may bring another version of this very file.
+{
 TAG=test-app
-name=$(grep '^sightline.versionName=' gradle.properties | cut -d= -f2)
+name=$VERSION
+[[ "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a version: $name"; exit 1; }
+if [ -n "${PASSED:-}" ]; then
+  good=""
+  for run in ${PASSED//,/ }; do
+    good+=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=50" --jq '.jobs[] | select(.conclusion == "success") | .name + "\n"')
+    commit=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .head_sha)
+  done
+  for phone in $(jq -r '.[].phone' .github/phones.json); do
+    grep -qF "on a $phone phone" <<< "$good" || { echo "The $phone phone has not passed"; exit 1; }
+  done
+  git checkout -q "$commit"
+fi
 code=$(git rev-list --count HEAD)
 mkdir -p shared
 
@@ -17,11 +32,11 @@ if [ -f shared/update.json ]; then
 fi
 if [ "$code" -le "$old" ]; then echo "versionCode $code must be above $old, or no phone will take it"; exit 1; fi
 
-./gradlew :app:assembleDebug -Psightline.forPhones
+./gradlew :app:assembleDebug -Psightline.forPhones -Psightline.versionName="$name"
 file="Sightline-$name-$code.apk"
 cp app/build/outputs/apk/debug/app-debug.apk "shared/$file"
-# The changelog's points for this version, on one line each; the pop-up shows the first four.
-notes=$(awk -v v="## $name " 'index($0, v) == 1 {on = 1; next} /^## / {on = 0} on' CHANGELOG.md |
+# The changelog's points for this version (under "Next" until it has a name), on one line each; the pop-up shows the first four.
+notes=$(awk -v v="## $name " 'index($0, v) == 1 || ($0 == "## Next" && !seen) {on = 1; seen = 1; next} /^## / {on = 0} on' CHANGELOG.md |
   awk '/^- /{if (p) print p; p = substr($0, 3); next} /^  /{if (p) {sub(/^ +/, " "); p = p $0}; next} {if (p) print p; p = ""} END {if (p) print p}' |
   jq -R . | jq -s '.[:4]')
 jq -n --argjson code "$code" --arg name "$name" --arg file "$file" --argjson notes "$notes" \
@@ -38,3 +53,5 @@ gh release upload "$TAG" shared/update.json --clobber
 # Keep the last three.
 gh release view "$TAG" --json assets --jq '[.assets[] | select(.name | endswith(".apk"))] | sort_by(.createdAt) | reverse | .[3:][].name' |
   while read -r gone; do gh release delete-asset "$TAG" "$gone" -y; done
+exit
+}

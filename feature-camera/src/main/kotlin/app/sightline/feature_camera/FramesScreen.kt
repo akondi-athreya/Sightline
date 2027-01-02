@@ -128,6 +128,8 @@ fun FramesScreen(
 /** Short side of the copy that is shown and looked at. */
 private const val LOOK_AT = 1080
 private const val GROW_MS = 420
+private const val COUNT_MS = 900L
+private const val NOTHING_MS = 300L
 
 @Composable
 internal fun FramesLayout(
@@ -138,6 +140,7 @@ internal fun FramesLayout(
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
     val step = state.step
@@ -154,6 +157,22 @@ internal fun FramesLayout(
         }
     }
 
+    val shutter = remember { ShutterMotion() }
+    val style = remember(context) { Settings(context).shutter }
+    // The answer stays on the shutter for a moment, then the buttons take its place.
+    var showsShutter by remember { mutableStateOf(step == FramesState.Step.LOOKING) }
+    LaunchedEffect(step) {
+        when (step) {
+            FramesState.Step.LOOKING -> shutter.look(true)
+            FramesState.Step.FOUND, FramesState.Step.NOTHING -> if (showsShutter) {
+                shutter.found(state.boxes.size)
+                delay(if (step == FramesState.Step.FOUND) COUNT_MS else NOTHING_MS)
+                showsShutter = false
+            }
+            else -> showsShutter = false
+        }
+    }
+
     Column(modifier.fillMaxSize().testTag(SightlineTestTags.FRAMES).background(Hand.Night).systemBarsPadding()) {
         PhotoWithFrames(state, picture, Modifier.fillMaxWidth().weight(1f))
         val (words, more) = state.words()
@@ -166,8 +185,11 @@ internal fun FramesLayout(
             }
             HandText(more, 28.dp, Modifier.heightIn(min = 34.dp), color = Hand.Grey, maxLines = 2)
         }
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 104.dp).padding(horizontal = 16.dp, vertical = 16.dp),
+        if (showsShutter) Box(Modifier.fillMaxWidth().heightIn(min = 124.dp).padding(horizontal = 16.dp, vertical = 16.dp)) {
+            if (step == FramesState.Step.LOOKING) HandButton("Stop", onDone, Modifier.align(Alignment.CenterStart), size = 30.dp)
+            ShutterPicture(style, shutter, Modifier.align(Alignment.Center).size(SHUTTER))
+        } else Row(
+            Modifier.fillMaxWidth().heightIn(min = 124.dp).padding(horizontal = 16.dp, vertical = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

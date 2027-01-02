@@ -6,6 +6,8 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 
 ## Next
 
+- The big button is alive: it opens like paper petals, shuts for the photo, turns while it looks for frames, and fills with yellow as you get closer to the box.
+- "Customize shutter" under More: four looks, each shown clicking, finding several and taking its own photo. Your choice is kept.
 - New button "Best spot": tap where a tree, a pot or a person meets the ground, and an orange circle shows where to stand. If there is none, it says why.
 - Hold the big button: it finds frames in more photos, outdoors too.
 - The "Wide" button is gone. Wide is in the rainbow, left of 1x, on phones that share their wide lens with apps.
