@@ -61,6 +61,13 @@ class FramingLoop(
     private var centred: ScenePicture? = null
     private var captureTries = 0
 
+    /** Set while steps towards the scene make the photo better. */
+    private class Way(val subject: DetectRect?, val asked: Boolean, val zoom: Float, var startLeft: Float = 0f) {
+        var steadyLeft = 0f
+        var steadySince = 0L
+    }
+    private var way: Way? = null
+
     private enum class Rest { NEW, SHOT, NOTHING, DISMISSED, FAILED }
 
     /** New preview size, camera or photo shape. A new camera starts over. */
@@ -74,6 +81,7 @@ class FramingLoop(
     fun reset() {
         tracker.clear()
         chosen = null
+        way = null
         baseZoom = null
         wantedZoom = null
         previous = null
@@ -100,6 +108,37 @@ class FramingLoop(
         lookNow = true
         failedLooks = 0
         if (state.phase != LoopPhase.SEARCHING) enterSearch()
+    }
+
+    /**
+     * The user wants to walk up to [box], seen in [picture] at [zoom], and photograph it from there.
+     * The phone may point anywhere by now.
+     */
+    fun goCloser(box: DetectRect, picture: ScenePicture, zoom: Float): List<LoopEffect> {
+        if (!box.hasFiniteCoordinates() || box.width <= 0f || box.height <= 0f) return emptyList()
+        reset()
+        chosen = box
+        boxId++
+        captureTries = 0
+        baseZoom = zoom
+        way = Way(box, asked = true, zoom = zoom)
+        tracker.begin(picture, zoom, anywhere = true, subject = box)
+        log("closer", describe(box))
+        setPhase(LoopPhase.GUIDING, Cue.NONE)
+        state = state.copy(boxId = boxId, walk = Walk(null, 1f, true))
+        return listOf(LoopEffect.SetZoom(zoom))
+    }
+
+    /** The user pressed the shutter on the way: take the box as it is now. */
+    fun takeBox(): List<LoopEffect> {
+        val box = state.box ?: return emptyList()
+        val seen = previous ?: return emptyList()
+        if (way == null || (state.phase != LoopPhase.GUIDING && state.phase != LoopPhase.LOCKED)) return emptyList()
+        if (state.phase == LoopPhase.GUIDING) centred = seen
+        captureTries = MAX_TRIES
+        log("capture", "by hand " + describe(box))
+        setPhase(LoopPhase.CAPTURING, Cue.HOLD)
+        return listOf(LoopEffect.Capture(box.clamped(), seen.image))
     }
 
     /** The user doesn't like this box. */
@@ -140,7 +179,8 @@ class FramingLoop(
         centred = if (state.phase == LoopPhase.LOCKED) centred else previous
         setPhase(LoopPhase.CAPTURING, Cue.NONE)
         chosen = null
-        state = state.copy(box = null)
+        way = null
+        state = state.copy(box = null, walk = null)
     }
 
     /** The photo is saved, or it failed. */
@@ -151,6 +191,11 @@ class FramingLoop(
             setPhase(LoopPhase.LOCKED, Cue.HOLD)
             stillSince = null
             return emptyList()
+        }
+        if (!saved && way?.asked == true) {
+            setPhase(LoopPhase.GUIDING, Cue.TRY_AGAIN)
+            captureTries = 0
+            return backToBaseZoom()
         }
         finished = centred
         if (saved) remember()
@@ -207,14 +252,17 @@ class FramingLoop(
             boxId++
             captureTries = 0
             foundIn = frame.picture
-            tracker.begin(frame.picture, frame.zoom)
+            val fit = fit(box)
+            val standing = if (fit < WALK_FROM) null else frame.scene.standing(box, fit)
+            way = standing?.let { Way(it, asked = false, zoom = frame.zoom) }
+            tracker.begin(frame.picture, frame.zoom, subject = standing)
             lostSince = null
             inMiddleSince = null
             lastBox = box
             baseZoom = frame.zoom
             log("found", describe(box))
             setPhase(LoopPhase.GUIDING, Cue.NONE)
-            state = state.copy(box = box, boxId = boxId, cue = cueFor(box))
+            state = state.copy(box = box, boxId = boxId, cue = cueFor(box), walk = standing?.let { Walk(it, fit, false) })
             return emptyList()
         }
         failedLooks++
@@ -280,8 +328,9 @@ class FramingLoop(
         chosen = null
         stillSince = null
         lastBox = null
+        way = null
         setPhase(LoopPhase.SEARCHING, Cue.NONE)
-        state = state.copy(box = null)
+        state = state.copy(box = null, walk = null)
     }
 
     // endregion
@@ -295,6 +344,13 @@ class FramingLoop(
         if (shift == null) {
             val since = lostSince ?: now.also { lostSince = it }
             if (now - since > LOST_MS) {
+                if (way?.asked == true) {
+                    // The user chose this one; wait until it is in sight again.
+                    if (state.phase != LoopPhase.GUIDING || state.box != null) log("lost", "waiting for it")
+                    setPhase(LoopPhase.GUIDING, Cue.FIND_AGAIN)
+                    state = state.copy(box = null)
+                    return null
+                }
                 log("lost", "for " + (now - since) + " ms")
                 enterSearch()
             }
@@ -310,6 +366,7 @@ class FramingLoop(
             inMiddleSince = null
             return if (state.phase == LoopPhase.SEARCHING) backToBaseZoom() else emptyList()
         }
+        way?.let { return walk(frame, box, it) }
         val speed = speed(box)
         lastBox = box
         val off = distance(box)
@@ -325,13 +382,52 @@ class FramingLoop(
         return emptyList()
     }
 
-    private fun startLock(box: DetectRect, frame: LoopFrame): List<LoopEffect> {
-        setPhase(LoopPhase.LOCKED, Cue.HOLD)
+    /** How much the lens must zoom in for [box] to fill the screen. */
+    private fun fit(box: DetectRect): Float =
+        minOf(config.visible.width * FILL_WIDTH / box.width, config.visible.height * FILL_HEIGHT / box.height)
+
+    /** Like [guide], while steps towards the scene help: the photo waits for someone who is on the way. */
+    private fun walk(frame: LoopFrame, box: DetectRect, way: Way): List<LoopEffect> {
+        val speed = speed(box)
+        lastBox = box
+        val wanted = frame.zoom * fit(box)
+        // Zooming in doesn't bring anyone closer, so it doesn't count.
+        val left = wanted / way.zoom
+        if (way.startLeft == 0f) way.startLeft = left
+        if (way.steadyLeft == 0f || abs(left / way.steadyLeft - 1f) > STEP || held) {
+            way.steadyLeft = left
+            way.steadySince = now
+        }
+        val there = left <= THERE
+        val sharp = wanted <= minOf(config.maxZoom, config.maxSharpZoom) * 1.02f
+        val waits = now - way.steadySince >= STANDS_MS && (!way.asked || (sharp && way.startLeft / left >= CAME_CLOSER))
+        val subject = way.subject?.takeIf { !way.asked }?.let { from -> tracker.shift?.map(from, frame.picture.image.width, frame.picture.image.height) }
+        val off = distance(box)
+        val middle = inMiddleSince
+        if (off > (if (middle == null) MIDDLE_IN else MIDDLE_OUT) || speed > LOCK_PACE || held) {
+            inMiddleSince = null
+        } else if (middle == null) {
+            inMiddleSince = now
+        } else if (now - middle >= MIDDLE_MS && (there || waits)) {
+            return startLock(box, frame, if (there) Cue.PERFECT else Cue.HOLD)
+        }
+        val aim = cueFor(box)
+        val cue = when {
+            aim != Cue.HOLD && (aim != Cue.NEARLY || there) -> aim
+            there -> Cue.PERFECT
+            sharp -> Cue.GOOD
+            else -> Cue.CLOSER
+        }
+        state = state.copy(box = box, cue = cue, walk = Walk(subject, left, way.asked))
+        return emptyList()
+    }
+
+    private fun startLock(box: DetectRect, frame: LoopFrame, cue: Cue = Cue.HOLD): List<LoopEffect> {
+        setPhase(LoopPhase.LOCKED, cue)
         state = state.copy(box = box)
         stillSince = null
         centred = frame.picture
-        val seen = config.visible
-        val fit = minOf(seen.width * FILL_WIDTH / box.width, seen.height * FILL_HEIGHT / box.height)
+        val fit = fit(box)
         val limit = minOf(config.maxZoom, config.maxSharpZoom)
         val target = (frame.zoom * fit).coerceAtMost(limit).coerceAtLeast(config.minZoom)
         if (target <= frame.zoom * MIN_ZOOM_STEP) {
@@ -408,8 +504,9 @@ class FramingLoop(
         val dy = (box.cy - 0.5f) / aspect()
         val off = hypot(dx, dy)
         val current = state.cue
-        if (off <= if (current == Cue.HOLD) MIDDLE_OUT else MIDDLE_IN) return Cue.HOLD
-        if (off < if (current == Cue.NEARLY || current == Cue.HOLD) NEARLY_OUT else NEARLY_IN) return Cue.NEARLY
+        val held = current in IN_THE_MIDDLE
+        if (off <= if (held) MIDDLE_OUT else MIDDLE_IN) return Cue.HOLD
+        if (off < if (current == Cue.NEARLY || held) NEARLY_OUT else NEARLY_IN) return Cue.NEARLY
         // Keep naming the same axis until the other one is clearly worse, so the word doesn't flicker.
         val sideways = when (current) {
             Cue.LEFT, Cue.RIGHT -> abs(dx) * AXIS_STICK >= abs(dy)
@@ -432,8 +529,9 @@ class FramingLoop(
         restZoomAt = if (why == Rest.SHOT || why == Rest.FAILED) now + SHOW_RESULT_MS else null
         lostSince = null
         chosen = null
+        way = null
         setPhase(LoopPhase.RESTING, cue)
-        state = state.copy(box = null)
+        state = state.copy(box = null, walk = null)
         val from = finished
         if (why == Rest.DISMISSED && from != null) tracker.begin(from, baseZoom ?: 1f, anywhere = true)
     }
@@ -503,6 +601,18 @@ class FramingLoop(
         /** A box fills this much of the screen after the zoom; the height leaves room for the words. */
         const val FILL_WIDTH = 0.94f
         const val FILL_HEIGHT = 0.8f
+
+        /** From this much zoom on, a few steps make a clearly better photo than the zoom does. */
+        private const val WALK_FROM = 1.5f
+
+        /** This close is as good as there. */
+        private const val THERE = 1.12f
+        private const val CAME_CLOSER = 1.25f
+
+        /** Someone who stands still this long wants the photo from here. */
+        private const val STANDS_MS = 2_500L
+        private const val STEP = 0.05f
+        private val IN_THE_MIDDLE = setOf(Cue.HOLD, Cue.CLOSER, Cue.GOOD, Cue.PERFECT)
 
         private const val FRAME_MS = 1000f / 30f
         private const val STILL_PACE = 0.006f

@@ -17,7 +17,7 @@ class PaceMeterTest {
         meter.frame(1_000, false)
         // Three seconds of slow looking, then the box at full speed.
         meter.play(1_000, 3_000, 100, box = false)
-        assertEquals("X, longest gap 33 ms", meter.play(4_000, 7_100, 33, box = true))
+        assertEquals("24.2 a second, with the box 30.3 over 7.0 s, longest gap 33 ms", meter.play(4_000, 7_100, 33, box = true))
     }
 
     @Test

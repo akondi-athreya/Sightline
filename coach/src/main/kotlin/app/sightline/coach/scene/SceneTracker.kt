@@ -1,5 +1,6 @@
 package app.sightline.coach.scene
 
+import app.sightline.coach.detect.DetectRect
 import kotlin.math.abs
 
 /**
@@ -26,15 +27,22 @@ class SceneTracker {
     private var sensedTotal = SceneShift.NONE
     private var travel = 0f
 
+    /** What to follow when the user walks towards it; null follows the scene as a whole. */
+    private var subject: DetectRect? = null
+
     /** Where the remembered view is now, or null while it cannot be seen. */
     var shift: SceneShift? = null
         private set
 
     val isActive: Boolean get() = start != null
 
-    /** @param anywhere true when the first frame may already be far from [picture]. */
-    fun begin(picture: ScenePicture, zoom: Float, anywhere: Boolean = false) {
-        val first = Key(picture, SceneShift.NONE)
+    /**
+     * @param anywhere true when the first frame may already be far from [picture].
+     * @param subject the part of [picture] to hold on to while the user walks towards it.
+     */
+    fun begin(picture: ScenePicture, zoom: Float, anywhere: Boolean = false, subject: DetectRect? = null) {
+        this.subject = subject
+        val first = Key(if (subject == null) picture else picture.of(subject), SceneShift.NONE)
         start = first
         key = first
         last = SceneShift.NONE
@@ -112,12 +120,18 @@ class SceneTracker {
         )
         travel *= 1f - FOLLOW
         val current = key
-        if (current != null && match.agreement > 0.5f && match.support >= 14) {
+        if (current != null && match.agreement > 0.5f && match.support >= if (subject == null) 14 else 9) {
             val local = match.shift
             val far = abs(local.tx) > picture.image.width * NEW_KEY_AT ||
                 abs(local.ty) > picture.image.height * NEW_KEY_AT ||
                 local.scale > 1.35f || local.scale < 0.74f
-            if (far) key = Key(picture, total)
+            // Near things change their look sooner than a wall does, so stay closer to what was seen last.
+            val near = subject
+            if (near == null) {
+                if (far) key = Key(picture, total)
+            } else if (far || local.scale > 1.15f || local.scale < 0.87f) {
+                key = Key(picture.of(total.map(near, picture.image.width, picture.image.height)), total)
+            }
         }
         return total
     }

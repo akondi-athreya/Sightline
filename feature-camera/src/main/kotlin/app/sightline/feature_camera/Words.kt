@@ -32,6 +32,10 @@ internal fun Cue.words(): String = when (this) {
     Cue.TRY_AGAIN -> "Oops, try again"
     Cue.TOO_HOT -> "Cooling down"
     Cue.MOVE_ON -> "Next spot?"
+    Cue.CLOSER -> "Step closer"
+    Cue.GOOD -> "Good to shoot"
+    Cue.PERFECT -> "Perfect"
+    Cue.FIND_AGAIN -> "Point at it again"
 }
 
 private val AROUND = listOf(Cue.RIGHT, Cue.DOWN, Cue.LEFT, Cue.UP)

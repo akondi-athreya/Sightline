@@ -4,6 +4,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -53,18 +54,27 @@ object Marker {
         return out
     }
 
-    private fun DrawScope.pen(width: Float) = Stroke(width.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+    private fun DrawScope.pen(width: Float, dashed: Boolean = false) = Stroke(
+        width.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round,
+        pathEffect = if (dashed) PathEffect.dashPathEffect(floatArrayOf(12.dp.toPx(), 12.dp.toPx())) else null,
+    )
 
-    /** The scribbled yellow box around [box]; [ink] runs 0 to 1 while it draws itself. */
-    fun DrawScope.markerBox(box: Rect, ink: Float = 1f, color: Color = Hand.Yellow) {
+    /**
+     * The scribbled yellow box around [box]; [ink] runs 0 to 1 while it draws itself.
+     *
+     * @param thick 1 for the one box of the camera, less where several share a picture.
+     * @param dashed for a photo that would be a little soft.
+     */
+    fun DrawScope.markerBox(box: Rect, ink: Float = 1f, color: Color = Hand.Yellow, thick: Float = 1f, dashed: Boolean = false) {
         if (ink <= 0f) return
         val outer = drawn(stretched(OUTER, box), ink)
-        translate(1.dp.toPx(), 3.dp.toPx()) { drawPath(outer, Color.Black.copy(alpha = 0.4f), style = pen(8f)) }
-        drawPath(outer, color, style = pen(6.5f))
+        translate(1.dp.toPx(), 3.dp.toPx()) { drawPath(outer, Color.Black.copy(alpha = 0.4f), style = pen(8f * thick, dashed)) }
+        drawPath(outer, color, style = pen(6.5f * thick, dashed))
+        if (dashed) return
         // The quick second pass starts when the first is half way round.
         val second = ((ink - 0.5f) * 2f).coerceIn(0f, 1f)
         if (second > 0f) for (stroke in INNER) {
-            drawPath(drawn(stretched(listOf(stroke), box), second), color, style = pen(3.5f))
+            drawPath(drawn(stretched(listOf(stroke), box), second), color, style = pen(3.5f * thick))
         }
     }
 

@@ -1,17 +1,26 @@
 package app.sightline.coach.scene
 
+import app.sightline.coach.detect.DetectRect
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
-/** A picture prepared for matching: three sizes, plus the patches worth looking for. */
-class ScenePicture(val image: GrayImage) {
+/**
+ * A picture prepared for matching: three sizes, plus the patches worth looking for.
+ *
+ * @param subject look for patches in this part only. Someone who walks sees near things grow faster
+ *   than far ones, and then the wall behind must not outvote the subject.
+ */
+class ScenePicture(val image: GrayImage, private val subject: DetectRect? = null) {
+    /** The same picture, seen for what is inside [box]; all of it when there is too little to hold on to. */
+    fun of(box: DetectRect): ScenePicture = ScenePicture(image, box).takeIf { it.patches.size >= ENOUGH } ?: ScenePicture(image)
+
     internal val half = image.half()
     internal val quarter = half.half()
 
     /** Patch centres (pixels from the picture's centre) that have detail in both directions. */
-    internal val patches: List<Patch> by lazy(LazyThreadSafetyMode.NONE) { findPatches(image) }
+    internal val patches: List<Patch> by lazy(LazyThreadSafetyMode.NONE) { findPatches(image, subject) }
 
     internal class Patch(val x: Float, val y: Float)
 
@@ -20,21 +29,26 @@ class ScenePicture(val image: GrayImage) {
         const val ROWS = 10
         const val RADIUS = 5
         const val MIN_CORNER = 4f
+        const val ENOUGH = 10
 
         /** In each grid cell, the spot where a small move in ANY direction changes the picture. */
-        fun findPatches(image: GrayImage): List<Patch> {
+        fun findPatches(image: GrayImage, part: DetectRect?): List<Patch> {
             val w = image.width
             val h = image.height
             val p = image.pixels
             val out = ArrayList<Patch>(COLUMNS * ROWS)
             val columns = if (w <= h) COLUMNS else ROWS
             val rows = if (w <= h) ROWS else COLUMNS
+            val left = ((part?.left ?: 0f).coerceIn(0f, 1f) * w).toInt()
+            val top = ((part?.top ?: 0f).coerceIn(0f, 1f) * h).toInt()
+            val wide = ((part?.right ?: 1f).coerceIn(0f, 1f) * w).toInt() - left
+            val high = ((part?.bottom ?: 1f).coerceIn(0f, 1f) * h).toInt() - top
             for (row in 0 until rows) {
                 for (column in 0 until columns) {
-                    val x0 = max(RADIUS + 1, column * w / columns)
-                    val x1 = min(w - RADIUS - 2, (column + 1) * w / columns)
-                    val y0 = max(RADIUS + 1, row * h / rows)
-                    val y1 = min(h - RADIUS - 2, (row + 1) * h / rows)
+                    val x0 = max(RADIUS + 1, left + column * wide / columns)
+                    val x1 = min(w - RADIUS - 2, left + (column + 1) * wide / columns)
+                    val y0 = max(RADIUS + 1, top + row * high / rows)
+                    val y1 = min(h - RADIUS - 2, top + (row + 1) * high / rows)
                     var best = 0f
                     var bx = 0
                     var by = 0

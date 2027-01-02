@@ -34,6 +34,12 @@ interface SceneView {
      * sideways: the loop keeps working on the picture as the screen shows it, a finder sees up as up.
      */
     val turns: Int get() = 0
+
+    /**
+     * Whoever or whatever stands on the floor in [box], when walking there would do better than zooming
+     * in [fit] times and the spot to stand on can be shown; else null.
+     */
+    fun standing(box: DetectRect, fit: Float): DetectRect? = null
 }
 
 /**
@@ -82,7 +88,17 @@ enum class LoopPhase {
 }
 
 /** The one word on screen. Directions are as the user sees them, also on the mirrored selfie view. */
-enum class Cue { NONE, LEFT, RIGHT, UP, DOWN, NEARLY, HOLD, GOT_IT, TRY_ELSEWHERE, TOO_DARK, TRY_AGAIN, TOO_HOT, MOVE_ON }
+enum class Cue { NONE, LEFT, RIGHT, UP, DOWN, NEARLY, HOLD, GOT_IT, TRY_ELSEWHERE, TOO_DARK, TRY_AGAIN, TOO_HOT, MOVE_ON, CLOSER, GOOD, PERFECT, FIND_AGAIN }
+
+/**
+ * The photo gets better with every step towards it.
+ *
+ * @property subject what stands on the floor there, in the latest picture; null when the user asked to
+ *   go closer to something else.
+ * @property left how many times bigger the box must still get.
+ * @property asked the user chose to go closer, so the box stays until the photo is taken.
+ */
+data class Walk(val subject: DetectRect?, val left: Float, val asked: Boolean)
 
 /**
  * @property box the chosen photo in the upright picture of the latest frame. It may hang over the edge.
@@ -93,6 +109,7 @@ data class LoopState(
     val box: DetectRect? = null,
     val cue: Cue = Cue.NONE,
     val boxId: Int = 0,
+    val walk: Walk? = null,
 )
 
 sealed interface LoopEffect {
