@@ -21,25 +21,29 @@ import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import app.sightline.camera.analysis.AnalysisFrame
+import app.sightline.camera.photo.PhotoArea
+import app.sightline.camera.photo.PhotoCut
 import app.sightline.camera.session.CameraSession
 import app.sightline.camera.session.CaptureController
 import app.sightline.camera.session.CaptureOutcome
 import app.sightline.camera.session.CaptureResult
-import app.sightline.coach.CoachCommand
-import app.sightline.coach.CoachConfig
-import app.sightline.coach.CoachController
-import app.sightline.coach.CoachFrame
 import app.sightline.coach.detect.DetectRect
-import app.sightline.coach.detect.DetectionResult
-import app.sightline.coach.detect.MediaPipeSubjectDetector
-import app.sightline.feature_camera.AnalysisBridge
+import app.sightline.coach.detect.PersonFinder
+import app.sightline.coach.find.CropModel
+import app.sightline.coach.find.SceneFrameFinder
+import app.sightline.coach.loop.FindRequest
+import app.sightline.coach.loop.SceneView
+import app.sightline.coach.scene.GrayImage
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 
 /**
@@ -53,12 +57,9 @@ object SelfTestIds {
     const val CAMERA_BIND = "camera_bind"
     const val ANALYSIS_FRAMES = "analysis_frames"
     const val ANALYSIS_FRAME_SHAPE = "analysis_frame_shape"
-    const val DETECTOR_MODEL = "detector_model"
-    const val DETECTOR_RUNS = "detector_runs"
-    const val DETECTOR_FINDS_SUBJECT = "detector_finds_subject"
-    const val GEOMETRY_PROJECTION = "geometry_projection"
-    const val COACH_SCAN = "coach_scan"
-    const val COACH_ALIGNS = "coach_aligns"
+    const val PERSON_MODEL = "person_model"
+    const val CROP_MODEL = "crop_model"
+    const val COACH_LOOK = "coach_look"
     const val ZOOM_RANGE = "zoom_range"
     const val CAPTURE_WRITES = "capture_writes"
     const val GALLERY_PUBLISH = "gallery_publish"
@@ -70,12 +71,9 @@ object SelfTestIds {
         CAMERA_BIND,
         ANALYSIS_FRAMES,
         ANALYSIS_FRAME_SHAPE,
-        DETECTOR_MODEL,
-        DETECTOR_RUNS,
-        DETECTOR_FINDS_SUBJECT,
-        GEOMETRY_PROJECTION,
-        COACH_SCAN,
-        COACH_ALIGNS,
+        PERSON_MODEL,
+        CROP_MODEL,
+        COACH_LOOK,
         ZOOM_RANGE,
         CAPTURE_WRITES,
         GALLERY_PUBLISH,
@@ -154,302 +152,6 @@ class SelfTestCheck(
 )
 
 /**
- * The scripted coach sequence the two coach checks run, and the counting they do on it.
- *
- * WHY this is a separate object rather than a handful of private functions on [SelfTest]: [SelfTest]
- * imports `android.util.Log`, `CameraX` and the camera session, so nothing in that file can be
- * compiled on a JVM - which is exactly how `coach_scan` and `coach_aligns` came to be written
- * against a guessed API in the first place. Everything the two checks actually decide on lives here:
- * the synthetic frame, the detection that goes with it, the driving loop over the real
- * [CoachController] and the command counting. None of it touches an Android type, so
- * `CoachSelfTestDriveTest` runs this exact code against the real controller on a plain JVM.
- *
- * ## The synthetic scene, stated exactly
- *
- * [syntheticFrame] builds a [CoachFrame] of [FRAME_WIDTH] x [FRAME_HEIGHT] = 96 x 96 pixels whose
- * `luma` array is exactly `width * height` bytes long, holding a light rectangle
- * ([SUBJECT_LUMA] = 0xC8, i.e. 200) on a dark field ([BACKGROUND_LUMA] = 0x20, i.e. 32). The
- * rectangle is centred on the requested point and covers 36 % of the width and 60 % of the height,
- * which is a subject-shaped block: big enough to clear [CoachConfig.minSubjectAreaFraction], and
- * far from both clip thresholds so no frame of the sequence can produce an exposure caption instead
- * of a framing one.
- *
- * WHY a synthetic frame at all: the coach checks have to be reproducible, and a photograph of
- * whatever the phone happens to be pointing at is not. WHY the pattern is a bright block rather
- * than noise: the clip fractions are measured from this buffer, so a pattern with a large black
- * region would report clipped shadows and the solver would answer `INCREASE_EXPOSURE` instead of
- * the framing verb the check is about.
- *
- * ## Why a detection is supplied as well as a frame
- *
- * `CoachController.scan` scores a [app.sightline.coach.score.SceneFeatures], and the controller
- * builds that record with `saliencyCentroid = null` (a stated gap in its KDoc: saliency is not
- * wired to that boundary). So the scorer has only the detector's subject box to work with, and a
- * frame with no detection is a scene the scorer refuses to invent a frame for - `scan` returns
- * null. The self-test therefore supplies the detection the block stands for, in the same normalised
- * frame coordinates a real detector reports. A synthetic scene with a synthetic detection is still
- * a real test of the coach: what it proves is that the controller's scoring, mapping and state
- * machine work on a known input, not that the device's segmentation model finds a person.
- *
- * ## Why the aligned sequence feeds the SCAN'S OWN target back as the detection
- *
- * The two rects live in different spaces and confusing them is a bug this project has already
- * paid for: [CoachController.scan] returns a [CoachCommand.ShowTarget] whose rect has been through
- * [app.sightline.coach.detect.FrameMapper.sensorToScreen] and is therefore SCREEN space, while
- * [CoachController.onFrame] takes its detection in FRAME space. [CoachSnapshot.targetFrame] is the
- * same target before that mapping, which is the space a detection arrives in. Feeding the target
- * back means "the user has done exactly what they were told": the subject sits where the coach
- * asked for it, so `deltaCx`, `deltaCy` and `scaleRatio` are all inside tolerance and the sequence
- * is genuinely aligned rather than accidentally un-alignable.
- */
-internal object CoachSelfTestDrive {
-
-    /** Width of the synthetic analysis buffer, in pixels. */
-    const val FRAME_WIDTH: Int = 96
-
-    /** Height of the synthetic analysis buffer, in pixels. */
-    const val FRAME_HEIGHT: Int = 96
-
-    /** Half the subject block's width, as a fraction of the frame. */
-    const val SUBJECT_HALF_WIDTH: Float = 0.18f
-
-    /** Half the subject block's height, as a fraction of the frame. */
-    const val SUBJECT_HALF_HEIGHT: Float = 0.30f
-
-    /** Luma of the subject block: 200, far below the 250 clip level. */
-    val SUBJECT_LUMA: Byte = 0xC8.toByte()
-
-    /** Luma of the background field: 32, far above the 5 shadow level. */
-    val BACKGROUND_LUMA: Byte = 0x20.toByte()
-
-    /** Luma of [featurelessFrame]: mid-grey, so neither clip fraction can be non-zero. */
-    val FLAT_LUMA: Byte = 0x80.toByte()
-
-    /** A rotation step of the pixel grid, in degrees. */
-    const val QUARTER_TURN_DEGREES: Int = 90
-
-    /** Spacing between the replayed frames, in milliseconds; 30 fps. */
-    const val FRAME_INTERVAL_MS: Long = 33L
-
-    /** Timestamp of the scan frame. The controller ignores a repeated timestamp, so it must be non-zero. */
-    const val FIRST_TIMESTAMP_MS: Long = 1_000L
-
-    /**
-     * Frames replayed through the coach to decide whether it fires exactly once.
-     *
-     * WHY twelve and not three: the solver enters ALIGNED only after five consecutive in-tolerance
-     * frames, and the shutter then waits for a dwell window of
-     * [CoachConfig.autoCaptureDwellFrames] (eight) frames. Twelve driven frames is that floor with
-     * margin; the measured answer at the shipped defaults is a capture on the eighth driven frame,
-     * and `CoachSelfTestDriveTest` pins both numbers so a change in either constant is caught rather
-     * than silently making this check unable to reach the shutter.
-     */
-    // Long enough for the guidance to say one instruction, hold it through its persistence
-    // window, converge and then complete the dwell. 12 frames was less than the 250 ms
-    // instruction-hold alone, so the sequence could not align however it was driven.
-    const val ALIGNED_FRAME_COUNT: Int = 40
-
-    /**
-     * A deterministic frame with a subject-shaped bright rectangle in it.
-     *
-     * @param width buffer width in pixels; `luma` is exactly `width * height` bytes.
-     * @param height buffer height in pixels.
-     * @param rotationDegrees the display rotation this frame was captured at.
-     * @param sensorOrientation the sensor's mounting angle.
-     * @param timestampMs capture timestamp; the controller's only clock.
-     * @param subjectCentreX where the block's centre sits across the frame, 0..1.
-     * @param subjectCentreY where the block's centre sits down the frame, 0..1.
-     */
-    fun syntheticFrame(
-        width: Int = FRAME_WIDTH,
-        height: Int = FRAME_HEIGHT,
-        rotationDegrees: Int = 0,
-        sensorOrientation: Int = QUARTER_TURN_DEGREES,
-        timestampMs: Long = 0L,
-        subjectCentreX: Float = 0.5f,
-        subjectCentreY: Float = 0.5f,
-    ): CoachFrame {
-        val luma = ByteArray(width * height)
-        val left = ((subjectCentreX - SUBJECT_HALF_WIDTH) * width).toInt()
-        val right = ((subjectCentreX + SUBJECT_HALF_WIDTH) * width).toInt()
-        val top = ((subjectCentreY - SUBJECT_HALF_HEIGHT) * height).toInt()
-        val bottom = ((subjectCentreY + SUBJECT_HALF_HEIGHT) * height).toInt()
-        var y = 0
-        while (y < height) {
-            var x = 0
-            while (x < width) {
-                val inside = x >= left && x < right && y >= top && y < bottom
-                luma[y * width + x] = if (inside) SUBJECT_LUMA else BACKGROUND_LUMA
-                x++
-            }
-            y++
-        }
-        return CoachFrame(
-            width = width,
-            height = height,
-            luma = luma,
-            rotationDegrees = rotationDegrees,
-            sensorOrientation = sensorOrientation,
-            timestampMs = timestampMs,
-        )
-    }
-
-    /**
-     * A frame with nothing in it: one flat mid-grey field, no block, no edges.
-     *
-     * Used to prove that a scan on a scene the scorer cannot measure answers null instead of
-     * throwing. Both clip fractions are zero, so the frame is not an exposure problem either.
-     */
-    fun featurelessFrame(
-        width: Int = FRAME_WIDTH,
-        height: Int = FRAME_HEIGHT,
-        rotationDegrees: Int = 0,
-        sensorOrientation: Int = QUARTER_TURN_DEGREES,
-        timestampMs: Long = 0L,
-    ): CoachFrame = CoachFrame(
-        width = width,
-        height = height,
-        luma = ByteArray(width * height) { FLAT_LUMA },
-        rotationDegrees = rotationDegrees,
-        sensorOrientation = sensorOrientation,
-        timestampMs = timestampMs,
-    )
-
-    /**
-     * The detection that goes with [syntheticFrame]'s block, in normalised frame coordinates.
-     *
-     * A detector reports the subject's box, not the whole frame, so this is the block's own extent
-     * and not the frame's.
-     */
-    fun subjectDetection(
-        subjectCentreX: Float = 0.5f,
-        subjectCentreY: Float = 0.5f,
-    ): DetectRect = DetectRect(
-        left = subjectCentreX - SUBJECT_HALF_WIDTH,
-        top = subjectCentreY - SUBJECT_HALF_HEIGHT,
-        right = subjectCentreX + SUBJECT_HALF_WIDTH,
-        bottom = subjectCentreY + SUBJECT_HALF_HEIGHT,
-    )
-
-    /**
-     * The scripted sequence: one scan frame followed by [ALIGNED_FRAME_COUNT] driven frames.
-     *
-     * The timestamps are evenly spaced by [FRAME_INTERVAL_MS] and strictly increasing, because the
-     * controller treats a repeated timestamp as the same instant re-delivered and drops it - a
-     * sequence of identical timestamps would drive nothing at all.
-     */
-    fun alignedSequence(
-        count: Int = ALIGNED_FRAME_COUNT,
-        firstTimestampMs: Long = FIRST_TIMESTAMP_MS,
-    ): List<CoachFrame> = (0..count).map { index ->
-        syntheticFrame(timestampMs = firstTimestampMs + index * FRAME_INTERVAL_MS)
-    }
-
-    /**
-     * Drives [frames] through the real [controller]: scan on the first frame, then feed the scan's
-     * own target back as the detection for every following frame.
-     *
-     * This is the production driving loop - the checks call it, and so does
-     * `CoachSelfTestDriveTest`, which is what makes the test a test of the check rather than of a
-     * copy of it.
-     *
-     * @return the scan's answer, the target in frame space, and one command list per driven frame.
-     *   A null [CoachDriveResult.screenTarget] means the scan found nothing, and in that case no
-     *   frame is driven at all: there is no target to guide toward.
-     */
-    fun driveAlignedSequence(
-        controller: CoachController,
-        frames: List<CoachFrame>,
-        detection: DetectRect = subjectDetection(),
-    ): CoachDriveResult {
-        require(frames.isNotEmpty()) { "the sequence needs at least the scan frame" }
-        controller.onFrame(frames[0], detection)
-        val scanned = controller.scan()
-        val frameTarget = controller.snapshot().targetFrame
-        if (scanned == null || frameTarget == null) {
-            return CoachDriveResult(scanned, frameTarget, emptyList())
-        }
-        // The frame rides the scene, so feeding the target back as the detection would pin the
-        // frame exactly where the scan put it and it could never reach the centre - the loop
-        // would never close. An ALIGNED sequence is one where the user has panned: the subject
-        // moves by exactly the amount that brings the frame's centre to the viewfinder's centre.
-        val centreX = (frameTarget.left + frameTarget.right) / 2f
-        val centreY = (frameTarget.top + frameTarget.bottom) / 2f
-        val walked = DetectRect(
-            detection.left + (0.5f - centreX),
-            detection.top + (0.5f - centreY),
-            detection.right + (0.5f - centreX),
-            detection.bottom + (0.5f - centreY),
-        )
-        val commandLog = ArrayList<List<CoachCommand>>(frames.size - 1)
-        var index = 1
-        while (index < frames.size) {
-            // The FIRST driven frame must repeat the scan pose: the solver seeds its anchor from
-            // the first subject it sees after a reset, so starting on the walked pose would make
-            // the walk itself the origin and the frame would never appear to move.
-            val pose = if (index == 1) detection else walked
-            commandLog.add(controller.onFrame(frames[index], pose))
-            index++
-        }
-        return CoachDriveResult(scanned, frameTarget, commandLog)
-    }
-
-    /** How many [CoachCommand.Capture] commands [commandLog] holds, across every frame. */
-    fun countCaptures(commandLog: List<List<CoachCommand>>): Int {
-        var captures = 0
-        for (commands in commandLog) {
-            for (command in commands) {
-                if (command is CoachCommand.Capture) captures++
-            }
-        }
-        return captures
-    }
-
-    /**
-     * The 1-based index, within the driven frames, of the frame that emitted the first
-     * [CoachCommand.Capture], or [NO_CAPTURE] when the sequence never fired.
-     */
-    fun firstCaptureFrame(commandLog: List<List<CoachCommand>>): Int {
-        for (position in commandLog.indices) {
-            if (commandLog[position].any { command -> command is CoachCommand.Capture }) {
-                return position + 1
-            }
-        }
-        return NO_CAPTURE
-    }
-
-    /** The command names of [commands], for a report line a person can read. */
-    fun commandNames(commands: List<CoachCommand>): List<String> =
-        commands.map { command -> command.toString() }
-
-    /** Returned by [firstCaptureFrame] when the sequence never emitted a capture. */
-    const val NO_CAPTURE: Int = -1
-}
-
-/**
- * What one scripted coach sequence produced.
- *
- * @param screenTarget the scan's answer, in screen space, or null when the scan found nothing.
- * @param frameTarget the scan's target in frame space, or null when the scan found nothing.
- * @param commandLog one command list per driven frame, in order.
- */
-internal class CoachDriveResult(
-    val screenTarget: CoachCommand.ShowTarget?,
-    val frameTarget: DetectRect?,
-    val commandLog: List<List<CoachCommand>>,
-) {
-    /** How many capture commands the sequence emitted. Exactly one is the pass condition. */
-    val captureCount: Int = CoachSelfTestDrive.countCaptures(commandLog)
-
-    /** The 1-based driven-frame index the capture fired on, or [CoachSelfTestDrive.NO_CAPTURE]. */
-    val firstCaptureFrame: Int = CoachSelfTestDrive.firstCaptureFrame(commandLog)
-
-    /** Every command name the sequence produced, in order, for a failure line. */
-    val commandNames: List<String> =
-        commandLog.flatMap { commands -> CoachSelfTestDrive.commandNames(commands) }
-}
-
-/**
  * The fourteen checks, in the order [SelfTestIds.ORDERED] states.
  *
  * ## Why this class exists
@@ -516,10 +218,6 @@ class SelfTest(
     @Volatile
     private var captureOutcome: CaptureOutcome? = null
 
-    /** The detector `detector_runs` built, reused by nothing - `detector_finds_subject` builds its own. */
-    @Volatile
-    private var detector: MediaPipeSubjectDetector? = null
-
     /**
      * The suite, in order.
      *
@@ -535,18 +233,9 @@ class SelfTest(
         SelfTestCheck(SelfTestIds.ANALYSIS_FRAME_SHAPE, TIMEOUT_FRAME_SHAPE_MS) {
             checkAnalysisFrameShape()
         },
-        SelfTestCheck(SelfTestIds.DETECTOR_MODEL, TIMEOUT_DETECTOR_MODEL_MS) {
-            checkDetectorModel()
-        },
-        SelfTestCheck(SelfTestIds.DETECTOR_RUNS, TIMEOUT_DETECTOR_RUNS_MS) { checkDetectorRuns() },
-        SelfTestCheck(SelfTestIds.DETECTOR_FINDS_SUBJECT, TIMEOUT_DETECTOR_RUNS_MS) {
-            checkDetectorFindsSubject()
-        },
-        SelfTestCheck(SelfTestIds.GEOMETRY_PROJECTION, TIMEOUT_GEOMETRY_MS) {
-            checkGeometryProjection()
-        },
-        SelfTestCheck(SelfTestIds.COACH_SCAN, TIMEOUT_COACH_MS) { checkCoachScan() },
-        SelfTestCheck(SelfTestIds.COACH_ALIGNS, TIMEOUT_COACH_MS) { checkCoachAligns() },
+        SelfTestCheck(SelfTestIds.PERSON_MODEL, TIMEOUT_MODEL_MS) { checkPersonModel() },
+        SelfTestCheck(SelfTestIds.CROP_MODEL, TIMEOUT_MODEL_MS) { checkCropModel() },
+        SelfTestCheck(SelfTestIds.COACH_LOOK, TIMEOUT_MODEL_MS) { checkCoachLook() },
         SelfTestCheck(SelfTestIds.ZOOM_RANGE, TIMEOUT_ZOOM_MS) { checkZoomRange() },
         SelfTestCheck(SelfTestIds.CAPTURE_WRITES, TIMEOUT_CAPTURE_MS) { checkCaptureWrites() },
         SelfTestCheck(SelfTestIds.GALLERY_PUBLISH, TIMEOUT_GALLERY_MS) { checkGalleryPublish() },
@@ -574,8 +263,6 @@ class SelfTest(
             // rather than swallowed, because a teardown that throws is worth knowing about.
             Log.w(SELF_TEST_TAG, "releasing the camera session failed: " + error.javaClass.name)
         }
-        detector?.close()
-        detector = null
     }
 
     // region camera_bind
@@ -737,390 +424,90 @@ class SelfTest(
 
     // endregion
 
-    // region detector_model
+    // region models
 
-    /**
-     * `assets/selfie_segmenter.tflite` is packaged and readable.
-     *
-     * WHY a separate check from `detector_runs`: the two failures look identical from outside and
-     * have completely different fixes. A missing asset is a build configuration mistake - the file
-     * was never packaged, or `noCompress` was lost - while a model that loads but does not run is a
-     * runtime problem. `MediaPipeSubjectDetector` reports both as "no subject" and logs one warning,
-     * which is why a shipped build once had a detector that could never work and no way to see it.
-     *
-     * The historical bug it would have caught: the yellow box never appearing because the model was
-     * never in the APK.
-     */
-    private fun checkDetectorModel(): CheckOutcome {
-        // Built as a value rather than returned from inside the `use` block: a non-local return out
-        // of an inline lambda is legal but the compiler cannot prove the function always returns,
-        // and an "unreachable end of function" here would be a build error on a diagnostic feature.
-        return try {
-            appContext.assets.open(DETECTOR_MODEL_ASSET).use { input ->
-                val size = input.available()
-                val head = ByteArray(MODEL_HEADER_BYTES)
-                val read = input.read(head)
-                if (size <= 0 || read <= 0) {
-                    CheckOutcome.fail(
-                        "$DETECTOR_MODEL_ASSET is packaged but empty: the detector cannot load a model",
-                    )
-                } else {
-                    CheckOutcome.pass("$DETECTOR_MODEL_ASSET is packaged, $size bytes, readable")
-                }
-            }
-        } catch (missing: FileNotFoundException) {
-            CheckOutcome.fail(
-                "$DETECTOR_MODEL_ASSET is not packaged in the APK: the detector can never load a model",
-            )
-        } catch (error: IOException) {
-            Log.w(SELF_TEST_TAG, "reading $DETECTOR_MODEL_ASSET failed", error)
-            CheckOutcome.fail(
-                "$DETECTOR_MODEL_ASSET could not be read (${error.javaClass.simpleName})",
-            )
-        }
-    }
-
-    // endregion
-
-    // region detector_runs
-
-    /**
-     * The detector returns a result - a box or an explicit "no subject" - within five seconds,
-     * without throwing.
-     *
-     * WHY: `MediaPipeSubjectDetector.detect` is asynchronous and swallows every engine failure into
-     * a log line, so a detector that never answers is invisible. This check waits for an actual
-     * answer rather than trusting the call to have returned.
-     *
-     * A null box is a PASS here, deliberately: "no subject" is a real answer, and the synthetic
-     * frame is not a photograph of a person. Whether a subject was found is the informational check
-     * that follows.
-     */
-    private suspend fun checkDetectorRuns(): CheckOutcome {
-        val active = detector ?: MediaPipeSubjectDetector(
-            appContext,
-            // Zero disables the per-frame throttle, so the first call is not silently dropped.
-            minIntervalMs = 0L,
-        ).also { detector = it }
-
-        val frame = CoachSelfTestDrive.syntheticFrame(timestampMs = SystemClock.elapsedRealtime())
-        val startedAt = SystemClock.elapsedRealtime()
-        active.detect(frame)
-        val result = awaitDetection(active, DETECTOR_WAIT_MS)
-            ?: return CheckOutcome.fail(
-                "the detector produced no result within $DETECTOR_WAIT_MS ms: the model did not " +
-                    "run, or its worker never answered",
-            )
-        val answer = if (result.bounds == null) "an explicit no-subject" else "a bounding box"
-        return CheckOutcome.pass(
-            "the detector answered in ${SystemClock.elapsedRealtime() - startedAt} ms with $answer",
-        )
-    }
-
-    // endregion
-
-    // region detector_finds_subject
-
-    /**
-     * With the camera pointed at whatever is in front of it, report whether a subject was found.
-     *
-     * WHY informational: the phone may be facing a wall, a ceiling or a dark room. Failing this
-     * would make the whole report unreliable exactly when it is most needed - the user runs it,
-     * points the lens at nothing, and reads a red row that means nothing. The answer is still
-     * recorded, because "the detector found a subject on the real pipeline" is the single most
-     * valuable line in the report when it says yes.
-     *
-     * A fresh detector is built so that a result cannot be the synthetic frame's answer carried
-     * over from `detector_runs`.
-     */
-    private suspend fun checkDetectorFindsSubject(): CheckOutcome {
-        val frame = firstFrame.get()
-            ?: return CheckOutcome.skip(
-                "no analysis frame arrived, so there is nothing to look for a subject in",
-                informational = true,
-            )
-        val fresh = MediaPipeSubjectDetector(appContext, minIntervalMs = 0L)
+    /** The person model loads and answers, on a picture with nobody in it. */
+    private fun checkPersonModel(): CheckOutcome {
+        val finder = PersonFinder(appContext)
         try {
-            fresh.detect(AnalysisBridge.toCoachFrame(frame))
-            val result = awaitDetection(fresh, DETECTOR_WAIT_MS)
-                ?: return CheckOutcome.informational(
-                    SelfTestState.SKIP,
-                    "the detector did not answer within $DETECTOR_WAIT_MS ms on the live frame",
-                )
-            val bounds = result.bounds
-                ?: return CheckOutcome.informational(
-                    SelfTestState.SKIP,
-                    "no subject found in the live frame - expected when the lens faces a wall",
-                )
-            return CheckOutcome.informational(
-                SelfTestState.PASS,
-                String.format(
-                    Locale.ROOT,
-                    "subject found in the live frame at (%.3f, %.3f)-(%.3f, %.3f)",
-                    bounds.left,
-                    bounds.top,
-                    bounds.right,
-                    bounds.bottom,
-                ),
-            )
+            val started = SystemClock.elapsedRealtime()
+            val seen = finder.find(TestPicture)
+                ?: return if (finder.works) {
+                    CheckOutcome.pass("answered in ${SystemClock.elapsedRealtime() - started} ms, nobody found in the test picture")
+                } else {
+                    CheckOutcome.fail("the person model could not be opened or run")
+                }
+            return CheckOutcome.pass("answered in ${SystemClock.elapsedRealtime() - started} ms with $seen")
         } finally {
-            fresh.close()
+            finder.close()
+        }
+    }
+
+    /** The photo model gives the same ratings here as on the computer it was trained on. */
+    private fun checkCropModel(): CheckOutcome {
+        val model = CropModel(appContext)
+        try {
+            val first = model.rate(TestPicture, TestPicture.BOXES)
+                ?: return CheckOutcome.fail("the photo model could not be opened or run")
+            val started = SystemClock.elapsedRealtime()
+            model.rate(TestPicture, TestPicture.BOXES)
+            val took = SystemClock.elapsedRealtime() - started
+            val ratings = (first.framing + first.worth).toList()
+            val off = ratings.indices.maxOf { abs(ratings[it] - TestPicture.RATINGS[it]) }
+            val said = ratings.joinToString { String.format(Locale.ROOT, "%.3f", it) }
+            return if (off < 0.02f) {
+                CheckOutcome.pass("same ratings as in training ($said), $took ms")
+            } else {
+                CheckOutcome.fail("ratings differ from training by $off: $said")
+            }
+        } finally {
+            model.close()
         }
     }
 
     // endregion
 
-    // region geometry_projection
+    // region coach_look
 
-    /**
-     * A known rect projected at the device's real rotation is finite, non-empty and inside 0..1.
-     *
-     * WHY this is the check the whole feature was worth building for: `AnalysisBridge.projectToScreen`
-     * returns null for six different reasons and `CoachViewModel` renders all of them as "no
-     * target". One of those reasons is a NaN aspect - a preview measured `0 x 0` before its first
-     * layout pass computes `0f / 0f`, and `NaN <= 0f` is false, so a naive sign check lets it
-     * through and every coordinate downstream becomes NaN. The bracket then does not appear and
-     * nothing anywhere says why. Feeding a real frame's real angles through the real projection
-     * catches that without a human looking at the screen.
-     *
-     * The historical bug it would have caught: "the yellow box never appears", in its geometry form
-     * - the box computed, projected to nothing, and drawn nowhere.
-     */
-    private fun checkGeometryProjection(): CheckOutcome {
-        val realFrame = firstFrame.get()
-        val frame = if (realFrame != null) {
-            AnalysisBridge.toCoachFrame(realFrame)
-        } else {
-            CoachSelfTestDrive.syntheticFrame(
-                rotationDegrees = 0,
-                sensorOrientation = CoachSelfTestDrive.QUARTER_TURN_DEGREES,
-            )
-        }
-        val source = if (realFrame != null) "the live frame" else "a synthetic frame (no live frame)"
-
-        val viewAspect = if (previewView.width > 0 && previewView.height > 0) {
-            previewView.width.toFloat() / previewView.height.toFloat()
-        } else {
-            AnalysisBridge.fallbackViewAspect(frame)
-        }
-        val isFrontFacing = session.activeLensFacing == CameraSelector.LENS_FACING_FRONT
-        val target = DetectRect(
-            left = PROJECTION_TARGET_LEFT,
-            top = PROJECTION_TARGET_TOP,
-            right = PROJECTION_TARGET_RIGHT,
-            bottom = PROJECTION_TARGET_BOTTOM,
-        )
-        val description = AnalysisBridge.geometryDescription(target, frame, viewAspect, isFrontFacing)
-
-        val projected = AnalysisBridge.projectToScreen(
-            target = target,
-            frame = frame,
-            viewAspect = viewAspect,
-            scaleType = AnalysisBridge.scaleType,
-            isFrontFacing = isFrontFacing,
-        ) ?: return CheckOutcome.fail(
-            "projection returned nothing drawable for a centred 0.5 x 0.5 target: $description",
-        )
-
-        if (!projected.hasFiniteCoordinates()) {
-            return CheckOutcome.fail("the projected rect is not finite: $description")
-        }
-        if (projected.width <= 0f || projected.height <= 0f) {
-            return CheckOutcome.fail("the projected rect has no area: $description")
-        }
-        if (!insideUnitSquare(projected)) {
-            return CheckOutcome.fail(
-                String.format(
-                    Locale.ROOT,
-                    "the projected rect escapes 0..1: (%.4f, %.4f)-(%.4f, %.4f)",
-                    projected.left,
-                    projected.top,
-                    projected.right,
-                    projected.bottom,
-                ),
-            )
-        }
-
-        // The same projection at all four quarter turns of DISPLAY rotation, holding the DEVICE'S
-        // OWN sensor mounting angle: the mapper composes the two rotations, and three of the four
-        // combinations are the ones nobody ever looks at by hand. The sensor angle is not swept
-        // because it is a property of the hardware - substituting a guess for it would test a
-        // phone the user does not own. Each turn must also have positive area, not merely finite
-        // corners inside 0..1: a rect with right == left is "inside the unit square" and still
-        // draws nothing.
-        val sensorOrientation = frame.sensorOrientation
-        val badTurns = ArrayList<Int>(QUARTER_TURNS.size)
-        for (degrees in QUARTER_TURNS) {
-            val probe = AnalysisBridge.projectToScreen(
-                target = target,
-                frame = CoachSelfTestDrive.syntheticFrame(
-                    rotationDegrees = degrees,
-                    sensorOrientation = sensorOrientation,
-                ),
-                viewAspect = viewAspect,
-                scaleType = AnalysisBridge.scaleType,
-                isFrontFacing = isFrontFacing,
-            )
-            val drawable = probe != null &&
-                probe.hasFiniteCoordinates() &&
-                probe.width > 0f &&
-                probe.height > 0f &&
-                insideUnitSquare(probe)
-            if (!drawable) badTurns.add(degrees)
-        }
-        if (badTurns.isNotEmpty()) {
-            return CheckOutcome.fail(
-                "the projection is not drawable at rotation(s) ${badTurns.joinToString(", ")} " +
-                    "with sensor orientation $sensorOrientation deg: $description",
-            )
-        }
-
-        return CheckOutcome.pass(
-            String.format(
-                Locale.ROOT,
-                "0.5 x 0.5 centred target projects to (%.3f, %.3f)-(%.3f, %.3f) on %s at " +
-                    "rotation %d deg, sensor %d deg, viewAspect %.3f; all four turns drawable",
-                projected.left,
-                projected.top,
-                projected.right,
-                projected.bottom,
-                source,
-                frame.rotationDegrees,
-                sensorOrientation,
-                viewAspect,
-            ),
-        )
+    /** The coach looks at a real camera picture and answers, with a box or with "nothing here". */
+    private suspend fun checkCoachLook(): CheckOutcome {
+        val answer = CompletableDeferred<CheckOutcome>()
+        // A picture's colours can only be read while the camera is handing it over.
+        session.setAnalyzer { frame -> if (!answer.isCompleted) answer.complete(look(frame)) }
+        return withTimeoutOrNull(COACH_LOOK_WAIT_MS) { answer.await() }
+            ?: CheckOutcome.skip("no camera picture arrived to look at")
     }
 
-    // endregion
-
-    // region coach_scan
-
-    /**
-     * `CoachController.scan()` returns a drawable target for a synthetic frame with a subject in it.
-     *
-     * WHY: the scan is the coach's first step and its answer is what the overlay draws. A scan that
-     * returns nothing on a frame that plainly contains a subject is the "yellow box never appears"
-     * bug at the point it actually occurs, before any geometry is involved.
-     *
-     * The frame is [CoachSelfTestDrive.FRAME_WIDTH] x [CoachSelfTestDrive.FRAME_HEIGHT] = 96 x 96,
-     * a light block (luma 200) on a dark field (luma 32), and the block's own box is supplied as the
-     * detection because the controller's scene record carries no saliency - see
-     * [CoachSelfTestDrive] for why a synthetic scene has to arrive with both halves.
-     *
-     * A null answer is a FAIL, not a SKIP: this check needs no hardware, so there is no missing
-     * input it could be excused for.
-     */
-    private fun checkCoachScan(): CheckOutcome {
-        val controller = CoachController(CoachConfig())
-        val frame = CoachSelfTestDrive.syntheticFrame(timestampMs = SystemClock.elapsedRealtime())
-        val target = try {
-            controller.onFrame(frame, CoachSelfTestDrive.subjectDetection())
-            controller.scan()
-        } catch (error: RuntimeException) {
-            Log.w(SELF_TEST_TAG, "coach scan threw", error)
-            return CheckOutcome.fail(
-                "scan() threw ${error.javaClass.simpleName}: ${error.message}",
-            )
+    private fun look(frame: AnalysisFrame): CheckOutcome {
+        val gray = GrayImage.fromLuma(frame.luma, frame.width, frame.height, frame.rotationDegrees)
+            ?: return CheckOutcome.fail("the camera picture could not be read")
+        if (frame.colour(CropModel.SIDE) == null) {
+            return CheckOutcome.fail("the camera picture came without colour, which the models need")
         }
-        if (target == null) {
-            return CheckOutcome.fail(
-                "scan() returned no target for a ${frame.width}x${frame.height} frame with a " +
-                    "centred subject, so the bracket would never be drawn",
-            )
+        val people = PersonFinder(appContext)
+        val model = CropModel(appContext)
+        try {
+            val scene = object : SceneView {
+                override val gray = gray
+                override val subject by lazy { people.find(this) }
+                override fun colour(size: Int) = frame.colour(size)
+            }
+            val request = FindRequest(DetectRect(0f, 0f, 1f, 1f), null)
+            val finder = SceneFrameFinder(model)
+            val person = scene.subject
+            finder.find(scene, request)
+            val started = SystemClock.elapsedRealtime()
+            val box = finder.find(scene, request)
+            val took = SystemClock.elapsedRealtime() - started
+            val worth = model.rate(scene, listOf(DetectRect(0f, 0f, 1f, 1f)))?.worth?.first()
+                ?: return CheckOutcome.fail("the photo model could not be opened or run")
+            return CheckOutcome.pass("looked in $took ms, person=$person, box=${box ?: "nothing good here"}, worth=$worth")
+        } catch (failure: RuntimeException) {
+            return CheckOutcome.fail("looking failed: " + failure.javaClass.name + ": " + failure.message)
+        } finally {
+            people.close()
+            model.close()
         }
-        val rect = target.rect
-        if (!rect.hasFiniteCoordinates()) {
-            return CheckOutcome.fail(
-                String.format(
-                    Locale.ROOT,
-                    "scan() returned a target with non-finite coordinates: (%.4f, %.4f)-(%.4f, %.4f)",
-                    rect.left,
-                    rect.top,
-                    rect.right,
-                    rect.bottom,
-                ),
-            )
-        }
-        if (rect.width <= 0f || rect.height <= 0f) {
-            return CheckOutcome.fail("scan() returned a target with no area")
-        }
-        if (!insideUnitSquare(rect)) {
-            return CheckOutcome.fail(
-                String.format(
-                    Locale.ROOT,
-                    "scan() returned a target outside 0..1: (%.4f, %.4f)-(%.4f, %.4f)",
-                    rect.left,
-                    rect.top,
-                    rect.right,
-                    rect.bottom,
-                ),
-            )
-        }
-        return CheckOutcome.pass(
-            String.format(
-                Locale.ROOT,
-                "scan() found a target at (%.3f, %.3f)-(%.3f, %.3f) on a %dx%d synthetic frame",
-                rect.left,
-                rect.top,
-                rect.right,
-                rect.bottom,
-                frame.width,
-                frame.height,
-            ),
-        )
-    }
-
-    // endregion
-
-    // region coach_aligns
-
-    /**
-     * Driving a synthetic aligned sequence produces exactly one `Capture` command.
-     *
-     * WHY exactly one: zero means the coach never fires, so the shutter never happens on its own;
-     * more than one means it fires on every frame it is aligned, which is a burst of photos from a
-     * single pose. Both are invisible in a screenshot of a live viewfinder and both are trivially
-     * caught by replaying a fixed sequence.
-     *
-     * WHY this check must never SKIP: it is the only one that proves the product's core loop - scan,
-     * guide, align, fire - on the device it is actually running on. It needs no camera, no
-     * permission and no sensor, so there is nothing that could be legitimately missing; the only
-     * inputs are the synthetic frames [CoachSelfTestDrive] builds and the real [CoachController].
-     *
-     * The historical bug it would have caught: the coach "working" - the bracket appearing, the user
-     * aligning - and the shutter never firing, or firing twelve times.
-     */
-    private fun checkCoachAligns(): CheckOutcome {
-        val frames = CoachSelfTestDrive.alignedSequence()
-        val result = try {
-            CoachSelfTestDrive.driveAlignedSequence(CoachController(CoachConfig()), frames)
-        } catch (error: RuntimeException) {
-            Log.w(SELF_TEST_TAG, "coach drive threw", error)
-            return CheckOutcome.fail(
-                "driving the coach threw ${error.javaClass.simpleName}: ${error.message}",
-            )
-        }
-        // The scan frame is the one the sequence spends before any guidance can start, so the budget
-        // quoted in the reason is the number of frames that were actually driven.
-        val budget = frames.size - 1
-        if (result.screenTarget == null || result.frameTarget == null) {
-            return CheckOutcome.fail(
-                "the scan on the first frame of the sequence returned no target, so none of the " +
-                    "$budget aligned frames could be driven",
-            )
-        }
-        if (result.captureCount != 1) {
-            return CheckOutcome.fail(
-                "expected exactly one Capture command from an aligned sequence of $budget frames, " +
-                    "got ${result.captureCount} (commands: " +
-                    result.commandNames.joinToString(", ") + ")",
-            )
-        }
-        return CheckOutcome.pass(
-            "an aligned sequence of $budget frames produced exactly one Capture command, on frame " +
-                "${result.firstCaptureFrame} of $budget, in ${result.commandNames.size} commands",
-        )
     }
 
     // endregion
@@ -1207,7 +594,9 @@ class SelfTest(
         // The provider lambda, not a stored use case: a capture must use whatever is bound at the
         // instant it runs, which is the contract CaptureController is built around.
         val controller = CaptureController(context = appContext) { session.imageCapture }
-        val outcome = controller.captureDetailed()
+        val outcome = controller.captureDetailed(
+            PhotoCut { photo -> PhotoArea.middle(1f, photo.width, photo.height) },
+        )
         captureOutcome = outcome
 
         // `is` checks rather than a `when` over the sealed result: this file must keep compiling if
@@ -1234,6 +623,12 @@ class SelfTest(
                 "the capture reported success but the file at $path is " +
                     (if (size < 0L) "missing" else "empty"),
             )
+        }
+        if (result.cutFailed || abs(result.width - result.height) > 2) {
+            return CheckOutcome.fail("asked for a square part but got ${result.width}x${result.height}")
+        }
+        if (result.originalUri == result.uri || !File(result.originalUri.path.orEmpty()).exists()) {
+            return CheckOutcome.fail("the whole picture was not kept next to the framed part")
         }
         return CheckOutcome.pass(
             String.format(
@@ -1279,6 +674,10 @@ class SelfTest(
             } ?: -1
         } catch (security: SecurityException) {
             Log.w(SELF_TEST_TAG, "reading the published row was refused", security)
+            // Before Android 10 reading needs a permission of its own, which the app has no use for.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                return CheckOutcome.skip("the photo is in the gallery; this Android only lets the gallery read it back")
+            }
             return CheckOutcome.fail(
                 "the published row exists but reading it back was refused (SecurityException)",
             )
@@ -1467,39 +866,8 @@ class SelfTest(
         return firstFrame.get()
     }
 
-    /**
-     * Waits for the detector to publish any result at all.
-     *
-     * `detect` returns the *previous* result immediately and does its work on a worker thread, so
-     * the only honest way to know the engine ran is to watch `lastDetection()` change from null.
-     */
-    private suspend fun awaitDetection(
-        detector: MediaPipeSubjectDetector,
-        timeoutMs: Long,
-    ): DetectionResult? {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        while (SystemClock.elapsedRealtime() < deadline) {
-            val result = detector.lastDetection()
-            if (result != null) return result
-            delay(POLL_INTERVAL_MS)
-        }
-        return detector.lastDetection()
-    }
-
-    /** True when every corner of [rect] is inside the unit square, in reading order. */
-    private fun insideUnitSquare(rect: DetectRect): Boolean =
-        rect.left in 0f..1f &&
-            rect.top in 0f..1f &&
-            rect.right in 0f..1f &&
-            rect.bottom in 0f..1f &&
-            rect.right >= rect.left &&
-            rect.bottom >= rect.top
-
-    private fun facingName(): String = if (session.activeLensFacing == CameraSelector.LENS_FACING_FRONT) {
-        "front"
-    } else {
-        "back"
-    }
+    private fun facingName(): String =
+        if (session.activeLensFacing == CameraSelector.LENS_FACING_FRONT) "front" else "back"
 
     /**
      * The size of a published row, or -1 when the provider will not report one.
@@ -1537,17 +905,8 @@ class SelfTest(
         /** Pure inspection of a frame already in hand. */
         const val TIMEOUT_FRAME_SHAPE_MS = 5_000L
 
-        /** Opening a packaged asset; the file itself is a few hundred kilobytes. */
-        const val TIMEOUT_DETECTOR_MODEL_MS = 10_000L
-
-        /** A first model load plus one inference, with headroom for a cold CPU delegate. */
-        const val TIMEOUT_DETECTOR_RUNS_MS = 10_000L
-
-        /** Pure arithmetic over four frames. */
-        const val TIMEOUT_GEOMETRY_MS = 5_000L
-
-        /** Pure coach logic over a scripted sequence. */
-        const val TIMEOUT_COACH_MS = 10_000L
+        /** Opening a packaged model and running it once on a slow phone. */
+        const val TIMEOUT_MODEL_MS = 20_000L
 
         /** Two zoom setter round trips to the camera. */
         const val TIMEOUT_ZOOM_MS = 10_000L
@@ -1565,32 +924,17 @@ class SelfTest(
         /** How long the first analysis frame is given, per the check's own contract. */
         const val ANALYSIS_FRAME_WAIT_MS = 5_000L
 
-        /** How long the detector is given to answer. */
-        const val DETECTOR_WAIT_MS = 5_000L
+    /** Opening both models for the first time takes seconds on a slow phone. */
+    const val COACH_LOOK_WAIT_MS = 20_000L
 
-        /** Polling interval for both waits. Short enough to measure latency, long enough to be free. */
+        /** Polling interval. Short enough to measure latency, long enough to be free. */
         const val POLL_INTERVAL_MS = 40L
-
-        /** The asset the detector loads. Mirrors `MediaPipeSubjectDetector`'s private constant. */
-        const val DETECTOR_MODEL_ASSET = "selfie_segmenter.tflite"
-
-        /** Enough bytes to prove the asset is a real file rather than a zero-length placeholder. */
-        const val MODEL_HEADER_BYTES = 16
 
         /** The only API level whose gallery publish needs a runtime storage grant. */
         const val LEGACY_GALLERY_API = 28
 
         /** Where the lens is left after the zoom check. */
         const val DEFAULT_ZOOM_RATIO = 1f
-
-        /** The four display rotations the projection is swept over: one full turn of quarter turns. */
-        val QUARTER_TURNS: List<Int> = listOf(0, 90, 180, 270)
-
-        /** The known rect pushed through the projection: a centred square half the frame wide. */
-        const val PROJECTION_TARGET_LEFT = 0.25f
-        const val PROJECTION_TARGET_TOP = 0.25f
-        const val PROJECTION_TARGET_RIGHT = 0.75f
-        const val PROJECTION_TARGET_BOTTOM = 0.75f
 
         /** Bytes read back from the published row: enough to prove it opens and has content. */
         const val READ_BACK_BYTES = 16
@@ -1629,4 +973,24 @@ private fun runOnMainBlocking(block: () -> Unit) {
     }
     // A bounded wait: an unbounded one turns a stuck main thread into a hung self-test.
     latch.await(5, TimeUnit.SECONDS)
+}
+
+/** A made-up picture and how the trained model rates three boxes of it on a computer: framing, then worth. */
+private object TestPicture : SceneView {
+    override val gray = GrayImage(64, 64, FloatArray(64 * 64))
+    override val subject: DetectRect? = null
+
+    override fun colour(size: Int): IntArray = IntArray(size * size) { i ->
+        val x = i % size
+        val y = i / size
+        val disc = (x - 120) * (x - 120) + (y - 90) * (y - 90) < 3600
+        (((x * 3 + y) % 256) shl 16) or (((x + y * 2) % 256) shl 8) or (if (disc) 240 else 30)
+    }
+
+    val BOXES = listOf(
+        DetectRect(0f, 0f, 1f, 1f),
+        DetectRect(0.1f, 0.1f, 0.7f, 0.7f),
+        DetectRect(0.3f, 0.4f, 0.9f, 1f),
+    )
+    val RATINGS = floatArrayOf(0.6090f, -0.5308f, -1.3036f, 1.0943f, 0.6835f, 0.1098f)
 }

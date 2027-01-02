@@ -17,6 +17,9 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
@@ -108,7 +111,7 @@ import kotlin.math.abs
  */
 class CameraSession(
     private val context: Context,
-    private val lifecycleOwner: LifecycleOwner,
+    host: LifecycleOwner,
     private val previewView: PreviewView,
     initialLensFacing: Int = CameraSelector.LENS_FACING_BACK,
 ) {
@@ -174,6 +177,16 @@ class CameraSession(
     @Volatile
     private var pendingAnalyzer: ((AnalysisFrame) -> Unit)? = null
 
+    /** See [lensReachOf]. */
+    @Volatile
+    var lensReach: Float? = null
+        private set
+
+    /** See [sharesSensorClock]. */
+    @Volatile
+    var picturesUseSensorClock: Boolean = false
+        private set
+
     private val mutableAnalysisAvailable = MutableStateFlow(false)
 
     /**
@@ -187,6 +200,28 @@ class CameraSession(
 
     @Volatile
     private var lensFacing: Int = initialLensFacing
+
+    /** Brightness by hand. */
+    val light: CameraLight = CameraLight({ boundCamera }, previewView)
+
+    private var wideLens: WideLens? = null
+    private var mainReach: Float? = null
+
+    /** False once a phone refused the camera we preferred over its usual back one. */
+    private var mayChooseMain: Boolean = true
+
+    @Volatile
+    private var wide: Boolean = false
+
+    /** True while the wide lens is in use instead of the main one. */
+    val isWide: Boolean get() = wide && lensFacing == CameraSelector.LENS_FACING_BACK
+
+    /**
+     * The zoom of the phone's separate wide lens compared with the main one, such as 0.6. Null when
+     * there is none, or when the main camera reaches it by zooming out.
+     */
+    val wideRatio: Float?
+        get() = wideLens?.ratio?.takeIf { lensFacing == CameraSelector.LENS_FACING_BACK && (wide || (zoomRange?.start ?: 1f) > 0.95f) }
 
     @Volatile
     private var running: Boolean = false
@@ -321,6 +356,9 @@ class CameraSession(
             return zoomState.minZoomRatio..zoomState.maxZoomRatio
         }
 
+    /** Made on first use, which is on the main thread; a session may be built on any thread. */
+    private val lifecycleOwner by lazy(LazyThreadSafetyMode.NONE) { PatientLifecycle(host) }
+
     private val lifecycleObserver: DefaultLifecycleObserver = object : DefaultLifecycleObserver {
         override fun onDestroy(owner: LifecycleOwner) {
             // The host is going away for good: release the sensor now instead of waiting for GC,
@@ -357,6 +395,47 @@ class CameraSession(
             applyTargetRotation()
         }
     }
+
+    /** Stops for good; call it on the main thread. This session can't be started again. */
+    fun close() {
+        stop()
+        lifecycleOwner.close()
+    }
+
+    /** Opens the camera afresh, for when it has stopped answering. */
+    suspend fun restart() {
+        Trace.warn(Trace.AREA_CAMERA, "session.restart")
+        stop()
+        start()
+    }
+
+    /**
+     * Quarter turns clockwise the phone is held at, compared with its screen. Photos taken from now
+     * on are upright for a phone held that way; the preview and the loop don't change. Main thread.
+     */
+    var photoTurns: Int = 0
+        set(value) {
+            field = value
+            imageCaptureUseCase?.targetRotation = photoRotation(currentDisplayRotation())
+        }
+
+    /** Quarter turns of the screen itself. Main thread. */
+    val displayTurns: Int get() = currentDisplayRotation()
+
+    private fun photoRotation(display: Int): Int = Math.floorMod(display - photoTurns, 4)
+
+    /** The flash setting; it survives a restart and a change of camera. */
+    @Volatile
+    var flashMode: Int = ImageCapture.FLASH_MODE_OFF
+        set(value) {
+            field = value
+            imageCaptureUseCase?.flashMode = value
+        }
+
+    /** Keeps the camera open until [pictureIsIn], even if the app leaves the screen meanwhile. */
+    fun pictureIsComing() = lifecycleOwner.hold()
+
+    fun pictureIsIn() = lifecycleOwner.release()
 
     /**
      * Binds preview and capture to the host lifecycle.
@@ -427,6 +506,27 @@ class CameraSession(
         return setLensFacing(next)
     }
 
+    /** Changes between the main back lens and the wide one; false, on the main lens, when it can't. */
+    suspend fun setWide(on: Boolean): Boolean {
+        if (on == isWide && running) return true
+        if (on && wideLens == null) return false
+        val attempt = tryBeginTransition(forStart = false) ?: return false
+        try {
+            wide = on
+            if (bindLocked(attempt)) return true
+            wide = false
+            if (on) {
+                // Listed, but not for us: never offer it again, and go on with the main lens.
+                Trace.warn(Trace.AREA_CAMERA, "lens.wide.failed", "back to the main lens")
+                wideLens = null
+            }
+        } finally {
+            endTransition()
+        }
+        start()
+        return false
+    }
+
     /**
      * Rebinds to the requested lens, using `CameraSelector.LENS_FACING_BACK` or
      * `CameraSelector.LENS_FACING_FRONT`.
@@ -471,6 +571,7 @@ class CameraSession(
         }
         try {
             lensFacing = facing
+            wide = false
             if (bindLocked(attempt)) {
                 Trace.info(Trace.AREA_CAMERA, "lens.switched", "facing=" + facingName(facing))
                 return true
@@ -584,11 +685,8 @@ class CameraSession(
      * reports an inverted range.
      */
     private fun clampedZoomRatio(requestedRatio: Float): Float? {
-        if (requestedRatio.isNaN()) return null
-        if (boundCamera == null) return null
         val zoomState = currentZoomState() ?: return null
-        if (zoomState.minZoomRatio > zoomState.maxZoomRatio) return null
-        return requestedRatio.coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
+        return zoomTheLensHas(requestedRatio, zoomState.minZoomRatio, zoomState.maxZoomRatio)
     }
 
     /**
@@ -815,8 +913,16 @@ class CameraSession(
      */
     private suspend fun bindUseCases(provider: ProcessCameraProvider, attempt: Long): BindResult {
         val facing = lensFacing
+        var chosenMain: CameraSelector? = null
         val selector = try {
-            CameraSelector.Builder().requireLensFacing(facing).build()
+            if (facing == CameraSelector.LENS_FACING_BACK && !wide) {
+                val backs = WideLens.find(provider)
+                wideLens = backs.wide
+                if (mayChooseMain) chosenMain = backs.main
+            }
+            wideLens?.takeIf { wide && facing == CameraSelector.LENS_FACING_BACK }?.selector()
+                ?: chosenMain
+                ?: CameraSelector.Builder().requireLensFacing(facing).build()
         } catch (illegalArgument: IllegalArgumentException) {
             Log.w(TAG, "Invalid camera selector for lens facing $facing", illegalArgument)
             Trace.error(
@@ -828,9 +934,13 @@ class CameraSession(
             return BindResult.FAILED
         }
 
-        val preview = Preview.Builder().build()
+        // One shape for all three, so that a place in one picture is the same place in the others.
+        val preview = Preview.Builder().setResolutionSelector(fourByThree()).build()
         val imageCapture = ImageCapture.Builder()
+            .setResolutionSelector(fourByThree())
+            .setJpegQuality(JPEG_QUALITY)
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setFlashMode(flashMode)
             .build()
         val imageAnalysis = buildImageAnalysis()
         preview.setSurfaceProvider(previewView.surfaceProvider)
@@ -852,8 +962,12 @@ class CameraSession(
                 Trace.AREA_CAMERA,
                 "bind.failed",
                 illegalArgument,
-                "stage=bind facing=" + facingName(facing),
+                "stage=bind facing=" + facingName(facing) + " chosen=" + (chosenMain != null),
             )
+            if (chosenMain != null) {
+                mayChooseMain = false
+                return bindUseCases(provider, attempt)
+            }
             return BindResult.FAILED
         } catch (illegalState: IllegalStateException) {
             Log.w(TAG, "CameraX rejected the binding because it is already in use", illegalState)
@@ -898,6 +1012,10 @@ class CameraSession(
                 previewUseCase = preview
                 imageCaptureUseCase = imageCapture
                 boundCamera = camera
+                val reach = lensReachOf(camera.cameraInfo)
+                if (!isWide) mainReach = reach
+                lensReach = if (isWide) wideLens?.ratio?.let { mainReach?.times(it) } else reach
+                picturesUseSensorClock = sharesSensorClock(camera.cameraInfo)
                 // The pipeline is built here, inside the lock, so it can never be published behind
                 // a teardown that has already cleared the binding: either this block wins and the
                 // controller is visible to setAnalyzer and to teardown, or the generation check
@@ -1008,7 +1126,7 @@ class CameraSession(
 
         val rotation = currentDisplayRotation()
         preview.targetRotation = rotation
-        imageCapture.targetRotation = rotation
+        imageCapture.targetRotation = photoRotation(rotation)
         // The analysis use case needs the rotation too. ImageProxy.imageInfo.rotationDegrees is
         // composed from this target rotation and the sensor orientation, so leaving it at
         // ROTATION_0 would hand the detector frames that claim to be upright in every orientation -
@@ -1032,6 +1150,16 @@ class CameraSession(
             },
         )
     }
+
+    /** The sensor's own shape: nothing it sees is thrown away before the app has looked at it. */
+    private fun fourByThree(size: Size? = null): ResolutionSelector = ResolutionSelector.Builder()
+        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+        .apply {
+            if (size != null) {
+                setResolutionStrategy(ResolutionStrategy(size, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
+            }
+        }
+        .build()
 
     /**
      * Builds the analysis use case: keep-only-latest backpressure, a 640x480 target and a YUV plane.
@@ -1062,7 +1190,7 @@ class CameraSession(
     @Suppress("DEPRECATION")
     private fun buildImageAnalysis(): ImageAnalysis = ImageAnalysis.Builder()
         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-        .setTargetResolution(ANALYSIS_RESOLUTION)
+        .setResolutionSelector(fourByThree(ANALYSIS_RESOLUTION))
         .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
         .build()
 
@@ -1121,6 +1249,30 @@ class CameraSession(
         provider.unbindAll()
         val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
         return BoundUseCases(camera = camera, analysisBound = false)
+    }
+
+    /**
+     * Focal length as a share of the upright picture's width at 1x: how far the picture slides when
+     * the phone turns. Null when the phone doesn't say.
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun lensReachOf(cameraInfo: CameraInfo): Float? = try {
+        val info = Camera2CameraInfo.from(cameraInfo)
+        val focal = info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        val sensor = info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val side = if (sensor == null) 0f else minOf(sensor.width, sensor.height)
+        if (focal == null || side <= 0f) null else (focal / side).takeIf { it in 0.3f..5f }
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
+    /** True when picture times count from boot like the motion sensor's, not from the last sleep. */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun sharesSensorClock(cameraInfo: CameraInfo): Boolean = try {
+        Camera2CameraInfo.from(cameraInfo).getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+            CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+    } catch (_: IllegalArgumentException) {
+        false
     }
 
     /**
@@ -1291,7 +1443,7 @@ class CameraSession(
     private fun applyTargetRotation() {
         val rotation = currentDisplayRotation()
         previewUseCase?.targetRotation = rotation
-        imageCaptureUseCase?.targetRotation = rotation
+        imageCaptureUseCase?.targetRotation = photoRotation(rotation)
         // Analysis last, and only if it is bound: this is what keeps `ImageProxy.rotationDegrees`
         // honest after the user turns the phone, so the detector's boxes stay aligned with what is
         // on screen instead of drifting by a quarter turn.
@@ -1596,6 +1748,8 @@ class CameraSession(
     private companion object {
         const val TAG = "CameraSession"
 
+        const val JPEG_QUALITY = 97
+
         /**
          * Analysis target resolution, 640x480.
          *
@@ -1630,3 +1784,10 @@ class CameraSession(
         const val ZOOM_EPSILON = 0.005f
     }
 }
+
+/**
+ * [asked] held inside what the lens reports; null when that is no zoom at all. Nothing else may reach
+ * the camera: a request for 0.6 from a lens that starts at 1 crashed a real phone's camera driver.
+ */
+internal fun zoomTheLensHas(asked: Float, min: Float, max: Float): Float? =
+    if (asked.isNaN() || !(min > 0f && min <= max)) null else asked.coerceIn(min, max)

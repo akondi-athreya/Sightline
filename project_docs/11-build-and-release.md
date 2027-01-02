@@ -20,27 +20,27 @@ entry and a git tag (`v0.9.6` etc.) where one was cut.
 which is why every update failed with "app was not installed". One uninstall was needed the
 first time the stable key shipped (0.9.5); after that updates install normally.
 
-## CI — `.github/workflows/android.yml`
+## CI: `.github/workflows/android.yml`
 
-Two jobs:
+1. **Assemble and test**: debug build and all unit tests. Every push to the pull request.
+2. **Walk through on a virtual phone** (by hand, or nightly on main): the phones are in `.github/phones.json`.
+   `.github/emulator.sh` installs the very APKs of step 1, runs `WalkTest` and the self-test, random taps and
+   a real update, and prints results, app log and frame times in the job log.
+3. **Save the screenshots** (by hand only): one commit on the branch `ci-results`.
 
-1. **build** — `./gradlew` assemble + unit tests. This is the gate and it is green.
-2. **emulator** — boots an API 34 x86_64 pixel_5 emulator, installs both APKs, runs
-   `LaunchTest` and `SelfTestInstrumentedTest` through `am instrument`.
+### How much to test (the owner's rule, 2027-01-02: runs cost time and tokens)
 
-### Why the emulator job never ran a test (fixed 2026-12-23)
+- While building: only the computer tests that touch the change. No virtual phone for a small fix.
+- A risky change (camera, saving photos, speed): one phone, only the tests for it:
+  `gh api -X POST .../dispatches -f ref=<branch> -f 'inputs[phones]=basic' -f 'inputs[tests]=WalkTest#bestSpotAlwaysAnswers'`
+- All four, once, when the owner says build: `-f 'inputs[version]=0.9.18'`. It is shared if all pass.
+- One fails: fix it, run only that phone and test again, then share without another run:
+  `-f 'inputs[passed]=<first run> <second run>' -f 'inputs[version]=0.9.18'`. Every phone must have passed in
+  one of them; the code of the last run is built, so its commit count is the `versionCode`.
+  All four again only when the fix touches something they all depend on.
 
-`reactivecircus/android-emulator-runner@v2` does **not** run `script:` as a script: it
-splits it on newlines and runs **each line as a separate `sh -c`**. The old block became
-nine throwaway shells — `set -e` protected nothing, the APK path variable died with its
-shell, and the `am instrument` line lost its class filter.
-
-The fix: `script:` is now a folded scalar (`>-`) that becomes **one** logical line; every
-exit code is captured; all diagnostics are collected *inside* the script while the device
-is alive (the action kills the emulator before the next step, so a post-action logcat step
-could never work); the pass/fail is decided by explicit markers (`FAILURES!!!`,
-`INSTRUMENTATION_FAILED`, `Process crashed`, or no `OK (` line) rather than the exit code.
-A nightly `schedule` was added.
+Virtual phones prove that it works on those Android versions and screen sizes, not how fast a real
+phone is.
 
 ## APK size
 
@@ -48,16 +48,25 @@ The debug APK is ~109 MB: unminified, with three ABIs including x86_64 for the e
 A release build (R8 + resource shrinking + arm only) is roughly a third of that. CI now
 also builds and publishes the release APK.
 
-## Test suite
+## Tests without a phone
 
-87 test files across the modules. The coach module alone has 297 @Test methods. Pure JVM tests are
-the bulk; a few are Robolectric (`MediaStoreWriter`, `CameraPermissionState`,
-`LibraryWiringTest`).
+Robolectric draws the real screens and decodes real JPEGs; the loop runs in simulation. Set
+`LOOKS_PHOTO=<jpg>` to see the camera and editor screens with a real photo behind them.
+`RatedPhotosTest` needs the GAICD photos and says how in its comment.
 
-Instrumented tests: `LaunchTest`, `CaptureFlowTest` (device-only), `SelfTestInstrumentedTest`.
+## Test builds update themselves
 
-## Running things without a device
-
-The sandbox has no Android SDK for Gradle in most sessions; the common workaround is
-compiling a module's pure Kotlin with `kotlinc` and running JUnit 4 directly. The Compose
-files cannot be compiled that way.
+- When a test build is opened it reads `update.json` from the GitHub release `test-app`, and offers a newer
+  version in a pop-up. "Update" downloads it, checks it and hands it to Android, which closes the app.
+- To ship one: start the workflow with a `version` (above). `.github/share.sh` builds a small APK
+  (`-Psightline.forPhones`, arm only) and uploads it. The files are public. Then give "## Next" in
+  `CHANGELOG.md` that name and raise `sightline.versionName`; the pop-up shows the first four points.
+- The owner's rule (2027-01-02): a version only when the owner asks for one. Until then changes collect
+  under "Next".
+- The debug key is public, so the signature proves nothing. The app takes files only over https from that
+  one release, and only when size, SHA-256, app name and version match `update.json`.
+- `versionCode` is the commit count: merge with a merge commit. A squash would lower it, and phones
+  refuse an older version.
+- All of it lives in `app/src/debug`. The release app has no internet permission, and "no network calls"
+  still holds for it. Google Play forbids apps that update themselves.
+- `UpdateTest` and `.github/emulator.sh` do a real update on every virtual phone, and a damaged one.

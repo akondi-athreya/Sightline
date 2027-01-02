@@ -1,17 +1,8 @@
 package app.sightline.coach.detect
 
 /**
- * A rectangle in a normalised 2D coordinate space whose origin is the TOP-LEFT corner of the
- * frame, with `left`/`right` running left-to-right along +x and `top`/`bottom` running
- * top-to-bottom along +y.
- *
- * Coordinates are unit-free fractions: `0f` is the left/top edge of the frame and `1f` is the
- * right/bottom edge. The same type is used for sensor space (the detector's output buffer) and
- * for screen space (the preview view), which is what lets [FrameMapper] express the conversion
- * as one pure function.
- *
- * Instances are immutable value objects. Nothing here clamps or validates implicitly: call
- * [isValid] or [clamped] explicitly at the boundary where that policy belongs.
+ * A box as fractions of a picture: (0,0) is the top left corner, (1,1) the bottom right.
+ * Nothing is clamped unless [clamped] is called.
  */
 data class DetectRect(
     val left: Float,
@@ -40,13 +31,6 @@ data class DetectRect(
     fun hasFiniteCoordinates(): Boolean =
         left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite()
 
-    /**
-     * True when all four coordinates are finite, the rect has strictly positive area, and it
-     * lies entirely inside the unit square `0f..1f` on both axes.
-     *
-     * A rect that is merely outside the frame is not "invalid input" for [FrameMapper] - that
-     * case is handled by [clamped]. This predicate is about degenerate or corrupt data.
-     */
     fun isValid(): Boolean {
         if (!hasFiniteCoordinates()) {
             return false
@@ -80,12 +64,6 @@ data class DetectRect(
         )
     }
 
-    /**
-     * Mirror of this rect about the vertical centre line of the unit square: `x -> 1 - x`.
-     *
-     * This is the operation a front-facing camera preview applies, and the one the saved photo
-     * does NOT apply - which is exactly why [FrameMapper] has to do it explicitly.
-     */
     fun flippedHorizontally(): DetectRect = DetectRect(
         left = 1f - right,
         top = top,

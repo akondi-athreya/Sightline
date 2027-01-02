@@ -188,27 +188,4 @@ class CameraCapabilitiesTest {
         val zoom = CameraCapabilities.from(lens(maxZoomRatio = 1.01f))
         assertTrue(zoom.canZoom)
     }
-
-    @Test
-    fun aspectRatiosFollowSensorGeometry() {
-        val fourByThreeSensor = CameraCapabilities.from(lens(jpegWidth = 4032, jpegHeight = 3024))
-        assertEquals(
-            listOf(
-                CaptureAspectRatio.RATIO_4_3,
-                CaptureAspectRatio.RATIO_16_9,
-                CaptureAspectRatio.RATIO_1_1,
-            ),
-            fourByThreeSensor.aspectRatios,
-        )
-
-        // A small 4:3 sensor can still crop to 4:3 and to 1:1, but a 16:9 crop would be 360 px tall.
-        val smallSensor = CameraCapabilities.from(lens(jpegWidth = 640, jpegHeight = 480))
-        assertEquals(
-            listOf(CaptureAspectRatio.RATIO_4_3, CaptureAspectRatio.RATIO_1_1),
-            smallSensor.aspectRatios,
-        )
-
-        val unknownGeometry = CameraCapabilities.from(lens(jpegWidth = 0, jpegHeight = 0))
-        assertTrue("unknown sensor size must offer no ratio at all", unknownGeometry.aspectRatios.isEmpty())
-    }
 }

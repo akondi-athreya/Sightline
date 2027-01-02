@@ -111,6 +111,8 @@ class AnalysisController(
      *
      * The thread is created lazily, so a session that never receives a frame never costs one.
      */
+    private val frameClock = FrameClock()
+
     private val analysisExecutor: ThreadPoolExecutor = object : ThreadPoolExecutor(
         1,
         1,
@@ -238,7 +240,7 @@ class AnalysisController(
     private fun processFrame(frame: ImageProxyFrame) {
         framesReceived.incrementAndGet()
         val currentConsumer = consumer ?: return
-        val copied = copyFrame(frame.proxy) ?: return
+        val copied = copyFrame(frame) ?: return
         logFrame(copied)
         currentConsumer(copied)
         framesDelivered.incrementAndGet()
@@ -277,13 +279,14 @@ class AnalysisController(
      * Why tightly packed: `rowStride` is usually larger than `width` (the Y plane is padded to a
      * hardware-friendly boundary), so copying the raw buffer would give the coach an array whose
      * rows do not line up with `width`. Packing here means every downstream consumer can index with
-     * `y * width + x` and be right, and [LumaHistogram] can treat the array as a flat pixel list.
+     * `y * width + x` and be right.
      *
      * @return the copied plane, or null when the frame is unusable (no planes, degenerate
      *   dimensions, or a truncated plane). Null means "skip this frame"; the caller still releases
      *   the frame, because the release is the dispatcher's and not this function's.
      */
-    private fun copyFrame(proxy: ImageProxy): AnalysisFrame? {
+    private fun copyFrame(frame: ImageProxyFrame): AnalysisFrame? {
+        val proxy = frame.proxy
         val width = proxy.width
         val height = proxy.height
         if (width <= 0 || height <= 0) {
@@ -365,9 +368,18 @@ class AnalysisController(
             // angle - the raw angle is carried separately for FrameMapper.
             rotationDegrees = imageInfo.rotationDegrees,
             // ImageProxy reports nanoseconds; the coach works in milliseconds.
-            timestampMs = imageInfo.timestamp / NANOS_PER_MILLI,
+            timestampMs = frameClock.timeNs(
+                imageInfo.timestamp, SystemClock.elapsedRealtimeNanos(), SystemClock.uptimeMillis() * NANOS_PER_MILLI,
+            ) / NANOS_PER_MILLI,
             sensorOrientation = sensorOrientation,
+            readColour = { size -> if (frame.isReleased) null else readColour(proxy, size) },
         )
+    }
+
+    private fun readColour(proxy: ImageProxy, size: Int): IntArray? {
+        if (proxy.planes.size < 3) return null
+        val (y, u, v) = proxy.planes.map { YuvPlane(it.buffer, it.rowStride, it.pixelStride) }
+        return YuvColour.upright(y, u, v, proxy.width, proxy.height, proxy.imageInfo.rotationDegrees, size)
     }
 
     private companion object {
@@ -398,6 +410,8 @@ class AnalysisController(
 private class ImageProxyFrame(val proxy: ImageProxy) : ReleasableFrame {
 
     private val released = AtomicBoolean(false)
+
+    val isReleased: Boolean get() = released.get()
 
     override fun release() {
         if (!released.compareAndSet(false, true)) return

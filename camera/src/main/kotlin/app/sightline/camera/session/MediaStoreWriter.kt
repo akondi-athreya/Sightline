@@ -209,6 +209,8 @@ class MediaStoreWriter(
                         displayName = displayName,
                         onRowInserted = onRowInserted,
                     )
+
+                    PublishAttempt.GalleryOwnFile -> attemptGalleryOwnFile(source, capturedAt, onRowInserted)
                 }
             } catch (cancellation: CancellationException) {
                 // Structured concurrency: the row is already deleted by the attempt's own
@@ -753,6 +755,33 @@ class MediaStoreWriter(
     // ---------------------------------------------------------------------------------------
     // Byte and metadata transfer
     // ---------------------------------------------------------------------------------------
+
+    /**
+     * Attempt 3, only below API 29: no path at all. The gallery makes a file in `Pictures` and the
+     * bytes go through it, so it works where this app can't write shared storage itself. That happens
+     * when the storage grant came while the app was running and Android has not remounted it yet.
+     */
+    @Suppress("DEPRECATION")
+    private fun attemptGalleryOwnFile(source: File, capturedAt: Long, onRowInserted: (Uri) -> Unit): AttemptOutcome {
+        val resolver = appContext.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.MIME_TYPE, MIME_TYPE_JPEG)
+            put(MediaStore.Images.Media.DATE_TAKEN, capturedAt)
+            put(MediaStore.Images.Media.DATE_ADDED, capturedAt / MILLIS_PER_SECOND)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return AttemptOutcome.Failed(MediaStoreWriteException("Attempt 3: MediaStore made no row."), absolutePath = null)
+        var published = false
+        try {
+            onRowInserted(uri)
+            // The whole file goes over, so its EXIF does too.
+            streamInto(resolver, uri, source)
+            published = true
+            return AttemptOutcome.Published(uri = uri, absolutePath = queryDataPath(resolver, uri), exifCopied = true)
+        } finally {
+            if (!published) deleteRowQuietly(resolver, uri)
+        }
+    }
 
     private fun streamInto(resolver: ContentResolver, uri: Uri, source: File) {
         val output = try {
@@ -1427,6 +1456,9 @@ enum class PublishAttempt(val logName: String) {
      * that index on a media scan instead of observing MediaStore inserts.
      */
     DirectFileWithMediaScan("attempt2:direct-file+media-scan"),
+
+    /** Attempt 3, below API 29 only: the gallery makes the file itself. */
+    GalleryOwnFile("attempt3:gallery-own-file"),
 }
 
 /**
@@ -1485,25 +1517,11 @@ enum class CaptureConfirmation(val message: String) {
 object PublishPolicy {
 
     /**
-     * The attempts to run, in order, for [apiLevel].
-     *
-     * Both attempts exist at every supported API level: the *mechanism* of attempt 1 differs below
-     * Q (no `IS_PENDING`), and the mechanism of attempt 2 differs too (direct `File` write below Q,
-     * `DATA`-column insert above it), but the *policy* - try the MediaStore protocol, then fall back
-     * to a file plus a media scan - is identical, and a device should never be left without the
-     * fallback because of its API level.
+     * The attempts to run, in order, for [apiLevel]: the MediaStore protocol, then a file plus a media
+     * scan, and below API 29 also a file the gallery makes itself.
      */
-    fun fallbackChain(apiLevel: Int): List<PublishAttempt> = ATTEMPT_ORDER
-
-    /** The attempt to run after [failed], or null when the chain is exhausted. */
-    fun nextAttemptAfter(failed: PublishAttempt): PublishAttempt? {
-        val index = ATTEMPT_ORDER.indexOf(failed)
-        if (index < 0) return null
-        return ATTEMPT_ORDER.getOrNull(index + 1)
-    }
-
-    /** True when [attempt] is the last one available, i.e. a failure there ends the publish. */
-    fun isLastAttempt(attempt: PublishAttempt): Boolean = nextAttemptAfter(attempt) == null
+    fun fallbackChain(apiLevel: Int): List<PublishAttempt> =
+        PublishAttempt.entries.filter { it != PublishAttempt.GalleryOwnFile || !MediaStoreNaming.isPendingSupported(apiLevel) }
 
     /**
      * How severe an EXIF copy failure is. Always [PublishSeverity.WARNING] when it threw, and
@@ -1562,12 +1580,8 @@ object PublishPolicy {
                 "direct file write into " + MediaStoreNaming.relativePathFor(apiLevel) +
                     " + MediaScannerConnection scan"
             }
+
+            PublishAttempt.GalleryOwnFile -> "MediaStore insert without a path into Pictures"
         }
     }
-
-    /** The fixed order. A list, not a set: the order is the contract. */
-    private val ATTEMPT_ORDER: List<PublishAttempt> = listOf(
-        PublishAttempt.MediaStoreInsert,
-        PublishAttempt.DirectFileWithMediaScan,
-    )
 }

@@ -2,10 +2,6 @@ package app.sightline
 
 import android.net.Uri
 import app.sightline.camera.session.CaptureResult
-import app.sightline.feature_develop.LoadStrategy
-import app.sightline.feature_develop.loadStrategyFor
-import app.sightline.feature_library.LibraryShot
-import app.sightline.feature_library.openPathOf
 import app.sightline.library.FileGateway
 import app.sightline.library.FileStat
 import app.sightline.library.ShotStore
@@ -43,7 +39,7 @@ import org.junit.Test
  * The Compose call site in `SightlineApp` - the destination, the route, the thumb's tap - cannot
  * be compiled or run without the Android and Compose toolchains. Everything that decision depends
  * on is here, but a shell that wired the same functions up to the wrong button would still pass.
- * `CaptureFlowTest` on a device is the other half of that guard.
+ * `WalkTest` on a device is the other half of that guard.
  */
 // Robolectric, because the wiring touches Uri and Bitmap: a plain JVM test gets Android's
 // stub jar, whose methods throw "not mocked" instead of running.
@@ -205,30 +201,6 @@ class LibraryWiringTest {
         harness.scheduler.queued.single().invoke()
 
         assertEquals(1, harness.store.index().entries.size)
-    }
-
-    /**
-     * Opening a cell hands the editor a `file://` address, and the editor opens it as a file.
-     *
-     * The address is built the way the grid builds it - `openPathOf` then `Uri.fromFile` - and then
-     * run through the editor's own `loadStrategyFor`, so this pins the contract between the two
-     * modules rather than a copy of it: a master opened as `content://` would go to the
-     * `ContentResolver` and fail, and a bare path would be `UNSUPPORTED` and refuse to open at all.
-     */
-    @Test
-    fun openingAShotFromTheGridYieldsAFileUriTheEditorOpensAsAFile() {
-        val harness = Harness()
-        val masterPath = harness.masterPath("IMG_20261223_101503.jpg")
-        val entry = requireNotNull(shotEntryFor(successAt(masterPath), harness.paths, id = "shot-9"))
-
-        val opened = Uri.fromFile(File(openPathOf(LibraryShot.of(entry))))
-
-        assertEquals("file://" + masterPath, opened.toString())
-        assertEquals(
-            "the editor would not open the library's own master: " + opened,
-            LoadStrategy.FILE,
-            loadStrategyFor(opened.toString()),
-        )
     }
 
     /**

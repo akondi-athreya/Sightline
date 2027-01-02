@@ -161,6 +161,25 @@ class MediaStoreWriterLegacyPublishRobolectricTest {
         )
     }
 
+    /** The grant can come before Android lets this app write; then the gallery makes the file itself. */
+    @Test
+    fun aFolderThatCantBeMadeStillGetsThePhotoIntoTheGallery() {
+        grantLegacyWritePermission()
+        val pictures = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_PICTURES)
+        pictures.mkdirs()
+        File(pictures, "Sightline").writeText("in the way")
+        val bytes = java.io.ByteArrayOutputStream()
+        val row = android.net.Uri.parse("content://media/external/images/media/1")
+        shadowOf(context.contentResolver).registerOutputStream(row, bytes)
+
+        val result = MediaStoreWriter(context = context, apiLevel = 28)
+            .publish(source = writeSourceFile(), capturedAt = CapturedAtMs, onRowInserted = { })
+
+        assertEquals(result.summary(), PublishAttempt.GalleryOwnFile, result.attempt)
+        assertEquals(row, result.uri)
+        assertArrayEquals(jpegBytes, bytes.toByteArray())
+    }
+
     /**
      * The Android 9 permission rule.
      *

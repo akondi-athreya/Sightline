@@ -64,7 +64,7 @@ private const val ENTRY_LABEL = "Self-test"
 private const val SESSION_ENTRY_LABEL = "Send report"
 
 /**
- * What the user is told after tapping "Save session report".
+ * What the user is told after tapping "Send report".
  *
  * Phrased as an instruction, not a status: the point of the button is that the file leaves the
  * phone, and a user who is told "report written" will not necessarily send it.
@@ -163,7 +163,7 @@ fun SelfTestScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Button(onClick = startRun, enabled = !running) {
-                Text(if (running) "Running..." else "Run self-test")
+                Text(if (running) "Running..." else "Run")
             }
             Spacer(Modifier.width(12.dp))
             // The one-tap export. Deliberately next to the run button and not behind a menu: the
@@ -187,7 +187,7 @@ fun SelfTestScreen(
                 },
                 enabled = !sharing,
             ) {
-                Text(if (sharing) "Preparing..." else "Save session report")
+                Text(if (sharing) "Preparing..." else "Send report")
             }
             Spacer(Modifier.width(12.dp))
             TextButton(onClick = onClose) {
@@ -203,7 +203,7 @@ fun SelfTestScreen(
         )
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "Save session report sends what the app did since it was opened, with the " +
+            text = "Send report sends what the app did since it was opened, with the " +
                 "phone's details and the last self-test if one has run. Nothing else is included.",
             style = MaterialTheme.typography.bodySmall,
         )
@@ -257,74 +257,6 @@ fun SelfTestScreen(
             }
         }
         Spacer(Modifier.height(24.dp))
-    }
-}
-
-/**
- * The debug-build affordance that opens the self-test.
- *
- * WHY a chip in the activity rather than a long-press on a version label or a button on the probe
- * screen: the app shell has no version label to long-press, and the probe screen is outside the
- * files this change is allowed to touch. The activity is allowed, so the entry point lives there,
- * is gated on `BuildConfig.DEBUG` at its call site, and is one tap - which is the whole requirement
- * for a person who installs APKs and reports what he sees.
- *
- * @param onOpen opens the screen.
- * @param modifier applied to the chip.
- */
-@Composable
-fun SelfTestEntryPoint(
-    onOpen: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(percent = 50))
-            .background(Color.Black.copy(alpha = 0.45f))
-            .clickable {
-                Trace.info(Trace.AREA_UI, "tap.selftest-entry")
-                onOpen()
-            }
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = ENTRY_LABEL,
-            style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.9f),
-        )
-    }
-}
-
-/**
- * The debug-build chip that exports the session report from the camera screen.
- *
- * WHY it exists beside the self-test chip: the case this serves is "the camera did something wrong
- * just now", and making the user leave the camera for the self-test screen to send the report is
- * one more step in a flow that already asks a non-technical person to do something unusual. It is
- * the same call the screen's own button makes, so the two cannot disagree.
- *
- * @param onShare invoked on tap. The caller owns the coroutine and the feedback.
- * @param modifier applied to the chip.
- */
-@Composable
-fun SessionReportEntryPoint(
-    onShare: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(percent = 50))
-            .background(Color.Black.copy(alpha = 0.45f))
-            .clickable(onClick = onShare)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = SESSION_ENTRY_LABEL,
-            style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.9f),
-        )
     }
 }
 

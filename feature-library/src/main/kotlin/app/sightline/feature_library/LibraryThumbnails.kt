@@ -1,8 +1,9 @@
 package app.sightline.feature_library
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.util.Log
+import app.sightline.camera.photo.TakenPhoto
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -53,18 +54,7 @@ object LibraryThumbnailLoader {
         )
     }
 
-    /**
-     * The two-pass decode. A missing or unreadable file makes `BitmapFactory` answer null rather
-     * than throw, and null is exactly the placeholder signal the caller already handles.
-     */
-    private fun decodeThumbnail(path: String, targetLongEdgePx: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(path, bounds)
-
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = thumbnailSampleSizeFor(bounds.outWidth, bounds.outHeight, targetLongEdgePx)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        return BitmapFactory.decodeFile(path, options)
-    }
+    /** Upright, whatever way the phone stored it. */
+    private fun decodeThumbnail(path: String, targetLongEdgePx: Int): Bitmap? =
+        TakenPhoto.read(File(path))?.small((targetLongEdgePx * 3 / 4).coerceAtLeast(1))
 }

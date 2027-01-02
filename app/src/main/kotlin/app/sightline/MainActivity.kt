@@ -5,38 +5,32 @@ import android.os.Bundle
 import android.util.Log
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.camera.view.PreviewView
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.lifecycleScope
 import app.sightline.camera.probe.CameraProbe
 import app.sightline.camera.probe.toJson
-import app.sightline.core_ui.theme.Components
 import app.sightline.core_ui.theme.SightlineTheme
-import app.sightline.core_ui.theme.Space
+import app.sightline.feature_camera.ClipWriter
+import app.sightline.feature_camera.MoreItem
+import app.sightline.update.Updates
 import app.sightline.selftest.SELF_TEST_INTENT_ACTION
 import app.sightline.selftest.SELF_TEST_INTENT_EXTRA
 import app.sightline.selftest.SELF_TEST_TAG
-import app.sightline.selftest.SelfTestEntryPoint
 import app.sightline.selftest.SelfTestSession
-import app.sightline.selftest.SessionReportEntryPoint
 import app.sightline.trace.Trace
+import app.sightline.trace.TestClips
 import app.sightline.trace.TraceExport
 import app.sightline.selftest.SelfTestRunner
 import app.sightline.selftest.SelfTestScreen
@@ -221,122 +215,36 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/**
- * The shell, plus the debug-build self-test entry point.
- *
- * Why the self-test REPLACES the shell rather than drawing over it: the viewfinder holds the camera
- * for as long as it is composed, and the self-test needs the camera. Drawing the self-test on top
- * would leave two bindings competing for one sensor, and the report would say the camera does not
- * bind - which is true, and is the harness's fault rather than the app's. Unmounting the viewfinder
- * lets its own `DisposableEffect` release the sensor, which is the same path a user takes when they
- * leave the camera.
- *
- * Why a chip and not a long-press on the version label: there is no version label in the shell, and
- * adding one would mean editing `SightlineApp` - outside this change. A tap is also the right
- * gesture for the person who actually runs this.
- */
+/** The app, plus what a test build needs: the self-test, the report and clip recording. */
 @Composable
 private fun SightlineRoot() {
     var selfTestOpen by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    Box(modifier = Modifier.fillMaxSize()) {
-        if (BuildConfig.DEBUG && selfTestOpen) {
-            SelfTestScreen(onClose = { selfTestOpen = false })
-        } else {
-            SightlineApp()
-            if (BuildConfig.DEBUG) {
-                DebugStrip(
-                    onOpenSelfTest = { selfTestOpen = true },
-                    onShareReport = {
-                        scope.launch {
-                            TraceExport.share(
-                                context = context,
-                                selfTestText = SelfTestSession.text(),
-                            )
-                        }
-                    },
-                    modifier = Modifier.align(Alignment.TopStart),
-                )
-            }
+    if (BuildConfig.DEBUG && selfTestOpen) {
+        BackHandler { selfTestOpen = false }
+        androidx.compose.material3.Surface(Modifier.fillMaxSize()) {
+            SelfTestScreen(onClose = { selfTestOpen = false }, modifier = Modifier.systemBarsPadding())
         }
+        return
     }
-}
-
-/**
- * The debug-build strip: the self-test and the session report, side by side, on the preview stage.
- *
- * ## WHY it moved, and the rule it is placed by
- *
- * 0.9.8 drew the two chips at `Alignment.TopStart` and `Alignment.TopEnd` with a hard-coded top
- * padding of 48 dp. The viewfinder's own top bar begins at the real status inset and is 56 dp tall, so
- * on the owner's vivo I2217 - where the inset is well under 48 dp - the chips were drawn through the
- * aspect ratio chip, the flash, the lens and the overflow dots. That is the reported collision.
- *
- * The rule this strip follows instead: **a debug affordance may be drawn only over the preview
- * stage, never over a control band.** The stage is the one region of the viewfinder that holds no
- * control band - the top bar is above it, and the caption, the control row and the shutter band are
- * all below it - and the one control inside it, the lens-stop pill, is anchored to the stage's
- * BOTTOM edge. So the strip is anchored to the stage's top edge, at the status inset the viewfinder
- * itself pads by plus the top bar's own token plus [Components.debugStripGap]:
- *
- *   strip top    = statusInset + [Components.topBar] + [Components.debugStripGap]
- *   strip bottom = strip top + [Components.debugStripHeight]
- *
- * A hard-coded number was the bug, so nothing here is hard-coded: the offset is the top bar's own
- * token and the inset is the same `statusBarsPadding()` the viewfinder's column uses, which is what
- * makes the two agree on any device and any status bar height. `LayoutCollisionTest` computes the
- * strip's rect and the top bar's rect from these constants and asserts that they cannot intersect;
- * it also asserts the strip stays clear of the lens-stop row, the caption and the shutter band, and
- * that the placement 0.9.8 used does intersect the bar.
- *
- * ## WHAT it does cover, and why that is the right trade
- *
- * In a debug build the strip sits over the top 24 dp of the picture's top-left corner. That is
- * unavoidable: a 48 dp target does not fit in the 32 dp of black dead space the column reserves
- * above the photo frame, and every other region holds a control. Covering part of the picture is
- * cheaper than covering a control, and the strip is DEBUG-only - a release build draws nothing.
- *
- * ## WHY two chips and not one folded debug button
- *
- * The owner runs both every session and each is one tap from here. Folding them behind a single
- * button would put the self-test two taps away to save a row that costs nothing.
- *
- * @param onOpenSelfTest opens the self-test screen.
- * @param onShareReport exports the session report.
- * @param modifier applied to the strip, which is where the caller anchors it.
- */
-@Composable
-private fun DebugStrip(
-    onOpenSelfTest: () -> Unit,
-    onShareReport: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            // The same inset the viewfinder's column pads by, so "below the top bar" is true on a
-            // device whose status bar is 24 dp and on one whose cutout makes it 44.
-            .statusBarsPadding()
-            .padding(
-                start = Components.edgePadding,
-                end = Components.edgePadding,
-                top = Components.topBar + Components.debugStripGap,
-            ),
-        horizontalArrangement = Arrangement.spacedBy(Space.xs),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        // `heightIn(min = debugStrip)` is what makes each chip a 48 dp target: the chips themselves
-        // are a 13 sp label with 10 dp of vertical padding, which is about 34 dp tall. The minimum
-        // is applied through the modifier the chip already accepts, so the target is the chip and
-        // not a wrapper with its own click area.
-        SelfTestEntryPoint(
-            onOpen = onOpenSelfTest,
-            modifier = Modifier.heightIn(min = Components.debugStrip),
+    SightlineApp(covered = Updates.isShowing, testItems = { driver ->
+        listOfNotNull(
+            if (driver.clip == null) {
+                MoreItem("Record a test clip") { driver.clip = ClipWriter(TestClips.newFile(context)) }
+            } else {
+                MoreItem("Stop and send the clip") {
+                    val clip = driver.clip
+                    driver.clip = null
+                    if (clip != null) scope.launch { TestClips.finishAndShare(context, clip) }
+                }
+            },
+            MoreItem("Send a report") {
+                scope.launch { TraceExport.share(context, SelfTestSession.text()) }
+            },
+            MoreItem("Self-test") { selfTestOpen = true },
+            Updates.moreItem(),
         )
-        SessionReportEntryPoint(
-            onShare = onShareReport,
-            modifier = Modifier.heightIn(min = Components.debugStrip),
-        )
-    }
+    })
+    Updates.Popup()
 }

@@ -4,6 +4,117 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## Next
+
+- The big button is alive: it opens like paper petals, shuts for the photo, turns while it looks for frames, and fills with yellow as you get closer to the box.
+- "Customize shutter" under More: four looks, each shown clicking, finding several and taking its own photo. Your choice is kept.
+- New button "Best spot": tap where a tree, a pot or a person meets the ground, and an orange circle shows where to stand. If there is none, it says why.
+- Hold the big button: it finds frames in more photos, outdoors too.
+- The "Wide" button is gone. Wide is in the rainbow, left of 1x, on phones that share their wide lens with apps.
+- More phones get that: also those that offer the wide lens through a second camera that zooms out by itself.
+- The speed in a report no longer counts the time you were away from the camera, and it says what lay over the camera and for how long.
+- A touch that was cut off by leaving the app can no longer hold back the next photo.
+- The yellow box stays on what you point at, like a branch or leaves, and no longer slides off to the sky behind.
+- It comes closer around one clear thing, even a green branch among green leaves. Views and streets keep their wide frame.
+- It shows up by itself more often outdoors.
+
+## 0.9.17 — 2027-01-02
+
+- Hold the big button: it takes the photo and finds more good photos inside it. "Find more" does the same after a normal photo.
+- Better yellow boxes for pets, food, night lights and small things.
+- Where to stand: an orange circle on the floor shows by itself when a few steps make a better photo. Switch it off under More.
+- "Wide" opens your phone's own camera, for phones that keep their wide lens to themselves.
+- Each photo inside a photo can be kept from here, or taken again with "Go closer". The whole photo always stays.
+- The tick at the zoom stops is one that every phone can play.
+- On the way to a photo the shutter takes what is in the yellow box.
+- A small thing on a plain wall gets a tighter box. Bare walls stay quiet.
+
+## 0.9.16 — 2027-01-02
+
+- New zoom: a half circle around the shutter. Slide right to zoom in, left to zoom out.
+- Tap 2, 5 or 10 to jump there. Tap the yellow number to go back to 1x.
+- When a photo is taken, colour runs out of the box over the whole screen.
+- A photo from the shutter no longer shows an old yellow box with "Got it!".
+- Where to stand (trial): it asks you to tip the phone down when the circle is too low to see.
+
+(0.9.15 was never handed over.)
+
+## 0.9.14 — 2027-01-01
+
+- Better picks: it says "Try another spot" on blank walls and dull places much more often.
+- It no longer thinks it sees a person where there is nobody.
+- Tap twice again and you get a different suggestion.
+- No white border around your last photo.
+
+On Android 9 the app could never ask to save to the gallery, so photos stayed inside the app; now it asks.
+"Next spot?" shows when you stay at a photo you just took. One new model (`frame_picker.tflite`) replaces two,
+and EfficientDet-Lite0 finds people and things. Measured on a computer only so far: project_docs/04.
+
+## 0.9.13 — 2027-01-01
+
+- Zoom does more with a small swipe: 10x to 1x in one short move.
+- "Flip" is in the right corner, and 1x sits above the shutter.
+- Rounder corners on your photos.
+- Pinch a saved photo, or tap it twice, to look closer.
+
+Test builds also have a trial under More: "Where to stand".
+
+## 0.9.12 — 2027-01-01
+
+- "Flip" is at the bottom, next to the shutter.
+- Zoom with your thumb: hold 1x and go up or down. A tap goes back to 1x.
+- Tap a spot for its light, then move your finger up or down for brighter or darker.
+- Tap twice to get a photo suggested. No photo is taken by itself while you change something.
+
+A single tap used to look for a photo or dismiss the box; that is the double tap now. The light is kept
+while you aim, and goes back to automatic when you point somewhere else.
+
+## 0.9.11 — 2027-01-01
+
+- New versions come to you: a pop-up offers them, downloads and installs.
+- No photo is taken by itself behind the pop-up or a share sheet.
+
+Test builds only. The release app has no internet permission.
+
+## 0.9.10 — 2027-01-01
+
+What the first try on a real phone asked for.
+- "Flip" is on the camera screen, next to "More".
+- The wide lens works, also on phones that offer it as a camera of its own: tap the zoom.
+- Flash, shape and grid are remembered when the app is closed.
+- Swipe from photo to photo.
+- "Cooling down" only when the phone is close to shutting things off; before that it just looks less often.
+- A second model (idealo's NIMA, Apache 2.0) turns down scenes that aren't worth a photo. Tapping still
+  gives a box anywhere.
+
+## 0.9.9 — 2027-01-01
+
+The first test app of v1: almost everything inside is new.
+
+**The loop**
+- The box sits on the right thing and sticks to the scene. It used to be drawn turned by 90 degrees.
+- Hold still and it looks by itself; bring the box to the middle and it takes exactly one photo.
+- Light never blocks a photo, a failed photo is tried again, and zoom stays where the sensor is sharp.
+- The saved photo is the box, lined up again after the shot. The whole photo is kept next to it.
+
+**Choosing the photo**
+- A model trained on photos that people rated picks the frame, in any scene. A person stays whole.
+- On 200 rated photos the app's choice scores 3.38 of 5, the biggest frame 3.07.
+
+**The look**
+- Everything turns grey except the photo, in a hand-drawn yellow box, with one handwritten word.
+  Slow phones darken the outside instead.
+- Three buttons; flash, selfie camera, shape and grid are behind "More".
+- New library and editor in the same hand. Edits go to the gallery and can be changed later.
+
+**All phones**
+- Hold the phone sideways for a wide photo: the words turn with you, the box is chosen for the wide
+  view and the photo opens upright.
+- CI walks through the app on a basic (Android 9), a mid (Android 12) and a flagship (Android 16)
+  virtual phone.
+- Leaving right after the shutter keeps the photo; a camera that stops answering is opened again;
+  cameras with a broken clock work; a hot phone rests.
+
 ## 0.9.8 — 2026-12-26
 
 The build with the new UI and the fixed frame logic.

@@ -10,17 +10,6 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -29,28 +18,18 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import app.sightline.core_ui.hand.Notice
 import app.sightline.trace.Trace
-import app.sightline.core_ui.theme.MinTouchTarget
-import app.sightline.core_ui.theme.Radius
-import app.sightline.core_ui.theme.SightlineColors
-import app.sightline.core_ui.theme.Space
 
 /**
  * Walks a (possibly wrapped) Context up to its hosting Activity.
@@ -334,107 +313,30 @@ fun rememberCameraPermissionState(): CameraPermissionState {
     return state
 }
 
-/**
- * The permission explanation panel.
- *
- * Two shapes, chosen by the state, because the two situations need different words and different
- * buttons: a refusable prompt ("Try again") and a permanent block ("Open settings"). Showing "Try
- * again" to a user who has permanently refused would produce a button that does nothing.
- */
+/** Says why the camera is needed and offers the one step that can still give it. */
 @Composable
-fun CameraPermissionPanel(
-    state: CameraPermissionState,
-    modifier: Modifier = Modifier,
-) {
-    val shape = RoundedCornerShape(Radius.lg)
-    val canAskAgain = !state.isPermanentlyDenied
-    Column(
-        modifier = modifier
-            .clip(shape)
-            .background(SightlineColors.Surface)
-            .border(1.dp, SightlineColors.Hairline, shape)
-            .padding(Space.xl)
-            // The third shape of the viewfinder's status panel, tagged with the same key as the
-            // failure and pending panels so an instrumented test that finds no shutter can read
-            // the reason off the screen instead of guessing.
-            .testTag(SightlineTestTags.STATUS_PANEL),
-        verticalArrangement = Arrangement.spacedBy(Space.md),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text(
-            text = "Camera access needed",
-            style = MaterialTheme.typography.headlineMedium,
-            color = SightlineColors.TextPrimary,
-            textAlign = TextAlign.Center,
-        )
-        Text(
-            text = if (canAskAgain) {
-                "Sightline opens straight into the viewfinder, so it needs the camera. " +
-                    "Nothing is recorded or uploaded until you press the shutter."
-            } else {
-                "Camera access is turned off for Sightline. Android will not show the request " +
-                    "again, so please allow Camera in Settings."
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            color = SightlineColors.TextSecondary,
-            textAlign = TextAlign.Center,
-        )
-        if (canAskAgain) {
-            PermissionActionButton(
-                label = "Try again",
-                onClick = state::requestPermission,
-                modifier = Modifier.padding(top = Space.xs),
-            )
-        } else {
-            PermissionActionButton(
-                label = "Open settings",
-                onClick = state::openAppSettings,
-                modifier = Modifier.padding(top = Space.xs),
-            )
-        }
-        if (state.settingsLaunchFailed) {
-            Text(
-                text = "Settings could not be opened on this device. Open Settings and allow " +
-                    "Camera for Sightline manually.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = SightlineColors.Danger,
-                textAlign = TextAlign.Center,
-            )
-        }
-    }
+fun CameraPermissionPanel(state: CameraPermissionState, modifier: Modifier = Modifier) {
+    val askAgain = !state.isPermanentlyDenied
+    CameraRefused(
+        askAgain,
+        state.settingsLaunchFailed,
+        if (askAgain) state::requestPermission else state::openAppSettings,
+        modifier,
+    )
 }
 
-/**
- * A bordered pill used for the permission actions.
- *
- * Material's Button is avoided on purpose: its ripple and container colours come from the scheme
- * and read as generic chrome on top of a black viewfinder. This keeps the surface flat and the
- * border hairline-thin, matching the rest of the camera UI.
- */
 @Composable
-private fun PermissionActionButton(
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val shape = RoundedCornerShape(Radius.pill)
-    Box(
-        modifier = modifier
-            .heightIn(min = MinTouchTarget)
-            .clip(shape)
-            .background(SightlineColors.SurfaceHigh)
-            .border(1.dp, SightlineColors.Hairline, shape)
-            .clickable(role = Role.Button, onClickLabel = label) { onClick() }
-            // Explicit label so TalkBack announces one stable name for the action even if the
-            // button's text ever becomes two lines or gains an icon.
-            .semantics { contentDescription = label }
-            .padding(horizontal = Space.xl, vertical = Space.md),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.titleMedium,
-            color = SightlineColors.TextPrimary,
-        )
-    }
-}
+internal fun CameraRefused(askAgain: Boolean, settingsFailed: Boolean, onButton: () -> Unit, modifier: Modifier = Modifier) = Notice(
+    title = "I need your camera",
+    lines = listOfNotNull(
+        if (askAgain) {
+            "Photos stay on your phone. Nothing is sent anywhere."
+        } else {
+            "The camera is switched off for Sightline. Switch it on under Permissions."
+        },
+        if (settingsFailed) "Settings didn't open. Open them yourself, then find Sightline under Apps." else null,
+    ),
+    button = if (askAgain) "Allow camera" else "Open settings",
+    onButton = onButton,
+    modifier = modifier.testTag(SightlineTestTags.STATUS_PANEL),
+)

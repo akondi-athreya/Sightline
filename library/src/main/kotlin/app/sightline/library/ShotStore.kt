@@ -251,15 +251,24 @@ class ShotStore(
         val evicted = updated.evicted
         if (evicted.isNotEmpty()) {
             for (row in evicted) {
-                deleteOwnedFile(row.originalPath)
-                val thumbnail = row.thumbnailPath
-                if (thumbnail != null) {
-                    deleteOwnedFile(thumbnail)
-                }
+                row.ownedPaths.forEach { deleteOwnedFile(it) }
             }
             loaded = updated.clearedEvictions()
         }
         return entry
+    }
+
+    /**
+     * Changes one row and persists it, then deletes the files the row no longer owns. Returns the
+     * new row, or null when [id] is gone.
+     */
+    fun updateShot(id: String, transform: (ShotEntry) -> ShotEntry): ShotEntry? {
+        val current = requireWritable()
+        val before = current.find(id) ?: return null
+        val after = transform(before)
+        commit(current.update(id) { after })
+        (before.ownedPaths - after.ownedPaths.toSet()).forEach { deleteOwnedFile(it) }
+        return after
     }
 
     /**
@@ -292,11 +301,7 @@ class ShotStore(
 
         commit(current.remove(id))
 
-        deleteOwnedFile(entry.originalPath)
-        val thumbnail = entry.thumbnailPath
-        if (thumbnail != null) {
-            deleteOwnedFile(thumbnail)
-        }
+        entry.ownedPaths.forEach { deleteOwnedFile(it) }
         return true
     }
 
@@ -447,11 +452,7 @@ class ShotStore(
     private fun referencedFileNames(index: ShotIndex): Set<String> {
         val names = LinkedHashSet<String>(index.size * 2)
         for (row in index.entries) {
-            names.add(nameOf(row.originalPath))
-            val thumbnail = row.thumbnailPath
-            if (thumbnail != null) {
-                names.add(nameOf(thumbnail))
-            }
+            row.ownedPaths.forEach { names.add(nameOf(it)) }
         }
         return names
     }

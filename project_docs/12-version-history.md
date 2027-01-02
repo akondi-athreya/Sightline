@@ -4,6 +4,7 @@ Every APK handed over, newest first. Full text in `CHANGELOG.md`.
 
 | version | date | the headline |
 |---|---|---|
+| **0.9.9** | 2027-01-01 | first test app of v1: new loop, trained model, Spotlight look, new library and editor |
 | **0.9.8** | 2026-12-26 | the UI rebuild, the box follows the hand, tighter frames, editor honest |
 | **0.9.7** | 2026-12-23 | the frame is finally a rectangle; the instruction stops flipping |
 | **0.9.6** | 2026-12-22 | the loop works the way the iPhone app does (crop of the live view, centred) |
@@ -26,12 +27,4 @@ Every APK handed over, newest first. Full text in `CHANGELOG.md`.
   `AestheticFinder` replaced `FrameScorer`.
 - **0.9.8** the UI rebuild, the frame shrinks to 33% of the picture, the box tracks the
   hand, the editor's dead sliders removed.
-
-## After 0.9.8 (in the repository, not in an APK yet)
-
-- the flicker fix (deadband 4%, the detector jitters ±3.3%)
-- the debug chips moved off the top bar
-- the lens stop is a 48 dp circle
-- `coach.subject.measured` trace event wired through `:trace`
-
-These are what 0.9.9 would contain.
+- **0.9.9** the coach, the camera screen, the library and the editor are new; see `CHANGELOG.md`.

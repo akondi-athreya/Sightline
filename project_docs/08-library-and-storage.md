@@ -1,49 +1,20 @@
 # Library and storage
 
-## What is stored
+| file in `filesDir/originals` | what it is |
+|---|---|
+| `IMG_x.jpg` | the photo as taken, never changed |
+| `IMG_x.photo.jpg` | the framed part; this one is in the gallery |
+| `IMG_x-edited-*.jpg` | the edited copy; also in the gallery |
+| `*.thumb.jpg` | small copy for the grid, new name for each edit |
 
-- **Master** — the photo the camera wrote, in `filesDir/originals/<id>.jpg`.
-- **Thumbnail** — `filesDir/originals/<master-base>.thumb.jpg`, inside the masters
-  directory on purpose: `ShotStore.deleteShot` only reclaims files under it.
-- **Index** — `filesDir/library`, a JSON index of `ShotEntry` rows (id, master path,
-  thumbnail path, gallery URI, capturedAt, dimensions, device model, recipe JSON).
-- **Gallery copy** — published through MediaStore, so the photo appears in the phone's
-  gallery as well.
+`filesDir/library` holds the index (JSON). A damaged index is never overwritten: the library says so
+and the photos stay.
 
-## The shot store
+`ShotStore` may only be used on one thread; `AppLibrary` owns that thread and the one store, for as
+long as the app runs. At start it removes files that belong to no photo and are older than a grace
+period.
 
-`library/src/main/kotlin/app/sightline/library/ShotStore.kt` — `load`, `addShot`,
-`deleteShot`, `sweepOrphans`, quarantine on a corrupt index. It is single-threaded by
-contract; the app runs all library work on one named single-thread executor
-(`sightline-library`) rather than `Dispatchers.IO`, because IO is a pool.
+Deleting in the app removes the app's files. The gallery copy stays, and the screen says that.
+Sending uses the phone's share sheet and gives the chosen app that one photo.
 
-`LibraryWiring.kt` in `:app` constructs the one app-scoped store, records every capture,
-and runs the orphan sweep once at startup. That sweep is the only thing in the app that can
-reclaim a master whose row is gone — before it, the app leaked a full-size JPEG per shot.
-
-## The library screen
-
-`feature-library/.../LibraryScreen.kt` — a 3-column grid, 3:4 cells, 12 dp radius, newest
-first, tap to open in the editor, long-press to delete with confirmation.
-
-`LibraryState` is pure: `Loading` / `Empty` / `Ready(shots)` / `Corrupt(reason, quarantinePath)`.
-Loading and Empty are different facts and the screen says so. A corrupt index refuses
-writes and shows the reason.
-
-`ThumbnailCache` — LRU, 16 MiB / 96 entries. `ThumbnailPolicy` — smallest power-of-two
-sample, never upscales.
-
-## Aspect at capture
-
-The chosen aspect (3:4, 4:5, 1:1, 9:16) is applied by cropping at capture time through
-`CropGeometry`, using the JPEG's EXIF orientation (quarter turns), so a portrait shot is
-never sideways. The gallery copy is made from the cropped file. If a crop fails the photo
-is kept and the confirmation says *"full frame, 4:5 not applied"*.
-
-The crop is applied **in place to the private master** — the master becomes what the user
-framed.
-
-## Permissions
-
-Camera permission is requested once; on API 28 there is also a legacy write-permission
-request for the gallery publish. A denied permission shows the panel with a retry.
+Permissions: the camera; on Android 9 also storage, for the gallery.

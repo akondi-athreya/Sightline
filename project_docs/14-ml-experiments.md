@@ -44,7 +44,18 @@ Published GAIC models reach SRCC ~0.7 on this dataset.
 - `tools/aesthetic/mac_aesthetic_ranker.ipynb` — frozen-feature variant for a laptop.
 - `tools/aesthetic/README.md` — the plan and the order of work.
 
+## The attempt that worked (2027-01-01)
+
+Both notebooks had read the data set's boxes as x1 y1 x2 y2; it stores y1 x1 y2 x2, so every crop had
+been cut in the wrong place. With that fixed, and each box compared with the whole photo, a short
+training reached SRCC 0.745 on the 200 test photos; its first choice averages 3.99 of 5 against 3.70
+for the biggest rated crop.
+
+## One model for framing and worth (2027-01-01)
+
+Ranking crops inside one photo says nothing about whether the scene deserves a photo. The new model
+answers both, see [04-aesthetic-finder.md](04-aesthetic-finder.md) for the numbers.
+
 ## Where it stands
 
-**No model is wired in.** The rules-based finder is what runs. A model would have to beat
-the centred-crop baseline before it is allowed to drive the frame.
+`frame_picker.tflite` ships in the app; it replaced `crop_ranker.tflite` and `scene_rater.tflite`.

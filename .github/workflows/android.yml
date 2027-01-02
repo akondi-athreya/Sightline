@@ -9,7 +9,21 @@ on:
     # The nightly the emulator job's own comment promises. GitHub only schedules workflows
     # on the default branch, so this fires after it merges to main.
     - cron: '30 18 * * *'
+  # By hand. Nothing filled in: all phones, all tests, nothing shared.
   workflow_dispatch:
+    inputs:
+      phones:
+        description: 'Which virtual phones: all, or some of basic mid mid-13 flagship'
+        default: all
+      tests:
+        description: 'Which tests: all, or some like WalkTest#bestSpotAlwaysAnswers'
+        default: all
+      version:
+        description: 'Share as this version (0.9.18) once the phones have passed; empty shares nothing'
+        default: ''
+      passed:
+        description: 'Share from these runs instead of testing again. The last one is the build that is shared'
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -18,6 +32,7 @@ concurrency:
 jobs:
   build:
     name: Assemble and test
+    if: ${{ !inputs.passed }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -55,7 +70,16 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Assemble debug
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          # For the phones: the next version first, for the update test, then this one and its tests.
+          if [ "${{ github.event_name }}" != pull_request ]; then
+            ./gradlew :app:assembleDebug -Psightline.ahead=1 --stacktrace
+            mkdir -p phones/next && cp app/build/outputs/apk/debug/app-debug.apk phones/next/
+            ./gradlew :app:assembleDebugAndroidTest --stacktrace
+            cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk phones/
+          fi
+          ./gradlew assembleDebug --stacktrace
+          if [ -d phones ]; then cp app/build/outputs/apk/debug/app-debug.apk phones/; fi
 
       - name: Unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
@@ -93,15 +117,95 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Keep the builds for the phones
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: for-the-phones
+          path: phones/
+          retention-days: 7
+
+      - name: Choose the phones
+        id: phones
+        env:
+          WANTED: ${{ inputs.phones || 'all' }}
+        run: |
+          jq -c --arg wanted "$WANTED" '($wanted | gsub(","; " ") | split(" ") | map(select(. != ""))) as $w
+            | map(select($w == ["all"] or (.phone as $p | $w | index($p))))' .github/phones.json > chosen.json
+          [ "$(jq length chosen.json)" -gt 0 ] || { echo "No such phone: $WANTED"; exit 1; }
+          echo "list=$(cat chosen.json)" >> "$GITHUB_OUTPUT"
+
+    outputs:
+      phones: ${{ steps.phones.outputs.list }}
+
   emulator:
-    name: Launch on an emulator
+    name: Walk through on a ${{ matrix.phone }} phone
     needs: build
     concurrency:
-      group: emulator-${{ github.ref }}
+      group: emulator-${{ matrix.phone }}-${{ github.ref }}
       cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.phones) }}
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The builds to test
+        uses: actions/download-artifact@v4
+        with:
+          name: for-the-phones
+          path: phones
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run the instrumented tests on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          TESTS: ${{ inputs.tests || 'all' }}
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          emulator-build: ${{ matrix.emulator }}
+          arch: x86_64
+          profile: ${{ matrix.profile }}
+          disable-animations: true
+          cores: ${{ matrix.cores }}
+          ram-size: ${{ matrix.ram }}
+          heap-size: ${{ matrix.heap }}
+          emulator-boot-timeout: 900
+          emulator-options: >-
+            -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+            -no-snapshot -camera-back ${{ matrix.camera }} -camera-front emulated
+          script: bash .github/emulator.sh
+
+      - name: Upload the emulator diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-${{ matrix.phone }}
+          path: emulator-artifacts/
+          if-no-files-found: warn
+
+  # Hands a tested build to the test app's update pop-up, under the version asked for. The files are public.
+  share:
+    name: Share the test app
+    needs: [build, emulator]
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.version != '' &&
+      (inputs.passed != '' || (needs.emulator.result == 'success' && inputs.phones == 'all' && inputs.tests == 'all'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -113,52 +217,40 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
+      - name: Share it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          PASSED: ${{ inputs.passed }}
+        run: bash .github/share.sh
+
+  # Screenshots of the walk, where they can be looked at without downloading an artifact. One commit,
+  # replaced by every run; pictures only.
+  screenshots:
+    name: Save the screenshots
+    needs: emulator
+    if: always() && github.event_name == 'workflow_dispatch' && needs.emulator.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: emulator-*
+          path: results
+
+      - name: Push to ci-results
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}" >> "$GITHUB_ENV"
-          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
-          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;36.0.0" > /dev/null
-
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-
-      - name: Gradle cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', 'gradle/libs.versions.toml') }}
-
-      - name: Assemble the debug APK and the instrumented test APK
-        run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace
-
-      - name: Run the instrumented tests on the emulator
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          target: google_apis
-          arch: x86_64
-          profile: pixel_5
-          disable-animations: true
-          cores: 4
-          ram-size: 4096M
-          emulator-boot-timeout: 900
-          emulator-options: >-
-            -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
-            -no-snapshot -camera-back emulated -camera-front emulated
-          script: >-
-            set +e ; mkdir -p emulator-artifacts ; find app/build/outputs/apk -name '*.apk' > emulator-artifacts/apk-inventory.txt 2>&1 ; adb devices > emulator-artifacts/devices.txt 2>&1 ; adb install -r -t app/build/outputs/apk/debug/app-debug.apk > emulator-artifacts/install-app.txt 2>&1 ; APP_INSTALL_RC=$? ; adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk > emulator-artifacts/install-test.txt 2>&1 ; TEST_INSTALL_RC=$? ; adb shell pm grant app.sightline android.permission.CAMERA > emulator-artifacts/grant.txt 2>&1 ; GRANT_RC=$? ; adb logcat -c ; adb shell am instrument -w -r -e class app.sightline.LaunchTest,app.sightline.SelfTestInstrumentedTest app.sightline.test/androidx.test.runner.AndroidJUnitRunner > emulator-artifacts/instrument.txt 2>&1 ; INSTR_RC=$? ; adb logcat -d -v threadtime > emulator-artifacts/logcat.txt 2>&1 ; adb shell pm list packages > emulator-artifacts/packages.txt 2>&1 ; adb shell dumpsys media.camera > emulator-artifacts/camera.txt 2>&1 ; adb shell run-as app.sightline ls -t files/selftest > emulator-artifacts/selftest-ls.txt 2>&1 ; REPORT=$(adb shell run-as app.sightline ls -t files/selftest 2>/dev/null | tr -d '\r' | grep '^report-' | head -1) ; if [ -n "$REPORT" ] ; then adb shell run-as app.sightline cat "files/selftest/$REPORT" | tr -d '\r' > emulator-artifacts/selftest-report.json 2>&1 ; fi ; FAILED=0 ; if [ "$APP_INSTALL_RC" -ne 0 ] ; then FAILED=1 ; echo "GATE FAIL app-install rc=$APP_INSTALL_RC" ; fi ; if [ "$TEST_INSTALL_RC" -ne 0 ] ; then FAILED=1 ; echo "GATE FAIL test-install rc=$TEST_INSTALL_RC" ; fi ; if grep -q 'FAILURES!!!' emulator-artifacts/instrument.txt ; then FAILED=1 ; echo "GATE FAIL failures-banner" ; fi ; if grep -q 'INSTRUMENTATION_FAILED' emulator-artifacts/instrument.txt ; then FAILED=1 ; echo "GATE FAIL instrumentation-failed" ; fi ; if grep -q 'Process crashed' emulator-artifacts/instrument.txt ; then FAILED=1 ; echo "GATE FAIL process-crashed" ; fi ; if ! grep -q 'OK (' emulator-artifacts/instrument.txt ; then FAILED=1 ; echo "GATE FAIL no-ok-line" ; fi ; if [ "$GRANT_RC" -ne 0 ] ; then echo "GATE WARN grant rc=$GRANT_RC" ; fi ; echo "am instrument exit=$INSTR_RC and that is NOT the verdict" ; if [ "$FAILED" -eq 0 ] ; then echo "SIGHTLINE_EMULATOR_GATE=PASS" ; else echo "SIGHTLINE_EMULATOR_GATE=FAIL" ; fi ; exit "$FAILED"
-
-      - name: Upload the emulator diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: emulator-artifacts
-          path: emulator-artifacts/
-          if-no-files-found: warn
+          mkdir out && cd results
+          for phone in emulator-*; do
+            mkdir -p "../out/$phone"
+            find "$phone" -path '*/walk/*.png' -exec cp {} "../out/$phone/" \;
+          done
+          cd ../out
+          git init -q -b ci-results
+          git add -A
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "Screenshots from run ${{ github.run_id }}"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" ci-results

@@ -64,7 +64,17 @@ val hasReleaseSigning = releaseSigningInputs != null
 
 android {
     namespace = "app.sightline"
+    // CropModel maps its model straight from the APK, which only works when it is stored unpacked.
+    androidResources { noCompress += "tflite" }
     compileSdk = 36
+    // -Psightline.forPhones: the test build people download. Packed small, without the emulator's parts.
+    val forPhones = providers.gradleProperty("sightline.forPhones").isPresent
+    if (forPhones) {
+        packaging {
+            dex.useLegacyPackaging = true
+            jniLibs.useLegacyPackaging = true
+        }
+    }
 
     defaultConfig {
         applicationId = "app.sightline"
@@ -75,9 +85,11 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         // versionCode is the commit count: monotonic, collision-free, no manual bump.
         // versionName lives in gradle.properties so a release is a one-line change.
-        versionCode = providers.exec {
+        // sightline.ahead builds "the next version" for the emulator's update test.
+        versionCode = (providers.exec {
             commandLine("git", "rev-list", "--count", "HEAD")
-        }.standardOutput.asText.get().trim().toIntOrNull() ?: 1
+        }.standardOutput.asText.get().trim().toIntOrNull() ?: 1) +
+            (providers.gradleProperty("sightline.ahead").orNull?.toInt() ?: 0)
         versionName = providers.gradleProperty("sightline.versionName").getOrElse("0.9.0")
         // Required for `connectedDebugAndroidTest` to find anything at all. AGP's default runner is
         // the pre-JUnit4 `android.test.InstrumentationTestRunner`, which cannot run a
@@ -133,7 +145,7 @@ android {
             // 32-bit x86 library - so an x86 emulator image cannot run the detector and would die
             // on the first System.loadLibrary. The arm filters are repeated here so the set is
             // correct whether AGP unions build-type filters with defaultConfig or replaces them.
-            ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+            ndk { abiFilters += if (forPhones) listOf("arm64-v8a", "armeabi-v7a") else listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
         }
         release {
             /**
@@ -196,14 +208,11 @@ dependencies {
     implementation(project(":trace"))
     implementation(project(":camera"))
     implementation(project(":coach"))
-    implementation(project(":pose"))
-    implementation(project(":render"))
     implementation(project(":edit"))
     implementation(project(":library"))
     implementation(project(":feature-camera"))
     implementation(project(":feature-develop"))
     implementation(project(":feature-library"))
-    implementation(project(":feature-onboarding"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.camera.core)
@@ -233,6 +242,7 @@ dependencies {
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.core)
+    androidTestImplementation(libs.camera.lifecycle)
     androidTestImplementation(libs.kotlinx.coroutines.android)
     androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.compose.ui.test.junit4)
