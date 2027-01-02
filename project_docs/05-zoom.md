@@ -19,5 +19,8 @@ sharp to about 2.8x.
   and the ends, up to 10x. A tap on a number jumps there; a tap on the yellow value in the middle goes
   back to 1x, or from 1x to 2x. Touches within 52 dp of the shutter's centre never zoom. A pinch on the
   picture works too.
+- Below 1x, in this order: the main camera's own zoom; another listed camera with the same view that zooms
+  out by itself; a wide lens listed as a camera of its own, or as a part of the main one (`WideLens`).
 - Some phones (the vivo I2217) keep the wide lens for their own camera app: Android answers "system only
-  device" for it, so it can't be offered there. `HiddenLensProbe` checks this on any phone.
+  device" for it, so it can't be offered there. Only apps that come with the phone may hold that permission
+  (https://source.android.com/docs/core/camera/system-cameras). `HiddenLensProbe` checks this on any phone.

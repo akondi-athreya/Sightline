@@ -1,17 +1,10 @@
 package app.sightline
 
-import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.os.SystemClock
-import android.provider.MediaStore
-import android.util.Log
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -78,7 +71,6 @@ private const val GOT_IT_MS = 1_200L
 private const val PICTURE_WAIT_MS = 4_000L
 
 /** How long another camera app may have to wait for our lens. */
-private const val CAMERA_FREE_MS = 3_000L
 
 private val UriSaver: Saver<MutableState<Uri?>, String> = Saver(
     save = { it.value?.toString().orEmpty() },
@@ -108,9 +100,6 @@ fun SightlineApp(
     var frames by remember { mutableStateOf<FramesState?>(null) }
     var fresh by remember { mutableStateOf<FramesState?>(null) }
     var closer by remember { mutableStateOf<CloserWish?>(null) }
-    var widePath by rememberSaveable { mutableStateOf<String?>(null) }
-    // While the phone's own camera app has the lens, ours must not be on screen.
-    var lending by remember { mutableStateOf(false) }
 
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
@@ -216,40 +205,6 @@ fun SightlineApp(
         }
     }
 
-    val takeWide = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
-        val photo = widePath?.let(::File)
-        widePath = null
-        lending = false
-        if (photo != null) scope.launch {
-            val kept = withContext(libraryWorker) {
-                // Some camera apps say no and have written it all the same.
-                if (photo.length() > 0) library.keep(photo, PhoneGallery(context)) else null.also { photo.delete() }
-            }
-            Trace.info(Trace.AREA_UI, "wide.back", "taken=" + taken + " size=" + kept?.width + "x" + kept?.height)
-            if (kept != null) {
-                lastShotUri = Uri.fromFile(photo)
-                frames = FramesState(photo, null)
-                destination = SightlineDestination.Frames
-            } else if (taken) message = "That photo didn't save"
-        }
-    }
-    val hasCameraApp = remember(context) { Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(context.packageManager) != null }
-
-    if (lending) LaunchedEffect(Unit) {
-        val photo = File(widePath ?: return@LaunchedEffect)
-        val from = SystemClock.elapsedRealtime()
-        val free = waitUntilCamerasAreFree(context, CAMERA_FREE_MS)
-        Trace.info(Trace.AREA_UI, "wide.lent", "free=" + free + " after " + (SystemClock.elapsedRealtime() - from) + " ms")
-        try {
-            takeWide.launch(FileProvider.getUriForFile(context, context.packageName + ".fileprovider", photo))
-            message = "Choose 0.6 in your phone's camera"
-        } catch (_: ActivityNotFoundException) {
-            widePath = null
-            lending = false
-            message = "No camera app to borrow"
-        }
-    }
-
     BackHandler(enabled = destination != SightlineDestination.Viewfinder) {
         destination = SightlineDestination.Viewfinder
     }
@@ -258,7 +213,7 @@ fun SightlineApp(
     Box(modifier.fillMaxSize().background(Hand.Night)) {
         screens.SaveableStateProvider(destination.name) {
             when (destination) {
-                SightlineDestination.Viewfinder -> if (!lending) ViewfinderScreen(
+                SightlineDestination.Viewfinder -> ViewfinderScreen(
                     onCapture = { cut -> take(cut, forFrames = false) },
                     onCaptureForFrames = { take(null, forFrames = true) },
                     onFindMore = fresh?.let { found ->
@@ -268,10 +223,6 @@ fun SightlineApp(
                             destination = SightlineDestination.Frames
                         }
                     },
-                    onWide = if (!hasCameraApp) null else ({
-                        widePath = library.newPhotoFile().path
-                        lending = true
-                    }),
                     closer = closer,
                     onCloserDone = {
                         closer = null

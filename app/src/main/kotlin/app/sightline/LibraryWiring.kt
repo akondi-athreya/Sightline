@@ -414,10 +414,6 @@ internal class LibraryWiring(
         )
     }
 
-    /** An empty place among the photos, for another camera app to write to. */
-    fun newPhotoFile(at: Long = System.currentTimeMillis()): File =
-        File(paths.originalsDir).apply { mkdirs() }.resolve("IMG_" + at + "_wide.jpg")
-
     /** Hands the newest photo to [onFound], or null when there is none. */
     fun newestPhoto(onFound: (Uri?) -> Unit) {
         scheduler.schedule {

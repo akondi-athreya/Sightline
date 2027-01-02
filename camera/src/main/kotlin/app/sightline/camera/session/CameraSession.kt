@@ -207,6 +207,9 @@ class CameraSession(
     private var wideLens: WideLens? = null
     private var mainReach: Float? = null
 
+    /** False once a phone refused the camera we preferred over its usual back one. */
+    private var mayChooseMain: Boolean = true
+
     @Volatile
     private var wide: Boolean = false
 
@@ -913,9 +916,15 @@ class CameraSession(
      */
     private suspend fun bindUseCases(provider: ProcessCameraProvider, attempt: Long): BindResult {
         val facing = lensFacing
+        var chosenMain: CameraSelector? = null
         val selector = try {
-            if (facing == CameraSelector.LENS_FACING_BACK && !wide) wideLens = WideLens.find(provider)
+            if (facing == CameraSelector.LENS_FACING_BACK && !wide) {
+                val backs = WideLens.find(provider)
+                wideLens = backs.wide
+                if (mayChooseMain) chosenMain = backs.main
+            }
             wideLens?.takeIf { wide && facing == CameraSelector.LENS_FACING_BACK }?.selector()
+                ?: chosenMain
                 ?: CameraSelector.Builder().requireLensFacing(facing).build()
         } catch (illegalArgument: IllegalArgumentException) {
             Log.w(TAG, "Invalid camera selector for lens facing $facing", illegalArgument)
@@ -956,8 +965,12 @@ class CameraSession(
                 Trace.AREA_CAMERA,
                 "bind.failed",
                 illegalArgument,
-                "stage=bind facing=" + facingName(facing),
+                "stage=bind facing=" + facingName(facing) + " chosen=" + (chosenMain != null),
             )
+            if (chosenMain != null) {
+                mayChooseMain = false
+                return bindUseCases(provider, attempt)
+            }
             return BindResult.FAILED
         } catch (illegalState: IllegalStateException) {
             Log.w(TAG, "CameraX rejected the binding because it is already in use", illegalState)

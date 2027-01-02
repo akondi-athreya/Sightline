@@ -104,8 +104,6 @@ private val ZOOM_TICKS = listOf(1f, 2f, 5f)
  *   the photo is safe in storage.
  * @param onCaptureForFrames takes the whole picture and looks for more photos inside it.
  * @param onFindMore looks inside the photo just taken; null when there is none fresh.
- * @param onWide takes a wide photo with the phone's own camera app, for phones that keep their wide
- *   lens to themselves; null without one.
  * @param closer a frame to take again from closer, until [onCloserDone].
  * @param covered something lies over the camera; don't look for photos behind it.
  * @param extras more lines for the More panel, for test builds.
@@ -119,7 +117,6 @@ fun ViewfinderScreen(
     onSessionReady: (CameraSession) -> Unit = {},
     onCaptureForFrames: suspend () -> Unit = { onCapture(null) },
     onFindMore: (() -> Unit)? = null,
-    onWide: (() -> Unit)? = null,
     closer: CloserWish? = null,
     onCloserDone: () -> Unit = {},
     covered: Boolean = false,
@@ -137,7 +134,7 @@ fun ViewfinderScreen(
         }
         val permission = rememberCameraPermissionState()
         when {
-            permission.isGranted -> Camera(onCapture, onCaptureForFrames, onOpenLibrary, lastPhoto, onSessionReady, onFindMore, onWide, closer, onCloserDone, covered, extras)
+            permission.isGranted -> Camera(onCapture, onCaptureForFrames, onOpenLibrary, lastPhoto, onSessionReady, onFindMore, closer, onCloserDone, covered, extras)
             permission.hasRequestedOnce -> CameraPermissionPanel(permission)
         }
     }
@@ -153,7 +150,6 @@ private fun Camera(
     lastPhoto: Uri?,
     onSessionReady: (CameraSession) -> Unit,
     onFindMore: (() -> Unit)?,
-    onWide: (() -> Unit)?,
     closer: CloserWish?,
     onCloserDone: () -> Unit,
     covered: Boolean,
@@ -377,9 +373,6 @@ private fun Camera(
             extra = when {
                 closer != null || capturing -> null
                 onFindMore != null -> "Find more" to onFindMore
-                // A wide lens of our own is part of the zoom; the selfie side has none to borrow.
-                onWide != null && session.wideRatio == null && session.activeLensFacing == CameraSelector.LENS_FACING_BACK &&
-                    (session.zoomRange?.start ?: 1f) >= 0.97f -> "Wide" to onWide
                 else -> null
             },
             turns = driver.turns,

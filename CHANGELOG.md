@@ -4,6 +4,11 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## Next
+
+- The "Wide" button is gone. Wide is in the rainbow, left of 1x, on phones that share their wide lens with apps.
+- More phones get that: also those that offer the wide lens through a second camera that zooms out by itself.
+
 ## 0.9.17 — 2027-01-02
 
 - Hold the big button: it takes the photo and finds more good photos inside it. "Find more" does the same after a normal photo.

@@ -40,13 +40,6 @@
     -->
     <uses-feature android:name="android.hardware.camera.any" android:required="true" />
 
-    <!-- To know whether there is a camera app that can take a wide photo for us. -->
-    <queries>
-        <intent>
-            <action android:name="android.media.action.IMAGE_CAPTURE" />
-        </intent>
-    </queries>
-
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

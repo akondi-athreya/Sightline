@@ -256,7 +256,7 @@ class CameraLooksTest {
         for ((name, qualifiers) in SCREENS + ("phone" to PHONE)) screen("stand-$name", qualifiers) {
             Stage(remember { mutableStateOf(LoopState(LoopPhase.GUIDING, guiding, Cue.GOOD, 1)) }, stand = Stand(ring, 3, name == "small"), extra = "Find more" to {})
         }
-        for (turns in listOf(1, 3)) screen("wide-side$turns") { Stage(remember { mutableStateOf(LoopState()) }, turns = turns, extra = "Wide" to {}) }
+        for (turns in listOf(1, 3)) screen("more-side$turns") { Stage(remember { mutableStateOf(LoopState()) }, turns = turns, extra = "Find more" to {}) }
         screen("closer") {
             Stage(remember { mutableStateOf(LoopState(LoopPhase.GUIDING, null, Cue.FIND_AGAIN, 1)) })
             Wanted(picture(), guiding, {})

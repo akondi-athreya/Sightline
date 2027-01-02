@@ -273,7 +273,7 @@ class WalkTest {
         }
     }
 
-    /** Hold the shutter: the photos inside the photo. And the phone's own camera for a wide one. */
+    /** Hold the shutter: the photos inside the photo. */
     @Test
     fun morePhotosInOne() {
         grantCameraPermission()
@@ -318,19 +318,6 @@ class WalkTest {
             Walk.waitFor("Where to stand")
             Walk.press("Close")
             SystemClock.sleep(9_000)
-            if (Walk.sees("Wide")) {
-                val all = photos()
-                Walk.press("Wide", thenWait = 6_000)
-                Walk.picture("65-phones-own-camera")
-                // Seen once: the other app said "Can't connect to the camera", because we still held the lens.
-                val lent = Trace.snapshot().map(TraceReport::formatLine).last { "wide.lent" in it }
-                Log.i("SightlineWalk", lent)
-                assertTrue(lent, "free=true" in lent)
-                backToCamera()
-                SystemClock.sleep(1_500)
-                Walk.picture("66-back-from-it")
-                assertEquals("a photo nobody took", all, photos())
-            }
         }
     }
 
@@ -380,10 +367,6 @@ class WalkTest {
                 if (Walk.sees("Take the photo now")) return
             }
             Walk.waitUntil("any screen", 60_000) { Walk.words().isNotEmpty() }
-            // The phone's own camera asks for things of its own the first time, and Android 9's question ignores Back.
-            for (no in listOf("Deny", "Don\u2019t allow", "Don't allow")) {
-                if (Walk.sees(no)) Walk.press(no, thenWait = 2_000)
-            }
             val screen = Walk.words()
             Walk.back()
             Walk.waitUntil("an answer to Back", 60_000) { Walk.words().let { it.isNotEmpty() && it != screen } }
