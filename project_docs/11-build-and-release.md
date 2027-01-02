@@ -51,6 +51,9 @@ Robolectric draws the real screens and decodes real JPEGs; the loop runs in simu
 - To ship one: raise `sightline.versionName`, write its points in `CHANGELOG.md` (the pop-up shows the
   first four), push, and start the workflow by hand. After all virtual phones pass, `.github/share.sh`
   builds a small APK (`-Psightline.forPhones`, arm only) and uploads it. The files are public.
+- The owner's rule (2027-01-02): no version for every small change. Changes collect under "Next" in
+  `CHANGELOG.md`, and the name is raised only after the owner has checked the version they have. Until then,
+  runs started by hand only test: `share.sh` skips a version name that is already out.
 - The debug key is public, so the signature proves nothing. The app takes files only over https from that
   one release, and only when size, SHA-256, app name and version match `update.json`.
 - `versionCode` is the commit count: merge with a merge commit. A squash would lower it, and phones

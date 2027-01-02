@@ -4,6 +4,10 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## Next
+
+- Nothing yet.
+
 ## 0.9.16 — 2027-01-02
 
 - New zoom: a half circle around the shutter. Slide right to zoom in, left to zoom out.
