@@ -346,6 +346,10 @@ class WalkTest {
                 if (Walk.sees("Take the photo now")) return
             }
             Walk.waitUntil("any screen", 60_000) { Walk.words().isNotEmpty() }
+            // The phone's own camera asks for things of its own the first time, and Android 9's question ignores Back.
+            for (no in listOf("Deny", "Don\u2019t allow", "Don't allow")) {
+                if (Walk.sees(no)) Walk.press(no, thenWait = 2_000)
+            }
             val screen = Walk.words()
             Walk.back()
             Walk.waitUntil("an answer to Back", 60_000) { Walk.words().let { it.isNotEmpty() && it != screen } }
