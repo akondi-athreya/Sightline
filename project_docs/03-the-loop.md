@@ -14,8 +14,11 @@ class's companion object; distances are in picture widths.
 
 - **Following the scene.** `SceneTracker` matches each picture with the one the box was chosen on,
   starting from what the motion sensor says. It follows the background, not a person walking by.
+- **Walking.** When steps help (`Walk`), the tracker holds on to the subject and not the wall behind, which
+  grows more slowly. The words are "Step closer", "Good to shoot" (sharp enough) and "Perfect" (there). Someone
+  who stands still for 2.5 s gets the photo from where they are.
 - **Words** keep their axis until the other is clearly worse, so they don't flicker.
-- **The user is in charge.** The shutter always takes a normal photo. A tap on the box's cross
+- **The user is in charge.** The shutter takes a normal photo, or the box while walking to it. A tap on the box's cross
   dismisses it, its corners resize it, a pinch sets the zoom the loop comes back to.
 - **Battery and heat** (`Pacing`): after 45 s without use, or when warm or saving battery, it looks
   about ten times a second. When the phone reports severe heat it stops looking ("Cooling down").

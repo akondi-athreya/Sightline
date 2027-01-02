@@ -6,7 +6,12 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 
 ## Next
 
-- Nothing yet.
+- Hold the big button: it takes the photo and finds more good photos inside it. "Find more" does the same after a normal photo.
+- Each one can be kept from here, or taken again with "Go closer". The whole photo always stays.
+- Where to stand: an orange circle on the floor shows by itself when a few steps make a better photo. Switch it off under More.
+- "Wide" borrows your phone's own camera for phones that keep their wide lens to themselves.
+- The tick at the zoom stops is one that every phone can play.
+- On the way to a photo the shutter takes what is in the yellow box.
 
 ## 0.9.16 — 2027-01-02
 
