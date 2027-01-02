@@ -320,8 +320,12 @@ class WalkTest {
             SystemClock.sleep(9_000)
             if (Walk.sees("Wide")) {
                 val all = photos()
-                Walk.press("Wide", thenWait = 4_000)
+                Walk.press("Wide", thenWait = 6_000)
                 Walk.picture("65-phones-own-camera")
+                // Seen once: the other app said "Can't connect to the camera", because we still held the lens.
+                val lent = Trace.snapshot().map(TraceReport::formatLine).last { "wide.lent" in it }
+                Log.i("SightlineWalk", lent)
+                assertTrue(lent, "free=true" in lent)
                 backToCamera()
                 SystemClock.sleep(1_500)
                 Walk.picture("66-back-from-it")

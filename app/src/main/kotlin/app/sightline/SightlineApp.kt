@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import androidx.activity.compose.BackHandler
@@ -76,6 +77,9 @@ private const val GOT_IT_MS = 1_200L
 /** A slow phone needs a second or two for a picture; a stuck camera must not lock the button. */
 private const val PICTURE_WAIT_MS = 4_000L
 
+/** How long another camera app may have to wait for our lens. */
+private const val CAMERA_FREE_MS = 3_000L
+
 private val UriSaver: Saver<MutableState<Uri?>, String> = Saver(
     save = { it.value?.toString().orEmpty() },
     restore = { saved -> mutableStateOf(saved.takeIf(String::isNotEmpty)?.let(Uri::parse)) },
@@ -105,6 +109,8 @@ fun SightlineApp(
     var fresh by remember { mutableStateOf<FramesState?>(null) }
     var closer by remember { mutableStateOf<CloserWish?>(null) }
     var widePath by rememberSaveable { mutableStateOf<String?>(null) }
+    // While the phone's own camera app has the lens, ours must not be on screen.
+    var lending by remember { mutableStateOf(false) }
 
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
@@ -213,6 +219,7 @@ fun SightlineApp(
     val takeWide = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
         val photo = widePath?.let(::File)
         widePath = null
+        lending = false
         if (photo != null) scope.launch {
             val kept = withContext(libraryWorker) {
                 // Some camera apps say no and have written it all the same.
@@ -228,6 +235,21 @@ fun SightlineApp(
     }
     val hasCameraApp = remember(context) { Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(context.packageManager) != null }
 
+    if (lending) LaunchedEffect(Unit) {
+        val photo = File(widePath ?: return@LaunchedEffect)
+        val from = SystemClock.elapsedRealtime()
+        val free = waitUntilCamerasAreFree(context, CAMERA_FREE_MS)
+        Trace.info(Trace.AREA_UI, "wide.lent", "free=" + free + " after " + (SystemClock.elapsedRealtime() - from) + " ms")
+        try {
+            takeWide.launch(FileProvider.getUriForFile(context, context.packageName + ".fileprovider", photo))
+            message = "Choose 0.6 in your phone's camera"
+        } catch (_: ActivityNotFoundException) {
+            widePath = null
+            lending = false
+            message = "No camera app to borrow"
+        }
+    }
+
     BackHandler(enabled = destination != SightlineDestination.Viewfinder) {
         destination = SightlineDestination.Viewfinder
     }
@@ -236,7 +258,7 @@ fun SightlineApp(
     Box(modifier.fillMaxSize().background(Hand.Night)) {
         screens.SaveableStateProvider(destination.name) {
             when (destination) {
-                SightlineDestination.Viewfinder -> ViewfinderScreen(
+                SightlineDestination.Viewfinder -> if (!lending) ViewfinderScreen(
                     onCapture = { cut -> take(cut, forFrames = false) },
                     onCaptureForFrames = { take(null, forFrames = true) },
                     onFindMore = fresh?.let { found ->
@@ -247,15 +269,8 @@ fun SightlineApp(
                         }
                     },
                     onWide = if (!hasCameraApp) null else ({
-                        val photo = library.newPhotoFile()
-                        widePath = photo.path
-                        try {
-                            takeWide.launch(FileProvider.getUriForFile(context, context.packageName + ".fileprovider", photo))
-                            message = "Choose 0.6 in your phone's camera"
-                        } catch (_: ActivityNotFoundException) {
-                            widePath = null
-                            message = "No camera app to borrow"
-                        }
+                        widePath = library.newPhotoFile().path
+                        lending = true
                     }),
                     closer = closer,
                     onCloserDone = {
