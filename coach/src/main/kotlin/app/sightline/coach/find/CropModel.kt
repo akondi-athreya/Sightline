@@ -31,6 +31,12 @@ class CropModel(private val context: Context) : CropRanker, Closeable {
         return CropModelInput.bothWays(pixels, boxes) { fill, places -> run(model, fill, places) }
     }
 
+    /** Worth of a whole picture of [SIDE] x [SIDE], rated one way round: half the time of [rate]. */
+    fun worth(pixels: IntArray): Float? {
+        val model = interpreter ?: create() ?: return null
+        return run(model, { CropModelInput.picture(pixels, false, it) }, listOf(DetectRect.FULL)).worth[0]
+    }
+
     private fun run(model: Interpreter, fill: (java.nio.FloatBuffer) -> Unit, boxes: List<DetectRect>): Ratings {
         fill(picture.asFloatBuffer())
         val out = Ratings(FloatArray(boxes.size), FloatArray(boxes.size))

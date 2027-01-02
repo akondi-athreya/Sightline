@@ -70,6 +70,9 @@ class FakeHands(
 
     /** How far the photo was from the promised box, in box widths. */
     var worstPhoto = 0f
+
+    /** How much too big or small the box was drawn while the lens zoomed in. */
+    var worstSize = 0f
     private var promised: FloatArray? = null
     private var promisedId = 0
 
@@ -132,6 +135,12 @@ class FakeHands(
         if (state.boxId != promisedId) {
             promisedId = state.boxId
             promised = onWall(state.box!!)
+        }
+        val drawn = state.box
+        if (drawn != null && state.phase == LoopPhase.LOCKED) {
+            val at = onWall(drawn)
+            val box = promised!!
+            worstSize = maxOf(worstSize, kotlin.math.abs(at[2] / box[2] - 1f))
         }
         for (effect in effects) when (effect) {
             is LoopEffect.SetZoom -> {

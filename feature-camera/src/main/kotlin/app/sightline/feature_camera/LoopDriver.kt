@@ -265,19 +265,11 @@ class LoopDriver(
         }
     }
 
-    private var paceSince = 0L
-    private var paceFrames = 0
+    private val pace = PaceMeter()
 
-    /** One line every ten seconds: pictures a second through the loop. */
     private fun reportPace() {
-        val now = SystemClock.elapsedRealtime()
-        if (paceSince == 0L) paceSince = now
-        paceFrames++
-        if (now - paceSince >= 10_000) {
-            Trace.info(Trace.AREA_COACH, "loop.pace", String.format(java.util.Locale.ROOT, "%.1f a second", paceFrames * 1000f / (now - paceSince)))
-            paceSince = now
-            paceFrames = 0
-        }
+        val line = pace.frame(SystemClock.elapsedRealtime(), loop.state.box != null) ?: return
+        Trace.info(Trace.AREA_COACH, "loop.pace", line)
     }
 
     private inner class Scene(private val frame: AnalysisFrame, picture: GrayImage, override val turns: Int) : SceneView {

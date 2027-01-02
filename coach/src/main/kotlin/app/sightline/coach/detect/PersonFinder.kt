@@ -18,8 +18,9 @@ import kotlin.math.sqrt
  * @property people one box around everyone who matters.
  * @property thing the main thing that isn't a person: a bird, a cup, a bike, or a few of them together.
  * @property subjects things people do photograph for themselves, so not a fridge or a keyboard.
+ * @property all everything by name.
  */
-class Seen(val people: DetectRect?, val thing: DetectRect?, val subjects: List<DetectRect>)
+class Seen(val people: DetectRect?, val thing: DetectRect?, val subjects: List<DetectRect>, val all: List<Found> = emptyList())
 
 /**
  * Finds people and everyday things with Google's EfficientDet-Lite0 (Apache 2.0), which ships inside the app and works
@@ -61,6 +62,7 @@ class PersonFinder(private val context: Context) : Closeable {
                 people = MainThing.together(found.filter { it.kind == PERSON }.map { it.box }),
                 thing = MainThing.of(found.filter { it.kind != PERSON }),
                 subjects = MainThing.subjects(found.filter { it.kind != PERSON }),
+                all = found,
             )
         } catch (failure: RuntimeException) {
             Trace.error(Trace.AREA_COACH, "person.failed", failure)
@@ -105,7 +107,8 @@ class PersonFinder(private val context: Context) : Closeable {
     }
 }
 
-internal class Found(val kind: String, val score: Float, val box: DetectRect)
+/** One thing the detector knows by name; [kind] is a COCO class such as "person" or "potted plant". */
+class Found(val kind: String, val score: Float, val box: DetectRect)
 
 internal object MainThing {
     /** What other things stand on or in, rarely what a photo is about. */

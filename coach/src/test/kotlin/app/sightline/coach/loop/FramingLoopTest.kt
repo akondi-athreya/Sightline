@@ -19,6 +19,14 @@ class FramingLoopTest {
     }
 
     @Test
+    fun `the box never jumps in size while the lens zooms in, 20 of 20`() {
+        for (seed in 0 until 20) {
+            val off = FakeHands(seed).play(9f).worstSize
+            assertTrue("run $seed: box off by $off", off < 0.03f)
+        }
+    }
+
+    @Test
     fun `normal light gives exactly one photo, 20 of 20`() = twenty("normal") { FakeHands(it) }
 
     @Test

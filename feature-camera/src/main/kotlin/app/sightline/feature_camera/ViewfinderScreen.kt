@@ -2,6 +2,8 @@ package app.sightline.feature_camera
 
 import android.graphics.Bitmap
 import android.net.Uri
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.view.PreviewView
@@ -45,6 +47,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -136,6 +139,7 @@ private fun Camera(
     val owner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
+    val view = LocalView.current
 
     val preview = remember(context) {
         PreviewView(context).apply {
@@ -275,7 +279,7 @@ private fun Camera(
 
             override fun zoom(to: Float) {
                 // A tick under the thumb at 1x, 2x, 5x and the ends.
-                if (to in ZOOM_TICKS || to == widest() || to == furthest()) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                if (to in ZOOM_TICKS || to == widest() || to == furthest()) view.tick()
                 zoomToShown(to)
             }
         }
@@ -411,6 +415,14 @@ private suspend fun safely(capture: suspend () -> Boolean): Boolean = try {
 } catch (failure: Exception) {
     Trace.error(Trace.AREA_UI, "capture.error", failure)
     false
+}
+
+/**
+ * A light tick under the finger. Not Compose's TextHandleMove: Android leaves that one out on phones
+ * whose maker has not switched it on, and then nothing is felt.
+ */
+internal fun View.tick() {
+    if (!performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
 }
 
 private fun shapeCut(shape: FrameShape) = PhotoCut { photo ->
