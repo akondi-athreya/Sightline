@@ -3,6 +3,7 @@ package app.sightline.feature_camera
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.os.Handler
 import android.os.Looper
 import android.view.View
 import androidx.activity.ComponentActivity
@@ -17,7 +18,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.BroadcastFrameClock
+import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
@@ -27,7 +33,10 @@ import app.sightline.coach.loop.Cue
 import app.sightline.coach.loop.LoopPhase
 import app.sightline.coach.loop.LoopState
 import app.sightline.core_ui.hand.Hand
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.android.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -64,6 +73,50 @@ class CameraLooksTest {
     }
 
     @Test
+    fun `at the photo the colour runs out of the box over the whole screen`() {
+        val locked = LoopState(LoopPhase.LOCKED, guiding, Cue.HOLD, 1)
+        val taking = LoopState(LoopPhase.CAPTURING, guiding, Cue.HOLD, 1)
+        fun Bitmap.at(x: Float) = colour(getPixel((width * x).toInt(), (height * PREVIEW_HEIGHT * 0.45f).toInt()))
+
+        val before = steps("flood-0", locked)
+        assertTrue("${before.at(0.24f)}", before.at(0.24f) < 12)
+        // A screen shows two seconds, so this is soon after the photo began.
+        val early = steps("flood-1", locked, 1_750L to taking)
+        assertTrue("next to the box ${early.at(0.24f)}", early.at(0.24f) > 40)
+        assertTrue("the edge ${early.at(0.02f)}", early.at(0.02f) < 12)
+        val done = steps("flood-2", locked, 1_000L to taking)
+        assertTrue("the edge ${done.at(0.02f)}", done.at(0.02f) > 40)
+    }
+
+    @Test
+    fun `a photo from the shutter doesn't bring an old box back`() {
+        val guided = LoopState(LoopPhase.GUIDING, guiding, Cue.RIGHT, 1)
+        val shot = steps(
+            "shutter-gotit", guided,
+            1_000L to LoopState(LoopPhase.CAPTURING, null, Cue.NONE, 1), 300L to LoopState(LoopPhase.RESTING, null, Cue.GOT_IT, 1),
+        )
+        val yellow = (0 until (shot.height * 0.6f).toInt() step 3).sumOf { y -> (0 until shot.width step 3).count { shot.getPixel(it, y) == 0xFFFFD60A.toInt() } }
+        assertEquals(0, yellow)
+    }
+
+    /** What the screen shows two seconds after [first], with each of [then] following after a while. */
+    private fun steps(name: String, first: LoopState, vararg then: Pair<Long, LoopState>) = screen(name) {
+        val states = remember { mutableStateOf(first) }
+        val root = LocalView.current.rootView
+        LaunchedEffect(Unit) {
+            for ((wait, state) in then) {
+                // By the clock of the animations; a delay would run on the real one.
+                val start = withFrameNanos { it }
+                while (withFrameNanos { it } - start < wait * 1_000_000) Unit
+                // Nothing is drawn in these tests unless asked, and the box is remembered while drawing.
+                root.draw(Canvas(Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)))
+                states.value = state
+            }
+        }
+        Stage(states)
+    }
+
+    @Test
     fun `nothing is grey while searching`() {
         val shot = draw("searching", LoopState())
         assertTrue(colour(shot.getPixel((shot.width * 0.08f).toInt(), (shot.height * 0.4f).toInt())) > 40)
@@ -95,8 +148,6 @@ class CameraLooksTest {
         }
     }
 
-    // Android 9 on purpose: the oldest phones, and a fresh Compose, which goes deaf to touches after other tests here.
-    @Config(sdk = [28])
     @Test
     fun `the half circle zooms, and the shutter never does`() {
         for ((name, qualifiers) in SCREENS + ("phone" to PHONE)) {
@@ -153,25 +204,30 @@ class CameraLooksTest {
         settle()
     }
 
-    private fun settle() = repeat(12) {
+    private fun settle() = repeat(12) { tick() }
+
+    // Compose's own clock dies with the first test in a process, so these tests bring one.
+    private val clock = BroadcastFrameClock()
+    private var time = 0L
+
+    /** 50 ms later. */
+    private fun tick() = repeat(5) {
+        time += 10
         // Outside a running app nobody else tells Compose that a state has changed.
-        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-        Thread.sleep(5)
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
+        Snapshot.sendApplyNotifications()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10))
+        clock.sendFrame(time * 1_000_000)
+        shadowOf(Looper.getMainLooper()).idle()
     }
 
     @Test
     fun `the rest of the looks`() {
         val middle = DetectRect(0.24f, 0.3f, 0.76f, 0.7f)
         draw("hold", LoopState(LoopPhase.LOCKED, middle, Cue.HOLD, 1))
-        screen("gotit") {
-            val states = remember { mutableStateOf(LoopState(LoopPhase.LOCKED, middle, Cue.HOLD, 1)) }
-            LaunchedEffect(Unit) {
-                delay(100)
-                states.value = LoopState(LoopPhase.RESTING, null, Cue.GOT_IT, 1)
-            }
-            Stage(states)
-        }
+        steps(
+            "gotit", LoopState(LoopPhase.LOCKED, middle, Cue.HOLD, 1),
+            1_000L to LoopState(LoopPhase.CAPTURING, middle, Cue.HOLD, 1), 300L to LoopState(LoopPhase.RESTING, null, Cue.GOT_IT, 1),
+        )
         for (turns in 1..3) for (cue in listOf(Cue.RIGHT, Cue.TRY_ELSEWHERE)) {
             screen("held$turns-$cue") {
                 Stage(remember { mutableStateOf(LoopState(LoopPhase.GUIDING, DetectRect(0.06f, 0.2f, 0.9f, 0.75f), cue, 1)) }, turns = turns)
@@ -221,16 +277,17 @@ class CameraLooksTest {
         RuntimeEnvironment.setQualifiers(qualifiers)
         RuntimeEnvironment.setFontScale(text)
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        controller.get().setContent { Box(Modifier.fillMaxSize().background(Hand.Night)) { content() } }
-        repeat(40) {
-            // A coroutine's delay runs on the real clock, animations on Robolectric's.
-            Thread.sleep(5)
-            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
-        }
+        val scope = CoroutineScope(Handler(Looper.getMainLooper()).asCoroutineDispatcher() + clock)
+        val recomposer = Recomposer(scope.coroutineContext)
+        scope.launch { recomposer.runRecomposeAndApplyChanges() }
+        controller.get().setContent(recomposer) { Box(Modifier.fillMaxSize().background(Hand.Night)) { content() } }
+        repeat(40) { tick() }
         val view: View = controller.get().findViewById(android.R.id.content)
         during(view, view.resources.displayMetrics.density)
         val shot = look(name, view)
         controller.destroy()
+        recomposer.cancel()
+        scope.cancel()
         return shot
     }
 

@@ -44,8 +44,8 @@ object Floor {
     private const val RING_M = 0.35f
 
     sealed interface Answer {
-        /** @property ring the circle on the floor, seen from the camera. */
-        data class Spot(val ring: List<Vec>, val distance: Float, val walk: Float) : Answer
+        /** @property ring the circle on the floor, and its [middle], seen from the camera. */
+        data class Spot(val ring: List<Vec>, val middle: Vec, val distance: Float, val walk: Float) : Answer
 
         /** The tap was at the horizon or above it. */
         data object NotFloor : Answer
@@ -75,7 +75,7 @@ object Floor {
             val angle = (it * 2 * PI / 40).toFloat()
             middle + ahead * (RING_M * cos(angle)) + side * (RING_M * sin(angle))
         }
-        return Answer.Spot(ring, distance, walk)
+        return Answer.Spot(ring, middle, distance, walk)
     }
 }
 

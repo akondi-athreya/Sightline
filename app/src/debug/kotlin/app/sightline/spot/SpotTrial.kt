@@ -34,6 +34,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
@@ -99,6 +101,8 @@ internal fun SpotLayer(hold: Hold?, lens: (Float) -> Lens?, viewAspect: Float, z
     var first by remember { mutableStateOf<Float?>(null) }
     var taps by remember { mutableStateOf(0) }
     var says by remember { mutableStateOf(ASK) }
+    // Where the buttons begin: the circle can't be seen below that, nor below the picture.
+    var barTop by remember { mutableFloatStateOf(Float.MAX_VALUE) }
     val now by androidx.compose.runtime.rememberUpdatedState(hold)
 
     fun answer(): Floor.Answer? {
@@ -127,6 +131,15 @@ internal fun SpotLayer(hold: Hold?, lens: (Float) -> Lens?, viewAspect: Float, z
                 (answer as? Floor.Answer.Spot)?.walk ?: -1f, first?.times(share) ?: -1f, taps, zoom(),
             ),
         )
+    }
+
+    /** True when the circle is there, but lower than the screen shows. */
+    fun isBelow(width: Float): Boolean {
+        val spot = answer() as? Floor.Answer.Spot ?: return false
+        if (spot.walk <= Floor.STEP_M / 2) return false
+        val by = lens(width) ?: return false
+        val middle = by.show(spot.middle) ?: return true
+        return middle.second > minOf(barTop, width / viewAspect)
     }
 
     Box(
@@ -161,10 +174,11 @@ internal fun SpotLayer(hold: Hold?, lens: (Float) -> Lens?, viewAspect: Float, z
         }
         Column(Modifier.fillMaxWidth().background(Hand.Night.copy(alpha = 0.7f)).statusBarsPadding().padding(horizontal = 20.dp, vertical = 8.dp)) {
             HandText(says, 30.dp, maxLines = 3)
+            if (isBelow(LocalView.current.width.toFloat())) HandText("Tip the phone down to see the circle", 30.dp, color = Hand.Yellow, maxLines = 2)
             HandText("Look around first. Don't walk backwards", 24.dp, color = Orange, maxLines = 2)
         }
         Row(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Hand.Night).navigationBarsPadding().padding(horizontal = 20.dp, vertical = 8.dp),
+            Modifier.align(Alignment.BottomCenter).onGloballyPositioned { barTop = it.positionInParent().y }.fillMaxWidth().background(Hand.Night).navigationBarsPadding().padding(horizontal = 20.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             HandButton("Close", onClose, size = 28.dp)

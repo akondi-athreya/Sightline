@@ -4,6 +4,12 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 (pre-1.0, so the minor number moves for features and the patch for fixes).
 `versionCode` is the git commit count, so it always increases and never collides.
 
+## 0.9.16 — 2027-01-02
+
+- When a photo is taken, colour runs out of the box over the whole screen.
+- A photo from the shutter no longer shows an old yellow box with "Got it!".
+- Where to stand (trial): it asks you to tip the phone down when the circle is too low to see.
+
 ## 0.9.15 — 2027-01-01
 
 - New zoom: a half circle around the shutter. Slide right to zoom in, left to zoom out.

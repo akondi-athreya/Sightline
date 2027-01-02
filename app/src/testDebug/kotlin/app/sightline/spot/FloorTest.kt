@@ -7,6 +7,7 @@ import android.view.MotionEvent
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.snapshots.Snapshot
 import java.io.File
 import java.time.Duration
 import kotlin.math.PI
@@ -94,26 +95,43 @@ class FloorTest {
     }
 
     @Test
-    fun `a tap draws the circle`() {
+    fun `a tap draws the circle, or asks to tip the phone down to it`() {
+        val seen = tapped("spot", feet = 1.0f)
+        assertTrue("${seen.count(ORANGE)} orange points", seen.count(ORANGE, from = seen.height / 3, to = seen.height * 8 / 10) > 20)
+        assertEquals("it is on the screen already", 0, seen.count(YELLOW))
+        // The feet are close, so halfway to them is under the buttons.
+        assertTrue(tapped("spot-below", feet = 1.5f).count(YELLOW) > 20)
+    }
+
+    private fun Bitmap.count(color: Int, from: Int = 0, to: Int = height) =
+        (from until to step 2).sumOf { y -> (0 until width step 2).count { x -> getPixel(x, y) == color } }
+
+    /** The screen after a tap [feet] screen widths down. */
+    private fun tapped(name: String, feet: Float): Bitmap {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
         activity.setContent {
             SpotLayer(lookingDown(12f), { width -> Lens(width * 1.2f, width / 2, width * 0.95f) }, 0.525f, { 1f }) {}
         }
         val view = activity.findViewById<View>(android.R.id.content)
-        fun settle() = repeat(10) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50)) }
+        fun settle() = repeat(10) {
+            Snapshot.sendApplyNotifications()
+            Thread.sleep(5)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
+        }
         settle()
         for ((action, at) in listOf(MotionEvent.ACTION_DOWN to 0L, MotionEvent.ACTION_UP to 40L)) {
-            view.dispatchTouchEvent(MotionEvent.obtain(0, at, action, view.width * 0.55f, view.width * 1.0f, 0))
+            view.dispatchTouchEvent(MotionEvent.obtain(0, at, action, view.width * 0.55f, view.width * feet, 0))
         }
         settle()
         val shot = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
         view.draw(Canvas(shot))
         File("build/looks").mkdirs()
-        File("build/looks/spot.png").outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        var orange = 0
-        for (y in shot.height / 3 until shot.height * 8 / 10 step 4) for (x in 0 until shot.width step 4) {
-            if (shot.getPixel(x, y) == 0xFFFF8A1F.toInt()) orange++
-        }
-        assertTrue("$orange orange points", orange > 20)
+        File("build/looks/$name.png").outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        return shot
+    }
+
+    private companion object {
+        const val ORANGE = 0xFFFF8A1F.toInt()
+        const val YELLOW = 0xFFFFD60A.toInt()
     }
 }

@@ -3,6 +3,7 @@ package app.sightline.feature_camera
 import android.os.Build
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
@@ -17,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
@@ -50,8 +52,18 @@ internal fun Spotlight(loop: State<LoopState>, box: () -> DetectRect?, grid: Boo
     val gotIt = state.cue == Cue.GOT_IT
 
     val grey by animateFloatAsState(if (shown) 1f else 0f, tween(if (shown) 350 else 650), label = "grey")
-    val shade by animateFloatAsState(if (gotIt) 0.5f else 0f, tween(350), label = "shade")
+    // The rest darkens only once the colour has arrived.
+    val shade by animateFloatAsState(if (gotIt) 0.5f else 0f, tween(350, delayMillis = if (gotIt) 200 else 0), label = "shade")
     val corners by animateFloatAsState(if (state.phase == LoopPhase.GUIDING) 1f else 0f, tween(250), label = "corners")
+
+    // At the photo the colour runs from the box over the whole screen, and it stays until the next box.
+    val floods = remember { booleanArrayOf(false) }
+    when (state.phase) {
+        LoopPhase.CAPTURING -> floods[0] = shown
+        LoopPhase.GUIDING, LoopPhase.LOCKED -> floods[0] = false
+        else -> Unit
+    }
+    val flood by animateFloatAsState(if (floods[0]) 1f else 0f, if (floods[0]) tween(FLOOD_MS) else snap(), label = "flood")
 
     val ink = remember { Animatable(1f) }
     LaunchedEffect(state.boxId) {
@@ -67,11 +79,14 @@ internal fun Spotlight(loop: State<LoopState>, box: () -> DetectRect?, grid: Boo
     Canvas(modifier) {
         if (grid) thirds()
         val current = box()
-        if (current != null) last[0] = current else if (shade <= 0f && grey <= 0f) last[0] = null
+        // A photo from the shutter is of everything, so an old box must not come back with "Got it!".
+        val whole = state.phase == LoopPhase.CAPTURING && current == null
+        if (current != null) last[0] = current else if (whole || (!gotIt && shade <= 0f && grey <= 0f)) last[0] = null
         val at = (current ?: last[0])?.onScreen(size) ?: return@Canvas
         val drawn = ink.value
 
-        clipRect(at.left, at.top, at.right, at.bottom, ClipOp.Difference) { dim(grey, greyWorks) }
+        val coloured = lerp(at, Rect(Offset.Zero, size), flood)
+        clipRect(coloured.left, coloured.top, coloured.right, coloured.bottom, ClipOp.Difference) { dim(grey, greyWorks) }
         if (drawn < 1f) clipRect(at.left, at.top, at.right, at.bottom) { dim(grey * (1f - drawn), greyWorks) }
         if (shade > 0f) clipRect(at.left, at.top, at.right, at.bottom, ClipOp.Difference) {
             drawRect(Color.Black.copy(alpha = shade))
@@ -84,6 +99,8 @@ internal fun Spotlight(loop: State<LoopState>, box: () -> DetectRect?, grid: Boo
         if (current != null || gotIt || shade > 0f) markerBox(at, drawn)
     }
 }
+
+private const val FLOOD_MS = 450
 
 private fun DrawScope.dim(amount: Float, grey: Boolean) {
     if (amount <= 0f) return
