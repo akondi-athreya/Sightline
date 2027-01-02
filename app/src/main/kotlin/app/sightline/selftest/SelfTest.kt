@@ -992,5 +992,5 @@ private object TestPicture : SceneView {
         DetectRect(0.1f, 0.1f, 0.7f, 0.7f),
         DetectRect(0.3f, 0.4f, 0.9f, 1f),
     )
-    val RATINGS = floatArrayOf(0.4749f, -0.6170f, -1.4684f, -0.1529f, -0.4518f, -1.1839f)
+    val RATINGS = floatArrayOf(0.6090f, -0.5308f, -1.3036f, 1.0943f, 0.6835f, 0.1098f)
 }

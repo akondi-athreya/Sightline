@@ -11,7 +11,7 @@ class SeveralFramesTest {
     /** Beautiful spots; a box is worth more the better it is centred on one. */
     private class Scene(val spots: List<Pair<Float, Float>>, val things: List<Found> = emptyList(), val firstLook: Float = 1f) : PhotoJudge {
         var looks = 0
-        private fun value(b: DetectRect) = spots.maxOfOrNull { (x, y) -> 1f - 5 * abs(b.cx - x) - 5 * abs(b.cy - y) } ?: -1f
+        private fun value(b: DetectRect) = spots.maxOfOrNull { (x, y) -> SeveralFrames.GOOD + 1f - 5 * abs(b.cx - x) - 5 * abs(b.cy - y) } ?: -1f
         override fun things(photo: WholePhoto) = things
         override fun rate(photo: WholePhoto, boxes: List<DetectRect>) =
             Ratings(FloatArray(boxes.size), FloatArray(boxes.size) { value(boxes[it]) * firstLook })

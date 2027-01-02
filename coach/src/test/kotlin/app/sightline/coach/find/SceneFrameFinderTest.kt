@@ -72,6 +72,25 @@ class SceneFrameFinderTest {
     }
 
     @Test
+    fun `a dull view with a small thing in it gets a tighter box around the thing`() {
+        val bottle = DetectRect(0.45f, 0.5f, 0.55f, 0.72f)
+        fun with(things: List<DetectRect>) = object : SceneView {
+            override val gray = GrayImage(96, 128, FloatArray(96 * 128) { 100f })
+            override val subject: DetectRect? = null
+            override val subjects = things
+        }
+        // The model likes big boxes best and finds every box a bit plain.
+        val ranker = CropRanker { _, boxes ->
+            Ratings(FloatArray(boxes.size) { 20f * boxes[it].width }, FloatArray(boxes.size) { SceneFrameFinder.WORTH_A_PHOTO - 0.1f })
+        }
+        val request = FindRequest(visible, FrameShape.THREE_FOUR)
+        val box = SceneFrameFinder(ranker).find(with(listOf(bottle)), request)!!
+        assertTrue("$box", box.left <= 0.46f && box.right >= 0.54f && box.top <= 0.52f && box.bottom >= 0.7f)
+        assertTrue("$box", bottle.width * bottle.height >= 0.1f * box.width * box.height)
+        assertNull("nothing in it", SceneFrameFinder(ranker).find(with(emptyList()), request))
+    }
+
+    @Test
     fun `a dull scene gets no box, unless someone is in it or the user asks`() {
         fun find(worth: Float, person: DetectRect?, asked: Boolean) =
             SceneFrameFinder(rated(worth) { 1f }).find(scene(person), FindRequest(visible, null, asked))
@@ -125,10 +144,11 @@ class SceneFrameFinderTest {
             FindRequest(visible, null),
         )
         val bottle = listOf(DetectRect(0.35f, 0.3f, 0.65f, 0.75f))
-        assertNotNull(find(-0.5f, bottle))
-        assertNull(find(-0.5f, emptyList()))
-        assertNull("lost in the picture", find(-0.5f, listOf(DetectRect(0.45f, 0.45f, 0.5f, 0.5f))))
-        assertNull("nothing but a wall with a smudge", find(-1.5f, bottle))
+        val between = (SceneFrameFinder.WORTH_WITH_A_SUBJECT + SceneFrameFinder.WORTH_A_PHOTO) / 2
+        assertNotNull(find(between, bottle))
+        assertNull(find(between, emptyList()))
+        assertNull("lost in the picture", find(between, listOf(DetectRect(0.45f, 0.45f, 0.5f, 0.5f))))
+        assertNull("nothing but a wall with a smudge", find(SceneFrameFinder.WORTH_WITH_A_SUBJECT - 0.3f, bottle))
     }
 
     @Test

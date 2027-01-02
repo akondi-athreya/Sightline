@@ -12,6 +12,8 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 - "Wide" borrows your phone's own camera for phones that keep their wide lens to themselves.
 - The tick at the zoom stops is one that every phone can play.
 - On the way to a photo the shutter takes what is in the yellow box.
+- The yellow box shows up for more good scenes: pets, night lights, cups and other things. It stays quiet on bare walls.
+- A small thing on a plain wall gets a tighter box.
 
 ## 0.9.16 — 2027-01-02
 

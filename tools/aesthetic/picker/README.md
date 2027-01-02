@@ -18,3 +18,21 @@ dull or good, before any score was seen. They were kept out of training. 0-159 c
 are the test.
 
 Before a store release, check the terms of GAICD and of the photos in EVA (they come from AVA) and COCO.
+
+## Trained further, 2027-01-02
+
+The old teacher told good scenes from dull ones on only 84% of 569 practice photos, so the model could not
+do better. Order of work:
+
+1. `collect.py`, `extra.py`: photos per kind of scene from Open Images. Test photos come from its *test*
+   part, all training and practice photos from its *validation* part. `lab_T.py` and `lab_D.py`: good or dull, by eye.
+2. `teach2.py`, `teach3.py`: the teacher's linear layer is fitted again to the practice photos, 124 COCO ones and
+   120 bare patches, starting from the old one: 93% right in cross-validation. On COCO photos kept apart its AUC rose
+   from 0.92 to 0.95.
+3. `mk_rated.py`: 8,400 pictures (5,100 from Open Images, 3,300 from EVA and COCO), five boxes each, rated by it.
+   `lone.py`, `addv.py`: 292 cut-out things on walls and 120 bare walls.
+4. `train_again.py`: five rounds from the 0.9.14 weights, then `export.py`.
+5. `app.py`, `rules.py`: limits chosen on the practice photos. `prep.py`, `KindsOfScenesTest`, `kinds.py`: the test.
+
+Open Images lists its photos as CC BY 2.0 (labels CC BY 4.0), but Google gives no warranty for each photo.
+`test_photos.json` names the author and page of every test photo.

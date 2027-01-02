@@ -14,8 +14,8 @@ import kotlin.math.min
  * What the model thinks of each box of one picture; higher is better.
  *
  * @property framing how well the box is framed, compared with other boxes of the same picture.
- * @property worth how much it is worth a photo at all, comparable between pictures. 0 is an
- *   ordinary snapshot.
+ * @property worth how much it is worth a photo at all, comparable between pictures. Bare walls come out
+ *   near -1, see [SceneFrameFinder.WORTH_A_PHOTO] for what is good.
  */
 class Ratings(val framing: FloatArray, val worth: FloatArray)
 
@@ -52,23 +52,33 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
         }
         if (ratings == null && person == null) return null
 
-        val best = boxes.indices.maxByOrNull { total(boxes[it], it, ratings, person, thing) } ?: return null
-        val worth = ratings?.worth?.get(best)
-        val needed = when {
+        val totals = FloatArray(boxes.size) { total(boxes[it], it, ratings, person, thing) }
+        val first = boxes.indices.maxByOrNull { totals[it] } ?: return null
+        fun needed(index: Int) = when {
             person != null -> WORTH_WITH_A_PERSON
-            scene.subjects.any { isSubjectOf(boxes[best], it) } -> WORTH_WITH_A_SUBJECT
+            scene.subjects.any { isSubjectOf(boxes[index], it) } -> WORTH_WITH_A_SUBJECT
             else -> WORTH_A_PHOTO
         }
+        fun good(index: Int) = ratings == null || ratings.worth[index] >= needed(index)
+        // The best view of the whole scene can be dull while a tighter one of the bottle in it is not.
+        val best = when {
+            good(first) -> first
+            person != null -> null
+            else -> boxes.indices
+                .filter { box -> scene.subjects.any { isSubjectOf(boxes[box], it) } && good(box) }
+                .maxByOrNull { totals[it] }
+        } ?: first.takeIf { request.asked }
+        val told = best ?: first
         Trace.info(
             Trace.AREA_COACH,
             "finder.best",
             String.format(
-                Locale.ROOT, "of %d boxes, framing=%s worth=%s needs=%.2f asked=%s person=%s",
-                boxes.size, ratings?.framing?.get(best), worth, needed, request.asked, person != null,
+                Locale.ROOT, "of %d boxes, framing=%s worth=%s needs=%.2f asked=%s person=%s second=%s",
+                boxes.size, ratings?.framing?.get(told), ratings?.worth?.get(told), needed(told), request.asked, person != null,
+                best != null && best != first,
             ),
         )
-        if (worth != null && worth < needed && !request.asked) return null
-        return boxes[best].rotatedQuarterTurns(-scene.turns)
+        return best?.let { boxes[it].rotatedQuarterTurns(-scene.turns) }
     }
 
     private fun total(box: DetectRect, index: Int, ratings: Ratings?, person: DetectRect?, thing: DetectRect?): Float {
@@ -104,19 +114,19 @@ class SceneFrameFinder(private val ranker: CropRanker? = null) : FrameFinder {
 
     companion object {
         /**
-         * Turns down 84 of 100 dull pictures and keeps 83 of 100 good ones (project_docs/04). Lower shows
-         * boxes more often; someone who asks gets one anyway.
+         * With the two limits below: turns down 87 of 100 dull internet photos and keeps 89 of 100 good ones
+         * (project_docs/04). Lower shows boxes more often; someone who asks gets one anyway.
          */
-        const val WORTH_A_PHOTO = -0.1f
+        const val WORTH_A_PHOTO = 0.7f
 
         /** A single bottle or cat on a plain background is a photo, though the model finds it a bit plain. */
-        const val WORTH_WITH_A_SUBJECT = -0.7f
+        const val WORTH_WITH_A_SUBJECT = 0.2f
 
-        /** People are worth a photo in plain places too; about nine in ten snapshots of people pass. */
-        const val WORTH_WITH_A_PERSON = -1f
+        /** People are worth a photo in plain places too; all 28 good test photos of people pass. */
+        const val WORTH_WITH_A_PERSON = 0f
 
         private const val WORTH_WEIGHT = 0.5f
-        private const val THING_WEIGHT = 1f
+        private const val THING_WEIGHT = 4f
 
         /** A thing that fills this much of the photo is clearly what it is about. */
         private const val ENOUGH_OF_IT = 0.35f

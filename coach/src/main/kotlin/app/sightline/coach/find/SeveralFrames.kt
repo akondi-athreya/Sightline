@@ -78,8 +78,8 @@ class SeveralFrames(private val judge: PhotoJudge) {
         private const val SHARED = 0.45f
         private const val HARM_AGAIN = 0.7f
 
-        /** Worth of an ordinary snapshot. */
-        private const val GOOD = 0f
+        /** Worth a photo of its own; on the same scale as [SceneFrameFinder.WORTH_A_PHOTO]. */
+        internal const val GOOD = 0.8f
 
         /** Bigger than this, it is nearly the photo they already have. */
         private const val BIGGEST_AREA = 0.5f

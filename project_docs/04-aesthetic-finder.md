@@ -13,13 +13,48 @@ worth a photo at all.
    main other thing.
 4. `SceneFrameFinder` adds it up: framing, half of worth, a small bonus for size, and `PersonRules` (whole,
    air above the head, near a third line) or, without people, a bonus for showing the main thing whole.
-5. If the worth of the winner is under -0.1 (-0.7 around a clear subject like a bottle or a cat, -1 with a
-   person), the answer is "Try another spot". Someone
-   who taps twice gets the best box anyway.
+5. If the worth of the winner is under 0.7 (0.2 around a clear subject like a bottle or a cat, 0 with a
+   person), the best box tight around such a subject gets a second chance. If there is none, the answer is
+   "Try another spot". Someone who taps twice gets the best box anyway.
 
 If the model can't run, the rules alone still frame people.
 
-## Measured on a computer, 2027-01-01
+## Measured on internet photos, 2027-01-02
+
+694 photos from the test part of Open Images (`test_photos.json`) and 50 made-up views of one cut-out thing
+in front of a plain wall, through the app's own Kotlin code (`KindsOfScenesTest`). None was used for training
+or for choosing a limit. Upright 3:4 pictures are judged with the part a tall phone screen shows.
+
+| box shown on good scenes | 0.9.16 | now |
+|---|---|---|
+| people (28) | 89% | 100% |
+| pets (38) | 63% | 100% |
+| things: cups, guitars, shoes (29) | 69% | 97% |
+| night lights (28) | 54% | 96% |
+| small things in a wider view (40) | 80% | 95% |
+| flowers (22) | 82% | 95% |
+| views (33) | 91% | 94% |
+| temples (34) | 76% | 94% |
+| food (30) | 70% | 93% |
+| buildings (17) | 71% | 100% |
+| vehicles (28) | 71% | 86% |
+| one thing on a plain wall, made up (50) | 66% | 84% |
+| streets (30) | 70% | 83% |
+| rooms, chairs and shelves, walls and floors, clutter (39) | 31% | 41% |
+| **all good scenes (446)** | **69%** | **89%** |
+| **quiet on dull scenes (171)** | **93%** | **87%** |
+| quiet on bare walls and plain patches (28) | 100% | 100% |
+| quiet on boxes, cables and other clutter (27) | 100% | 78% |
+| a person seen among empty chairs and shelves (40) | 0 | 0 |
+
+Around a lone thing on a wall the box is tighter: a median 32% of the picture, was 43%. People's rating of
+the chosen box did not move: 3.42 on the 200 GAICD photos. So it now speaks up in the right places more
+often; the frames themselves are about as good as before.
+
+Good and dull were sorted by eye by Claude before any score was seen (`lab_T.py`); unclear ones are left out.
+The colour and light of internet photos are better than a live camera view, so expect less on a phone.
+
+## Measured on a computer, 2027-01-01 (the model in 0.9.14 to 0.9.16)
 
 | | 0.9.13 and before | now |
 |---|---|---|
@@ -38,7 +73,7 @@ pictures of a bare wall with one small thing at the bottom: all turned down.
 "Dull" and "good" were sorted by eye by Claude, not by photographers. None of this was measured on a
 phone; speed there is unknown.
 
-**Still weak.** A single object on a plain wall gets a box by itself in about half of made-up pictures
+**Still weak then.** A single object on a plain wall gets a box by itself in about half of made-up pictures
 (17 of 30 when it is half the picture's height, 13 of 30 when a third). Snapshots with a bottle
 pass in 28%, with a laptop in 20%; most of those are cluttered, but real subjects are among them. Two
 taps always bring a box.
