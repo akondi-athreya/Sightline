@@ -18,6 +18,10 @@ adb shell settings put global hide_error_dialogs 1
 for i in $(seq 1 12); do
   load=$(adb shell dumpsys cpuinfo | grep -m1 '^Load' | sed 's/[^0-9]*\([0-9]*\).*/\1/'); echo "load $load"; [ "${load:-0}" -lt 4 ] && break; sleep 10
 done
+# A photo with three good photos in it (COCO val2017), only for this test: it is not kept in the repository.
+curl -fsS --retry 4 --max-time 60 -o several.jpg https://s3.amazonaws.com/images.cocodataset.org/val2017/000000356261.jpg \
+  || { echo "EMULATOR CHECK FAILED: no test photo"; exit 1; }
+adb push several.jpg /data/local/tmp/several.jpg > /dev/null; adb shell chmod 644 /data/local/tmp/several.jpg
 adb logcat -G 16M
 adb logcat -c
 for test in WalkTest SidewaysTest SelfTestInstrumentedTest; do

@@ -2,7 +2,9 @@ package app.sightline
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.SystemClock
+import android.util.Log
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -288,26 +290,7 @@ class WalkTest {
             android.util.Log.i("SightlineWalk", "frames after " + (SystemClock.elapsedRealtime() - from) + " ms: " + Walk.words())
             SystemClock.sleep(2_500)
             Walk.picture("60-frames")
-            if (Walk.sees("Found ")) {
-                Walk.press("Frame 1 of")
-                Walk.waitFor("Keep it?")
-                SystemClock.sleep(800)
-                Walk.picture("61-one-frame")
-                Walk.press("Go closer")
-                Walk.waitFor("The photo to take from closer")
-                SystemClock.sleep(4_000)
-                Walk.picture("62-closer")
-                Walk.press("Back")
-                Walk.waitFor("Keep it?")
-                Walk.press("From here")
-                Walk.waitFor("Keeping it")
-                Walk.press("Back")
-                val whole = photos()
-                Walk.press("Save 1")
-                Walk.waitFor("Saved it!", 60_000)
-                assertEquals(whole + 1, photos())
-                Walk.picture("63-saved")
-            }
+            if (Walk.sees("Found ")) keepOneFrame()
             Walk.press("Next photo")
             Walk.waitFor("Take the photo now")
             SystemClock.sleep(2_000)
@@ -316,9 +299,19 @@ class WalkTest {
             Walk.press("Take the photo now")
             Walk.waitFor("Find more", 45_000)
             Walk.picture("64-find-more")
+            val real = realPhotoInPlaceOfTheLast()
             Walk.press("Find more")
             Walk.waitUntil("an answer", 90_000) { Walk.sees("Found ") || Walk.sees("Just the one") }
-            Walk.back()
+            if (real) {
+                Log.i("SightlineWalk", "a real photo: ${Walk.words()}")
+                SystemClock.sleep(2_500)
+                Walk.picture("67-real-photo")
+                assertTrue("frames in a photo that has three", Walk.sees("Found "))
+                keepOneFrame()
+                Walk.press("Next photo")
+            } else {
+                Walk.back()
+            }
             Walk.waitFor("Take the photo now")
 
             Walk.press("More")
@@ -335,6 +328,43 @@ class WalkTest {
                 assertEquals("a photo nobody took", all, photos())
             }
         }
+    }
+
+    /** From the found frames: look at one, walk closer, come back, and cut it from here. */
+    private fun keepOneFrame() {
+        Walk.press("Frame 1 of")
+        Walk.waitFor("Keep it?")
+        SystemClock.sleep(800)
+        Walk.picture("61-one-frame")
+        Walk.press("Go closer")
+        Walk.waitFor("The photo to take from closer")
+        SystemClock.sleep(4_000)
+        Walk.picture("62-closer")
+        Walk.press("Back")
+        Walk.waitFor("Keep it?")
+        Walk.press("From here")
+        Walk.waitFor("Keeping it")
+        Walk.press("Back")
+        val whole = photos()
+        Walk.press("Save 1")
+        Walk.waitFor("Saved it!", 60_000)
+        assertEquals(whole + 1, photos())
+        Walk.picture("63-saved")
+    }
+
+    /**
+     * The virtual phones' own scenes hold no second photo, so the app would only ever say "Just the one" here.
+     * CI puts a real photo on the phone; it takes the place of the one just taken.
+     */
+    private fun realPhotoInPlaceOfTheLast(): Boolean {
+        val real = File("/data/local/tmp/several.jpg")
+        if (!real.canRead()) return false
+        val small = BitmapFactory.decodeFile(real.path)
+        val last = originals.listFiles { file -> file.name.endsWith(".jpg") && "." !in file.nameWithoutExtension && file.length() > 0 }!!
+            .maxBy { it.lastModified() }
+        val big = Bitmap.createScaledBitmap(small, small.width * 4, small.height * 4, true)
+        last.outputStream().use { big.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        return true
     }
 
     /** A slow phone answers Back late, and a second press then leaves the app: press once, and wait for an answer. */
