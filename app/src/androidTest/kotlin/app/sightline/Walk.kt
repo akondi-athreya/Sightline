@@ -1,6 +1,7 @@
 package app.sightline
 
 import android.Manifest
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PointF
 import android.graphics.Rect
@@ -10,6 +11,7 @@ import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 
@@ -176,6 +178,11 @@ internal object Walk {
             automation.serviceInfo = automation.serviceInfo
         }
         add(automation.rootInActiveWindow)
+        // Android 9 can lose track of which window is active and then shows none, with the app in plain sight.
+        if (out.none { it.label() != null }) {
+            automation.serviceInfo = automation.serviceInfo.apply { flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS }
+            automation.windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }.forEach { add(it.root) }
+        }
         return out
     }
 }

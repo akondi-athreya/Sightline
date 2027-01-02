@@ -306,7 +306,7 @@ class WalkTest {
                 Log.i("SightlineWalk", "a real photo: ${Walk.words()}")
                 SystemClock.sleep(2_500)
                 Walk.picture("67-real-photo")
-                assertTrue("frames in a photo that has three", Walk.sees("Found "))
+                assertTrue("frames in a photo that holds more than one", Walk.sees("Found "))
                 keepOneFrame()
                 Walk.press("Next photo")
             } else {

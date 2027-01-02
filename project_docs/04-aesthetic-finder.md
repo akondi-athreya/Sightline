@@ -85,3 +85,17 @@ old check (NIMA) was also weak.
 Tried and not kept: a stronger pull towards worth, no bonus for size (both within noise).
 
 How the model was trained: [tools/aesthetic/picker](../tools/aesthetic/picker/README.md).
+
+## Several frames in one photo
+
+`SeveralFrames` rates about 450 boxes within the whole photo, then looks at the best dozen as photos of their
+own. A frame has to reach `GOOD` = 1.2, which is stricter than the yellow box: most parts of a photo are not
+photos themselves. Measured on a computer with the picker's 105 good and 82 dull COCO photos:
+
+| model, limit | good photos with a frame | frames per good photo | dull photos with a frame |
+| --- | --- | --- | --- |
+| before, 0 | 59% | 0.88 | 10% |
+| now, 0.8 | 74% | 1.55 | 30% |
+| now, 1.2 | 65% | 0.95 | 7% |
+
+Measure again whenever the model changes: the scale of worth moves with it.
