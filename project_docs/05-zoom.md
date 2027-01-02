@@ -24,3 +24,5 @@ sharp to about 2.8x.
 - Some phones (the vivo I2217) keep the wide lens for their own camera app: Android answers "system only
   device" for it, so it can't be offered there. Only apps that come with the phone may hold that permission
   (https://source.android.com/docs/core/camera/system-cameras). `HiddenLensProbe` checks this on any phone.
+- Never send a zoom below the range the camera reports: a raw request for 0.6 crashed the vivo's camera
+  driver for about 10 s. Every request goes through `zoomTheLensHas` (`ZoomLimitTest`).

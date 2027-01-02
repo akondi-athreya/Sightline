@@ -685,11 +685,8 @@ class CameraSession(
      * reports an inverted range.
      */
     private fun clampedZoomRatio(requestedRatio: Float): Float? {
-        if (requestedRatio.isNaN()) return null
-        if (boundCamera == null) return null
         val zoomState = currentZoomState() ?: return null
-        if (zoomState.minZoomRatio > zoomState.maxZoomRatio) return null
-        return requestedRatio.coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
+        return zoomTheLensHas(requestedRatio, zoomState.minZoomRatio, zoomState.maxZoomRatio)
     }
 
     /**
@@ -1787,3 +1784,10 @@ class CameraSession(
         const val ZOOM_EPSILON = 0.005f
     }
 }
+
+/**
+ * [asked] held inside what the lens reports; null when that is no zoom at all. Nothing else may reach
+ * the camera: a request for 0.6 from a lens that starts at 1 crashed a real phone's camera driver.
+ */
+internal fun zoomTheLensHas(asked: Float, min: Float, max: Float): Float? =
+    if (asked.isNaN() || !(min > 0f && min <= max)) null else asked.coerceIn(min, max)
