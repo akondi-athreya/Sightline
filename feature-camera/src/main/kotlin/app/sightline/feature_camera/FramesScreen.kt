@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -153,11 +154,16 @@ internal fun FramesLayout(
         }
     }
 
-    Column(modifier.fillMaxSize().background(Hand.Night).systemBarsPadding()) {
+    Column(modifier.fillMaxSize().testTag(SightlineTestTags.FRAMES).background(Hand.Night).systemBarsPadding()) {
         PhotoWithFrames(state, picture, Modifier.fillMaxWidth().weight(1f))
         val (words, more) = state.words()
         Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
-            HandText(words, 64.dp, maxGrowth = 1f)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                HandText(words, 64.dp, Modifier.weight(1f), maxGrowth = 1f)
+                if (step == FramesState.Step.BIG && state.boxes.size > 1) {
+                    HandButton("Next", { state.show(state.open + 1) }, size = 34.dp, color = Hand.Yellow, align = Alignment.Center)
+                }
+            }
             HandText(more, 28.dp, Modifier.heightIn(min = 34.dp), color = Hand.Grey, maxLines = 2)
         }
         Row(
@@ -285,9 +291,6 @@ private fun PhotoWithFrames(state: FramesState, picture: Bitmap?, modifier: Modi
                 )
             }
         }
-        if (big && state.boxes.size > 1) HandButton(
-            "Next", { state.show(state.open + 1) }, Modifier.align(Alignment.BottomEnd).padding(end = 20.dp), size = 30.dp, color = Hand.Yellow, align = Alignment.Center,
-        )
     }
 }
 

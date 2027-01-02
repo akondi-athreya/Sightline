@@ -1,4 +1,4 @@
-package app.sightline.spot
+package app.sightline.feature_camera
 
 import kotlin.math.PI
 import kotlin.math.atan
@@ -7,7 +7,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /** A direction or a place in metres. Seen from the camera: right, down, ahead. */
-data class Vec(val x: Float, val y: Float, val z: Float) {
+internal data class Vec(val x: Float, val y: Float, val z: Float) {
     operator fun plus(o: Vec) = Vec(x + o.x, y + o.y, z + o.z)
     operator fun minus(o: Vec) = Vec(x - o.x, y - o.y, z - o.z)
     operator fun times(k: Float) = Vec(x * k, y * k, z * k)
@@ -18,7 +18,7 @@ data class Vec(val x: Float, val y: Float, val z: Float) {
 }
 
 /** The shown picture: focal length and middle, all in its own pixels. */
-data class Lens(val focal: Float, val middleX: Float, val middleY: Float) {
+internal data class Lens(val focal: Float, val middleX: Float, val middleY: Float) {
     fun ray(x: Float, y: Float) = Vec((x - middleX) / focal, (y - middleY) / focal, 1f)
 
     /** Where a place shows, or null when it is behind the camera. */
@@ -36,7 +36,7 @@ data class Lens(val focal: Float, val middleX: Float, val middleY: Float) {
 }
 
 /** Flat floor, a phone held at a guessed height, and a tap where the subject meets the floor. */
-object Floor {
+internal object Floor {
     /** Measured in test clips: 1.03 to 1.51 m. Only the steps depend on it, not the place on screen. */
     const val HELD_AT_M = 1.3f
     const val STEP_M = 0.7f
@@ -80,7 +80,7 @@ object Floor {
 }
 
 /** How the phone is held: turns what the back camera sees into a world that stays still, and back. */
-class Hold(private val toWorld: FloatArray) {
+internal class Hold(private val toWorld: FloatArray) {
     // The phone's own axes are right, up, and out of the screen; the camera looks the other way.
     fun world(seen: Vec): Vec {
         val x = seen.x

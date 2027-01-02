@@ -15,6 +15,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -225,6 +228,73 @@ class CameraLooksTest {
     }
 
     @Test
+    fun `holding the shutter asks for more photos, a tap takes one`() {
+        var taps = 0
+        var holds = 0
+        screen("holding", during = { view, dp ->
+            val at = Offset(view.width / 2f, view.height - 66 * dp)
+            val start = android.os.SystemClock.uptimeMillis()
+            fun send(action: Int) = view.dispatchTouchEvent(android.view.MotionEvent.obtain(start, android.os.SystemClock.uptimeMillis(), action, at.x, at.y, 0))
+            send(android.view.MotionEvent.ACTION_DOWN)
+            tick()
+            send(android.view.MotionEvent.ACTION_UP)
+            settle()
+            assertEquals(1 to 0, taps to holds)
+            send(android.view.MotionEvent.ACTION_DOWN)
+            repeat(7) { tick() }
+            look("holding-half", view)
+            repeat(8) { tick() }
+            send(android.view.MotionEvent.ACTION_UP)
+            settle()
+            assertEquals(1 to 1, taps to holds)
+        }) { Stage(remember { mutableStateOf(LoopState()) }, onShutter = { taps++ }, onHold = { holds++ }) }
+    }
+
+    @Test
+    fun `where to stand, and the corner button`() {
+        val ring = (0 until 40).map { (it * 2 * Math.PI / 40).let { a -> 0.55f + 0.12f * kotlin.math.cos(a).toFloat() to 0.72f + 0.03f * kotlin.math.sin(a).toFloat() } }
+        for ((name, qualifiers) in SCREENS + ("phone" to PHONE)) screen("stand-$name", qualifiers) {
+            Stage(remember { mutableStateOf(LoopState(LoopPhase.GUIDING, guiding, Cue.GOOD, 1)) }, stand = Stand(ring, 3, name == "small"), extra = "Find more" to {})
+        }
+        for (turns in listOf(1, 3)) screen("wide-side$turns") { Stage(remember { mutableStateOf(LoopState()) }, turns = turns, extra = "Wide" to {}) }
+        screen("closer") {
+            Stage(remember { mutableStateOf(LoopState(LoopPhase.GUIDING, null, Cue.FIND_AGAIN, 1)) })
+            Wanted(picture(), guiding, {})
+        }
+    }
+
+    @Test
+    fun `the photos inside a photo`() {
+        val boxes = listOf(DetectRect(0.05f, 0.1f, 0.5f, 0.5f), DetectRect(0.55f, 0.2f, 0.95f, 0.42f), DetectRect(0.3f, 0.6f, 0.56f, 0.9f))
+        fun state(step: FramesState.Step) = FramesState(File("none"), 1f).apply {
+            width = 3000
+            height = 4000
+            found(boxes)
+            this.step = step
+        }
+        for ((name, qualifiers, text) in listOf(Triple("phone", PHONE, 1f), Triple("small", SCREENS.getValue("small"), 1.6f), Triple("tablet", SCREENS.getValue("tablet"), 1f))) {
+            val photo = picture()
+            fun frames(step: String, state: FramesState, during: (View, Float) -> Unit = { _, _ -> }) =
+                screen("frames-$name-$step", qualifiers, text, { view, dp -> look("frames-$name-$step-first", view); during(view, dp) }) { FramesLayout(state, photo, { it.size }, {}, {}) }
+            val found = state(FramesState.Step.FOUND)
+            assertEquals(listOf(0, 1), found.toSave())
+            frames("found", found) { view, dp ->
+                // The first box is in the photo's upper left, wherever this screen puts it.
+                for (down in listOf(0.25f, 0.15f, 0.1f)) if (found.step == FramesState.Step.FOUND) {
+                    Offset(view.width * 0.35f, view.height * down).let { finger(view, it, it) }
+                }
+                assertEquals("$name ${view.height / dp}", FramesState.Step.BIG, found.step)
+            }
+            frames("soft", state(FramesState.Step.BIG).apply { show(2) })
+            frames("kept", state(FramesState.Step.BIG).apply { show(0); toggle(0) })
+            frames("picked", state(FramesState.Step.FOUND).apply { toggle(0); tookCloser(2) })
+            frames("saved", state(FramesState.Step.SAVED).apply { savedCount = 2 })
+            frames("one", FramesState(File("none"), 1f).apply { found(emptyList()) })
+            frames("looking", FramesState(File("none"), 1f))
+        }
+    }
+
+    @Test
     fun `the rest of the looks`() {
         val middle = DetectRect(0.24f, 0.3f, 0.76f, 0.7f)
         draw("hold", LoopState(LoopPhase.LOCKED, middle, Cue.HOLD, 1))
@@ -265,16 +335,18 @@ class CameraLooksTest {
     private fun Stage(state: LoopState) = Stage(remember { mutableStateOf(state) })
 
     @Composable
-    private fun Stage(loop: State<LoopState>, behind: Bitmap? = null, turns: Int = 0, spot: LightSpot? = null, zoom: ZoomNow = ZoomNow(1f, 1f, 10f), touch: ZoomTouch = NoTouch) {
+    private fun Stage(loop: State<LoopState>, behind: Bitmap? = null, turns: Int = 0, spot: LightSpot? = null, zoom: ZoomNow = ZoomNow(1f, 1f, 10f), touch: ZoomTouch = NoTouch, stand: Stand? = null, extra: Pair<String, () -> Unit>? = null, onShutter: () -> Unit = {}, onHold: () -> Unit = {}) {
         val photo = remember { behind ?: picture() }
         val state = loop.value
-        CameraLayout(state.cue, if (turns == 0 && spot == null) remember { Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF6A8CA8.toInt()) } } else null, zoom, true, {}, {}, touch, {}, {}, turns) {
+        CameraLayout(state.cue, if (turns == 0 && spot == null) remember { Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF6A8CA8.toInt()) } } else null, zoom, true, {}, onShutter, touch, {}, {}, turns, onHold, extra) {
             Box(Modifier.fillMaxWidth().fillMaxHeight(PREVIEW_HEIGHT)) {
                 Image(photo.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 Spotlight(loop, { loop.value.box }, false, Modifier.fillMaxSize())
+                StandCircle({ stand }, { app.sightline.coach.ViewMapping(0.75f, 0.75f) }, Modifier.fillMaxSize())
                 if (spot != null) LightMark(spot, turns)
             }
         }
+        if (stand != null) StandWords(stand, Modifier.statusBarsPadding().padding(start = 24.dp, end = 96.dp, top = 8.dp))
     }
 
     private fun screen(name: String, qualifiers: String = PHONE, text: Float = 1f, during: (View, Float) -> Unit = { _, _ -> }, content: @Composable () -> Unit): Bitmap {

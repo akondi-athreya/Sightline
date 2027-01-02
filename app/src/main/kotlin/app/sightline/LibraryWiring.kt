@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import app.sightline.camera.photo.PhotoArea
 import app.sightline.camera.photo.TakenPhoto
 import app.sightline.camera.session.CaptureResult
 import app.sightline.camera.session.MediaStoreWriter
@@ -378,6 +379,44 @@ internal class LibraryWiring(
         entry.editedGalleryUri?.let(gallery::remove)
         return true
     }
+
+    /**
+     * Cuts [area] out of the whole photo [from] and keeps it as a photo of its own, here and in the
+     * gallery. Call it on the worker.
+     *
+     * @return null when it could not be written; [from] is never touched.
+     */
+    fun keepPart(from: File, area: PhotoArea, gallery: Gallery, at: Long = System.currentTimeMillis()): ShotEntry? {
+        // A full name of its own: deleting this photo later must not take the whole one along.
+        val target = File(paths.originalsDir, "IMG_" + at + "_part_" + java.lang.Long.toString(System.nanoTime(), 36) + ".jpg")
+        try {
+            val photo = TakenPhoto.read(from) ?: throw IOException("no photo")
+            val part = area.pixels(photo.width, photo.height) ?: throw IOException("nothing inside")
+            photo.writePart(part, target)
+            return keep(target, gallery, at)
+        } catch (failure: Exception) {
+            log("part not kept: " + failure.javaClass.name + ": " + failure.message)
+        } catch (failure: OutOfMemoryError) {
+            log("part not kept: out of memory")
+        }
+        target.delete()
+        return null
+    }
+
+    /** Takes a finished photo in the app's own folder into the library and the gallery; null when it is no photo. */
+    fun keep(photo: File, gallery: Gallery, at: Long = System.currentTimeMillis()): ShotEntry? {
+        val size = TakenPhoto.read(photo) ?: return null
+        val uri = Uri.fromFile(photo)
+        return recordNow(
+            CaptureResult.Success(
+                uri = uri, width = size.width, height = size.height, capturedAt = at, galleryUri = gallery.add(photo, at)?.let(Uri::parse),
+            ),
+        )
+    }
+
+    /** An empty place among the photos, for another camera app to write to. */
+    fun newPhotoFile(at: Long = System.currentTimeMillis()): File =
+        File(paths.originalsDir).apply { mkdirs() }.resolve("IMG_" + at + "_wide.jpg")
 
     /** Hands the newest photo to [onFound], or null when there is none. */
     fun newestPhoto(onFound: (Uri?) -> Unit) {

@@ -53,6 +53,7 @@ class WalkTest {
     @Test
     fun `the box stays on the subject while walking to it, 10 of 10`() {
         val off = (0 until 10).map { worst(it, subject = true) }
+        println("WALK " + off)
         assertTrue(off.toString(), off.all { it < 0.1f })
     }
 }

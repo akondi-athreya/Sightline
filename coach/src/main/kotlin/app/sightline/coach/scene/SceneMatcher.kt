@@ -12,7 +12,7 @@ import kotlin.math.sqrt
  * @param subject look for patches in this part only. Someone who walks sees near things grow faster
  *   than far ones, and then the wall behind must not outvote the subject.
  */
-class ScenePicture(val image: GrayImage, private val subject: DetectRect? = null) {
+class ScenePicture(val image: GrayImage, internal val subject: DetectRect? = null) {
     /** The same picture, seen for what is inside [box]; all of it when there is too little to hold on to. */
     fun of(box: DetectRect): ScenePicture = ScenePicture(image, box).takeIf { it.patches.size >= ENOUGH } ?: ScenePicture(image)
 
@@ -324,13 +324,13 @@ object SceneMatcher {
             n++
         }
         if (visible < MIN_PATCHES || n < MIN_PATCHES) return null
-        return fit(px, py, qx, qy, n, visible, start, sensed, slack, tolerance = if (level == 1) 3f else 1.5f)
+        return fit(px, py, qx, qy, n, visible, start, sensed, slack, tolerance = if (level == 1) 3f else 1.5f, close = from.subject != null)
     }
 
     /** The shift with the most patches behind it: try pairs, keep the best, polish on its voters. */
     private fun fit(
         px: FloatArray, py: FloatArray, qx: FloatArray, qy: FloatArray,
-        n: Int, visible: Int, start: SceneShift, sensed: SceneShift?, slack: Float, tolerance: Float,
+        n: Int, visible: Int, start: SceneShift, sensed: SceneShift?, slack: Float, tolerance: Float, close: Boolean,
     ): SceneMatch? {
         var best: SceneShift? = null
         var votes = 0f
@@ -360,7 +360,7 @@ object SceneMatcher {
             val dx = px[j] - px[i]
             val dy = py[j] - py[i]
             val d = dx * dx + dy * dy
-            if (d > MIN_PAIR_SPAN) {
+            if (d > if (close) CLOSE_PAIR_SPAN else MIN_PAIR_SPAN) {
                 val ex = qx[j] - qx[i]
                 val ey = qy[j] - qy[i]
                 val a = (dx * ex + dy * ey) / d
@@ -378,7 +378,7 @@ object SceneMatcher {
         }
         var shift = best ?: return null
         repeat(3) {
-            val polished = leastSquares(px, py, qx, qy, n, shift, tolerance) ?: return@repeat
+            val polished = leastSquares(px, py, qx, qy, n, shift, tolerance, if (close) CLOSE_SPREAD else MIN_SPREAD) ?: return@repeat
             if (plausible(polished, start) && weigh(polished) >= votes - 1f) {
                 shift = polished
                 votes = max(votes, weigh(polished))
@@ -391,7 +391,7 @@ object SceneMatcher {
 
     private fun leastSquares(
         px: FloatArray, py: FloatArray, qx: FloatArray, qy: FloatArray,
-        n: Int, shift: SceneShift, tolerance: Float,
+        n: Int, shift: SceneShift, tolerance: Float, minSpread: Float,
     ): SceneShift? {
         var c = 0
         var mpx = 0f
@@ -430,7 +430,7 @@ object SceneMatcher {
         // A few patches close together say where the scene is, not how much it turned.
         val a: Float
         val b: Float
-        if (d / c < MIN_SPREAD) {
+        if (d / c < minSpread) {
             a = shift.a
             b = shift.b
         } else {
@@ -469,6 +469,10 @@ object SceneMatcher {
     private const val MIN_VARIANCE = 2f
     private const val MIN_PAIR_SPAN = 400f
     private const val MIN_SPREAD = 300f
+
+    /** All patches of one subject are close together, and how fast it grows is just what counts. */
+    private const val CLOSE_PAIR_SPAN = 200f
+    private const val CLOSE_SPREAD = 50f
     private const val GOOD_AGREEMENT = 0.75f
     private const val GOOD_SUPPORT = 20
 }

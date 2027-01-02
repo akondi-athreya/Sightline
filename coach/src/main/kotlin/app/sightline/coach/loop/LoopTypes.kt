@@ -93,8 +93,7 @@ enum class Cue { NONE, LEFT, RIGHT, UP, DOWN, NEARLY, HOLD, GOT_IT, TRY_ELSEWHER
 /**
  * The photo gets better with every step towards it.
  *
- * @property subject what stands on the floor there, in the latest picture; null when the user asked to
- *   go closer to something else.
+ * @property subject what stands on the floor there, in the latest picture, if anything does.
  * @property left how many times bigger the box must still get.
  * @property asked the user chose to go closer, so the box stays until the photo is taken.
  */

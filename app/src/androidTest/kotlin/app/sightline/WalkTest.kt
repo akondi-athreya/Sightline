@@ -271,6 +271,72 @@ class WalkTest {
         }
     }
 
+    /** Hold the shutter: the photos inside the photo. And the phone's own camera for a wide one. */
+    @Test
+    fun morePhotosInOne() {
+        grantCameraPermission()
+        app.sightline.feature_camera.IntroSeen.set(context)
+        app.sightline.update.Updates.source = null
+        ActivityScenario.launch(MainActivity::class.java).use {
+            Walk.waitFor("Take the photo now")
+            SystemClock.sleep(3_000)
+            val before = photos()
+            Walk.hold("Take the photo now", 1_200)
+            Walk.waitUntil("the whole photo in storage", 45_000) { photos() > before }
+            val from = SystemClock.elapsedRealtime()
+            Walk.waitUntil("an answer", 90_000) { Walk.sees("Found ") || Walk.sees("Just the one") }
+            android.util.Log.i("SightlineWalk", "frames after " + (SystemClock.elapsedRealtime() - from) + " ms: " + Walk.words())
+            SystemClock.sleep(2_500)
+            Walk.picture("60-frames")
+            if (Walk.sees("Found ")) {
+                Walk.press("Frame 1 of")
+                Walk.waitFor("Keep it?")
+                SystemClock.sleep(800)
+                Walk.picture("61-one-frame")
+                Walk.press("Go closer")
+                Walk.waitFor("The photo to take from closer")
+                SystemClock.sleep(4_000)
+                Walk.picture("62-closer")
+                Walk.press("Back")
+                Walk.waitFor("Keep it?")
+                Walk.press("From here")
+                Walk.waitFor("Keeping it")
+                Walk.press("Back")
+                val whole = photos()
+                Walk.press("Save 1")
+                Walk.waitFor("Saved it!", 60_000)
+                assertEquals(whole + 1, photos())
+                Walk.picture("63-saved")
+            }
+            Walk.press("Next photo")
+            Walk.waitFor("Take the photo now")
+            SystemClock.sleep(2_000)
+
+            // The same after a plain tap.
+            Walk.press("Take the photo now")
+            Walk.waitFor("Find more", 45_000)
+            Walk.picture("64-find-more")
+            Walk.press("Find more")
+            Walk.waitUntil("an answer", 90_000) { Walk.sees("Found ") || Walk.sees("Just the one") }
+            Walk.back()
+            Walk.waitFor("Take the photo now")
+
+            Walk.press("More")
+            Walk.waitFor("Where to stand")
+            Walk.press("Close")
+            SystemClock.sleep(9_000)
+            if (Walk.sees("Wide")) {
+                val all = photos()
+                Walk.press("Wide", thenWait = 4_000)
+                Walk.picture("65-phones-own-camera")
+                backToCamera()
+                SystemClock.sleep(1_500)
+                Walk.picture("66-back-from-it")
+                assertEquals("a photo nobody took", all, photos())
+            }
+        }
+    }
+
     /** A slow phone answers Back late, and a second press then leaves the app: press once, and wait for an answer. */
     private fun backToCamera() {
         for (i in 1..4) {

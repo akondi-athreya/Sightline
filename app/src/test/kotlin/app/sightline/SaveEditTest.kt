@@ -79,6 +79,23 @@ class SaveEditTest {
     }
 
     @Test
+    fun `a frame is kept as a photo of its own, and deleting it leaves the whole one`() {
+        val whole = taken.readBytes()
+        val part = wiring.keepPart(taken, app.sightline.camera.photo.PhotoArea(0.25f, 0.25f, 0.75f, 0.5f), gallery, at = 9)!!
+        assertEquals(60 to 40, part.width to part.height)
+        assertEquals(2, wiring.store.index().entries.size)
+        assertEquals(1, gallery.photos.size)
+        // Two in the same moment don't overwrite each other.
+        val other = wiring.keepPart(taken, app.sightline.camera.photo.PhotoArea(0f, 0f, 0.5f, 0.5f), gallery, at = 9)!!
+        assertTrue(other.originalPath != part.originalPath && File(part.originalPath).isFile)
+        wiring.store.deleteShot(part.id)
+        assertFalse(File(part.originalPath).exists())
+        assertTrue(whole.contentEquals(taken.readBytes()))
+        assertNull(wiring.keepPart(File(folder.root, "gone.jpg"), app.sightline.camera.photo.PhotoArea(0f, 0f, 1f, 1f), gallery))
+        assertEquals(2, wiring.store.index().entries.size)
+    }
+
+    @Test
     fun `when the gallery doesn't take it, the edit is still kept in the app`() {
         gallery.open = false
         assertTrue(wiring.saveEdit("a", PhotoEdit(Look.BOLD), gallery))

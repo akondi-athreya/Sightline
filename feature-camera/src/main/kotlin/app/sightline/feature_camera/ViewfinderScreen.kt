@@ -7,7 +7,16 @@ import android.view.View
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.view.PreviewView
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -93,6 +102,11 @@ private val ZOOM_TICKS = listOf(1f, 2f, 5f)
  *
  * @param onCapture takes one photo and keeps the part the cut chooses (null keeps all). True when
  *   the photo is safe in storage.
+ * @param onCaptureForFrames takes the whole picture and looks for more photos inside it.
+ * @param onFindMore looks inside the photo just taken; null when there is none fresh.
+ * @param onWide takes a wide photo with the phone's own camera app, for phones that keep their wide
+ *   lens to themselves; null without one.
+ * @param closer a frame to take again from closer, until [onCloserDone].
  * @param covered something lies over the camera; don't look for photos behind it.
  * @param extras more lines for the More panel, for test builds.
  */
@@ -103,6 +117,11 @@ fun ViewfinderScreen(
     modifier: Modifier = Modifier,
     lastPhoto: Uri? = null,
     onSessionReady: (CameraSession) -> Unit = {},
+    onCaptureForFrames: suspend () -> Unit = { onCapture(null) },
+    onFindMore: (() -> Unit)? = null,
+    onWide: (() -> Unit)? = null,
+    closer: CloserWish? = null,
+    onCloserDone: () -> Unit = {},
     covered: Boolean = false,
     extras: (LoopDriver) -> List<MoreItem> = { emptyList() },
 ) {
@@ -118,7 +137,7 @@ fun ViewfinderScreen(
         }
         val permission = rememberCameraPermissionState()
         when {
-            permission.isGranted -> Camera(onCapture, onOpenLibrary, lastPhoto, onSessionReady, covered, extras)
+            permission.isGranted -> Camera(onCapture, onCaptureForFrames, onOpenLibrary, lastPhoto, onSessionReady, onFindMore, onWide, closer, onCloserDone, covered, extras)
             permission.hasRequestedOnce -> CameraPermissionPanel(permission)
         }
     }
@@ -129,9 +148,14 @@ private enum class Opening { STARTING, READY, FAILED }
 @Composable
 private fun Camera(
     onCapture: suspend (PhotoCut?) -> Boolean,
+    onCaptureForFrames: suspend () -> Unit,
     onOpenLibrary: () -> Unit,
     lastPhoto: Uri?,
     onSessionReady: (CameraSession) -> Unit,
+    onFindMore: (() -> Unit)?,
+    onWide: (() -> Unit)?,
+    closer: CloserWish?,
+    onCloserDone: () -> Unit,
     covered: Boolean,
     extras: (LoopDriver) -> List<MoreItem>,
 ) {
@@ -220,12 +244,28 @@ private fun Camera(
     // Behind a share sheet or another box of Android's the camera still runs, but nobody is aiming it.
     val life by owner.lifecycle.currentStateFlow.collectAsState()
     val inFront = life.isAtLeast(Lifecycle.State.RESUMED)
-    LaunchedEffect(moreOpen, covered, inFront) { driver.active = !moreOpen && !covered && inFront }
+    val active = !moreOpen && !covered && inFront
+    LaunchedEffect(active) { driver.active = active }
+    var standHere by remember { mutableStateOf(settings.standHere) }
+    LaunchedEffect(standHere) {
+        settings.standHere = standHere
+        driver.showsWhereToStand = standHere
+    }
+    val wanted = rememberWanted(closer)
+    LaunchedEffect(closer, wanted, active, opening) {
+        // The loop forgets everything whenever the camera was covered, so it is told again.
+        val zoom = closer?.state?.takenAtZoom
+        if (wanted != null && zoom != null && active && opening == Opening.READY) {
+            driver.goCloser(wanted, closer.state.boxes[closer.frame], zoom, closer.state.takenTurned)
+        }
+    }
+    BackHandler(enabled = closer != null && !moreOpen, onBack = onCloserDone)
     LaunchedEffect(flash, capabilities) {
         session.flashMode = if (hasFlash) flash else ImageCapture.FLASH_MODE_OFF
     }
 
     val loop = driver.state.collectAsState()
+    val stand = driver.stand.collectAsState()
     val forgotten by driver.forgotten.collectAsState()
     LaunchedEffect(forgotten) { preview.keepScreenOn = !forgotten }
     val ratio by session.zoomRatio.collectAsState()
@@ -254,7 +294,8 @@ private fun Camera(
         }
     }
 
-    fun widest(): Float = session.wideRatio ?: session.zoomRange?.start ?: 1f
+    // The other lens would be another picture, and the frame to get closer to would be lost.
+    fun widest(): Float = session.wideRatio?.takeIf { closer == null } ?: session.zoomRange?.start ?: 1f
 
     fun furthest(): Float = minOf(session.zoomRange?.endInclusive ?: 1f, FURTHEST_ZOOM)
 
@@ -266,7 +307,7 @@ private fun Camera(
         wantedZoom = to
         // While the lenses change the finger goes on, so it is the last wish that counts.
         fun apply() = zoomTo(if (session.isWide) wantedZoom / (session.wideRatio ?: 1f) else wantedZoom)
-        val needsWide = wide != null && to < 0.97f
+        val needsWide = wide != null && to < 0.97f && closer == null
         if (needsWide == session.isWide) apply() else changeLens {
             session.setWide(needsWide)
             apply()
@@ -287,6 +328,9 @@ private fun Camera(
 
     fun takeNow() {
         if (capturing || changing || opening != Opening.READY) return
+        // On the way to a better spot, the photo is the box.
+        if (loop.value.walk != null && loop.value.box != null) return driver.takeBox()
+        if (closer != null) return view.tick()
         Trace.info(Trace.AREA_UI, "tap.shutter", "shape=" + (shape?.label ?: "auto"))
         capturing = true
         driver.userCapture()
@@ -295,6 +339,20 @@ private fun Camera(
         session.photoTurns = driver.turns
         scope.launch {
             driver.captured(safely { capture(wanted?.let(::shapeCut)) })
+            capturing = false
+        }
+    }
+
+    fun takeForFrames() {
+        if (closer != null) return takeNow()
+        if (capturing || changing || opening != Opening.READY) return
+        Trace.info(Trace.AREA_UI, "hold.shutter", "")
+        capturing = true
+        driver.userCapture()
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        session.photoTurns = driver.turns
+        scope.launch {
+            driver.captured(safely { onCaptureForFrames(); true })
             capturing = false
         }
     }
@@ -312,13 +370,26 @@ private fun Camera(
             enabled = opening == Opening.READY && !capturing && !changing,
             onPhotos = onOpenLibrary,
             onShutter = ::takeNow,
+            onHold = ::takeForFrames,
             zoomTouch = zoomTouch,
-            onFlip = if (session.canFlipLens && capabilities != null) ({ changeLens { session.switchLens() } }) else null,
-            onMore = { moreOpen = true },
+            onFlip = if (closer == null && session.canFlipLens && capabilities != null) ({ changeLens { session.switchLens() } }) else null,
+            onMore = if (closer == null) ({ moreOpen = true }) else null,
+            extra = when {
+                closer != null || capturing -> null
+                onFindMore != null -> "Find more" to onFindMore
+                // A wide lens of our own is part of the zoom; the selfie side has none to borrow.
+                onWide != null && session.wideRatio == null && session.activeLensFacing == CameraSelector.LENS_FACING_BACK &&
+                    (session.zoomRange?.start ?: 1f) >= 0.97f -> "Wide" to onWide
+                else -> null
+            },
             turns = driver.turns,
-            bare = driver.bare,
         ) {
-            CameraPicture(preview, driver, loop, grid, spot, onPinch = { factor -> zoomTo((session.zoomRatio.value ?: 1f) * factor) })
+            CameraPicture(preview, driver, loop, grid, spot, stand, fixed = closer != null, onPinch = { factor -> zoomTo((session.zoomRatio.value ?: 1f) * factor) })
+        }
+
+        if (closer != null) Wanted(wanted, closer.state.boxes[closer.frame], onCloserDone, Modifier.align(Alignment.TopStart))
+        else if (!driver.adjusting) stand.value?.let {
+            StandWords(it, Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 24.dp, end = 96.dp, top = 8.dp))
         }
 
         if (driver.clip != null) HandText(
@@ -335,6 +406,7 @@ private fun Camera(
                     val all = listOf(null) + FrameShape.entries
                     shape = all[(all.indexOf(shape) + 1) % all.size]
                 })
+                add(MoreItem("Where to stand", if (standHere) "On" else "Off") { standHere = !standHere })
                 add(MoreItem("Grid", if (grid) "On" else "Off") { grid = !grid })
                 addAll(extras(driver))
             },
@@ -353,15 +425,15 @@ internal fun CameraLayout(
     onPhotos: () -> Unit,
     onShutter: () -> Unit,
     zoomTouch: ZoomTouch,
-    onMore: () -> Unit,
+    onMore: (() -> Unit)?,
     onFlip: (() -> Unit)? = null,
     turns: Int = 0,
-    bare: Boolean = false,
+    onHold: () -> Unit = {},
+    extra: Pair<String, () -> Unit>? = null,
     picture: @Composable () -> Unit,
 ) {
     Box(Modifier.fillMaxSize()) {
         picture()
-        if (bare) return@Box
         BottomShade(Modifier.align(Alignment.BottomCenter), words = turns == 0)
         TopShade(Modifier.align(Alignment.TopCenter))
         if (turns != 0) TurnedWords(cue, turns)
@@ -376,13 +448,28 @@ internal fun CameraLayout(
                 enabled = enabled,
                 onPhotos = onPhotos,
                 onShutter = onShutter,
+                onHold = onHold,
                 zoomTouch = zoomTouch,
                 onFlip = onFlip,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp),
                 turns = turns,
             )
+            // Above the last photo, in the corner that the zoom leaves free.
+            if (extra != null) HandButton(
+                text = extra.first,
+                onClick = extra.second,
+                size = 26.dp,
+                color = Hand.Yellow,
+                align = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 10.dp, bottom = 100.dp)
+                    .width(88.dp)
+                    .turnedFor(turns)
+                    .testTag(SightlineTestTags.FIND_MORE),
+            )
         }
-        HandButton(
+        if (onMore != null) HandButton(
             text = "More",
             onClick = onMore,
             size = 30.dp,
@@ -436,6 +523,8 @@ private fun CameraPicture(
     loop: State<LoopState>,
     grid: Boolean,
     spot: LightSpot,
+    stand: State<Stand?>,
+    fixed: Boolean,
     onPinch: (Float) -> Unit,
 ) {
     var area by remember { mutableStateOf(Size.Zero) }
@@ -443,7 +532,7 @@ private fun CameraPicture(
     val density = LocalDensity.current.density
     val lineHalf = LINE_HALF_DP * density
     val near = 48 * density
-    val touch = remember(driver, spot, density) {
+    val touch = remember(driver, spot, density, fixed) {
         object : BoxTouch {
             override val box: Rect? get() = driver.state.value.box?.let { driver.mapping().toView(it).onScreen(area) }
             override val resizable get() = driver.state.value.phase == LoopPhase.GUIDING
@@ -453,6 +542,7 @@ private fun CameraPicture(
             override fun tapped(at: Offset) = spot.tap(at, near)
 
             override fun tappedTwice() {
+                if (fixed) return
                 spot.clear()
                 if (box != null) driver.dismiss()
                 driver.look()
@@ -507,8 +597,40 @@ private fun CameraPicture(
             grid = grid,
             modifier = Modifier.fillMaxSize(),
         )
+        StandCircle({ stand.value }, driver::mapping, Modifier.fillMaxSize())
         LightMark(spot, driver.turns)
     }
+}
+
+/** The photo that [closer] is about, read again. */
+@Composable
+private fun rememberWanted(closer: CloserWish?): Bitmap? = produceState<Bitmap?>(null, closer) {
+    value = if (closer == null) null else withContext(Dispatchers.IO) {
+        try {
+            TakenPhoto.read(closer.state.photo)?.small(480)
+        } catch (_: java.io.IOException) {
+            null
+        }
+    }
+}.value
+
+/** The frame to take again, small, so that it can be found again; and the way back. */
+@Composable
+internal fun Wanted(photo: Bitmap?, box: DetectRect, onBack: () -> Unit, modifier: Modifier = Modifier) = androidx.compose.foundation.layout.Column(
+    modifier.statusBarsPadding().padding(start = 20.dp),
+) {
+    HandButton("Back", onBack, size = 30.dp)
+    val part = remember(photo, box) {
+        photo?.let {
+            val left = (box.left * it.width).toInt().coerceIn(0, it.width - 1)
+            val top = (box.top * it.height).toInt().coerceIn(0, it.height - 1)
+            Bitmap.createBitmap(it, left, top, (box.width * it.width).toInt().coerceIn(1, it.width - left), (box.height * it.height).toInt().coerceIn(1, it.height - top))
+        }
+    }
+    if (part != null) Image(
+        part.asImageBitmap(), "The photo to take from closer",
+        Modifier.padding(top = 4.dp).heightIn(max = 110.dp).widthIn(max = 96.dp).clip(RoundedCornerShape(10.dp)).border(2.dp, Hand.Yellow, RoundedCornerShape(10.dp)),
+    )
 }
 
 /** The picture fades out behind the words and the buttons, so both are readable over anything. */

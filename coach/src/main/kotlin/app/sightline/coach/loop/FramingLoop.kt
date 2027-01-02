@@ -62,9 +62,11 @@ class FramingLoop(
     private var captureTries = 0
 
     /** Set while steps towards the scene make the photo better. */
-    private class Way(val subject: DetectRect?, val asked: Boolean, val zoom: Float, var startLeft: Float = 0f) {
+    private class Way(var subject: DetectRect?, val asked: Boolean, val zoom: Float, var startLeft: Float = 0f) {
         var steadyLeft = 0f
         var steadySince = 0L
+        var asksLeft = 3
+        var askAt = 0L
     }
     private var way: Way? = null
 
@@ -121,7 +123,7 @@ class FramingLoop(
         boxId++
         captureTries = 0
         baseZoom = zoom
-        way = Way(box, asked = true, zoom = zoom)
+        way = Way(null, asked = true, zoom = zoom)
         tracker.begin(picture, zoom, anywhere = true, subject = box)
         log("closer", describe(box))
         setPhase(LoopPhase.GUIDING, Cue.NONE)
@@ -401,7 +403,14 @@ class FramingLoop(
         val there = left <= THERE
         val sharp = wanted <= minOf(config.maxZoom, config.maxSharpZoom) * 1.02f
         val waits = now - way.steadySince >= STANDS_MS && (!way.asked || (sharp && way.startLeft / left >= CAME_CLOSER))
-        val subject = way.subject?.takeIf { !way.asked }?.let { from -> tracker.shift?.map(from, frame.picture.image.width, frame.picture.image.height) }
+        val shift = tracker.shift
+        val (w, h) = frame.picture.image.width to frame.picture.image.height
+        if (way.asked && way.subject == null && way.asksLeft > 0 && now >= way.askAt && left >= WALK_FROM && shift != null) {
+            way.asksLeft--
+            way.askAt = now + ASK_GAP_MS
+            way.subject = frame.scene.standing(box, left)?.let { shift.inverse().map(it, w, h) }
+        }
+        val subject = way.subject?.let { from -> shift?.map(from, w, h) }
         val off = distance(box)
         val middle = inMiddleSince
         if (off > (if (middle == null) MIDDLE_IN else MIDDLE_OUT) || speed > LOCK_PACE || held) {
@@ -612,6 +621,7 @@ class FramingLoop(
         /** Someone who stands still this long wants the photo from here. */
         private const val STANDS_MS = 2_500L
         private const val STEP = 0.05f
+        private const val ASK_GAP_MS = 1_200L
         private val IN_THE_MIDDLE = setOf(Cue.HOLD, Cue.CLOSER, Cue.GOOD, Cue.PERFECT)
 
         private const val FRAME_MS = 1000f / 30f

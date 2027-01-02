@@ -1,6 +1,7 @@
 package app.sightline.feature_camera
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -22,6 +23,7 @@ import app.sightline.coach.loop.FramingLoop
 import app.sightline.coach.loop.LoopConfig
 import app.sightline.coach.loop.LoopEffect
 import app.sightline.coach.loop.LoopFrame
+import app.sightline.coach.loop.LoopPhase
 import app.sightline.coach.loop.LoopState
 import app.sightline.coach.loop.SceneView
 import app.sightline.coach.scene.GrayImage
@@ -31,6 +33,7 @@ import app.sightline.trace.Trace
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
@@ -51,6 +54,8 @@ class LoopDriver(
     private val motion = MotionSensor(context)
     private val hold = PhoneHold(context, { session.displayTurns }) { turns = it }
     private val strain = PhoneStrain(context)
+    private val tilt = TiltSensor(context)
+    private val spot = StandSpot()
     private val pacing = Pacing()
     private val people = PersonFinder(context)
     private val model = CropModel(context)
@@ -58,6 +63,15 @@ class LoopDriver(
 
     private val mutableState = MutableStateFlow(LoopState())
     val state: StateFlow<LoopState> = mutableState.asStateFlow()
+
+    private val mutableStand = MutableStateFlow<Stand?>(null)
+
+    /** Where on the floor to stand for a better photo, while that is known. */
+    val stand: StateFlow<Stand?> = mutableStand.asStateFlow()
+
+    /** False when the user doesn't want to be shown where to stand. */
+    @Volatile
+    var showsWhereToStand: Boolean = true
 
     private val mutableForgotten = MutableStateFlow(false)
 
@@ -98,6 +112,7 @@ class LoopDriver(
         motion.start()
         hold.start()
         strain.start()
+        tilt.start()
         session.setAnalyzer(::onFrame)
     }
 
@@ -106,6 +121,8 @@ class LoopDriver(
         motion.stop()
         hold.stop()
         strain.stop()
+        tilt.stop()
+        mutableStand.value = null
         mutableForgotten.value = false
         asks.add { it.reset(); emptyList() }
         mutableState.value = LoopState(boxId = mutableState.value.boxId)
@@ -134,9 +151,6 @@ class LoopDriver(
 
     private val busy = java.util.Collections.synchronizedSet(HashSet<Hand>())
 
-    /** Only the picture, no buttons or words: a trial in a test build puts its own there. */
-    var bare: Boolean by mutableStateOf(false)
-
     /** True while the user zooms or sets the light. */
     var adjusting: Boolean by mutableStateOf(false)
         private set
@@ -155,6 +169,38 @@ class LoopDriver(
     fun userZoom(ratio: Float) = ask { it.onUserZoom(ratio); emptyList() }
 
     fun userCapture() = ask { it.onUserCapture(); emptyList() }
+
+    /** Take the box as it is now, while walking towards it. */
+    fun takeBox() = ask { it.takeBox() }
+
+    /**
+     * Go back to the camera for the part [box] of an earlier [photo] and take it from closer.
+     *
+     * @param turned quarter turns the phone was held at for that photo.
+     */
+    fun goCloser(photo: Bitmap, box: DetectRect, zoom: Float, turned: Int) {
+        wish = Wish(photo, box, zoom, turned)
+    }
+
+    private class Wish(val photo: Bitmap, val box: DetectRect, val zoom: Float, val turned: Int)
+
+    /** Waits for the first picture, because the old photo must be made just as small. */
+    @Volatile
+    private var wish: Wish? = null
+
+    private fun startWish(wish: Wish, gray: GrayImage): List<LoopEffect> {
+        // The photo is upright for whoever took it; the camera's picture is upright for the screen.
+        val back = (4 - wish.turned) % 4
+        val photo = wish.photo
+        val pixels = IntArray(photo.width * photo.height)
+        photo.getPixels(pixels, 0, photo.width, 0, 0, photo.width, photo.height)
+        val small = GrayImage.fromLuma(lumaOf(pixels), photo.width, photo.height, 0, maxOf(gray.width, gray.height))?.turned(back)
+        if (small == null || small.width != gray.width || small.height != gray.height) {
+            Trace.warn(Trace.AREA_COACH, "closer.refused", "photo " + photo.width + "x" + photo.height)
+            return emptyList()
+        }
+        return loop.goCloser(wish.box.rotatedQuarterTurns(back), ScenePicture(small), wish.zoom)
+    }
 
     fun captured(saved: Boolean) = ask { it.onCaptured(saved) }
 
@@ -226,6 +272,10 @@ class LoopDriver(
             loop.configure(next)
         }
 
+        wish?.let {
+            wish = null
+            carryOut(startWish(it, gray))
+        }
         val zoom = session.zoomRatio.value ?: 1f
         val scene = Scene(frame, gray, pictureTurns)
         val sensed = sensedSince(lastTimeMs, frame.timestampMs, gray.width, zoom, front)
@@ -237,9 +287,33 @@ class LoopDriver(
             clip?.look(frame.colour(CropModel.SIDE), loop.state.box)
             Trace.info(Trace.AREA_COACH, "look.took", (SystemClock.elapsedRealtime() - scene.lookedAt).toString() + " ms")
         }
+        mutableStand.value = whereToStand(scene)
         mutableState.value = loop.state
         carryOut(effects)
         reportPace()
+    }
+
+    private var stoodBox = 0
+    private var saidAt = 0L
+
+    private fun whereToStand(scene: Scene): Stand? {
+        val state = loop.state
+        val walk = state.walk
+        if (walk == null || (state.phase != LoopPhase.GUIDING && state.phase != LoopPhase.LOCKED) || state.boxId != stoodBox) {
+            if (walk == null) spot.clear()
+            return null
+        }
+        val hold = scene.held ?: return null
+        val focal = scene.focal ?: return null
+        val stand = spot.now(walk.subject, hold, focal, mapping().visible)
+        if (SystemClock.elapsedRealtime() - saidAt > SAY_EVERY_MS) {
+            saidAt = SystemClock.elapsedRealtime()
+            Trace.info(
+                Trace.AREA_COACH, "stand.now",
+                String.format(Locale.ROOT, "distance=%.2f walk=%.2f left=%.2f shown=%b below=%b", spot.distance, spot.walk, walk.left, stand != null, stand?.isBelow == true),
+            )
+        }
+        return stand
     }
 
     /** Loads both models before they are needed, so the first look is as quick as the next ones. */
@@ -289,6 +363,27 @@ class LoopDriver(
         override val thing: DetectRect? get() = seen?.thing
         override val subjects: List<DetectRect> get() = seen?.subjects.orEmpty()
 
+        /** Null on a phone that can't feel its tilt. */
+        val held: Hold? by lazy {
+            val offset = if (session.picturesUseSensorClock) 0L else SystemClock.elapsedRealtimeNanos() - System.nanoTime()
+            tilt.at(frame.timestampMs * 1_000_000 + offset)
+        }
+
+        /** In picture widths; null where the phone says nothing believable about its lens. */
+        val focal: Float? = session.lensReach?.takeIf { Lens.isSane(it / (session.wideRatio?.takeIf { session.isWide } ?: 1f)) }
+            ?.times(session.zoomRatio.value ?: 1f)
+
+        override fun standing(box: DetectRect, fit: Float): DetectRect? {
+            // Only for a phone held upright: on its side the floor is where the buttons are.
+            if (!showsWhereToStand || isFront() || turns != 0 || session.displayTurns != 0) return null
+            val hold = held ?: return null
+            val lens = focal ?: return null
+            val found = spot.standing(seen?.all.orEmpty(), box, fit, hold, lens) ?: return null
+            stoodBox = loop.state.boxId + if (loop.state.walk == null) 1 else 0
+            Trace.info(Trace.AREA_COACH, "stand.found", "fit=" + fit + " things=" + seen?.all?.joinToString { it.kind })
+            return found
+        }
+
         override fun colour(size: Int): IntArray? = colours.getOrPut(size) { frame.colour(size)?.let { turnedSquare(it, size, turns) } }
     }
 
@@ -300,6 +395,8 @@ class LoopDriver(
             2 -> IntArray(pixels.size) { pixels[pixels.size - 1 - it] }
             else -> IntArray(pixels.size) { pixels[it % side * side + side - 1 - it / side] }
         }
+
+        private const val SAY_EVERY_MS = 1_000L
 
         /** All three camera streams are 4:3, so upright pictures are 3:4. */
         const val PICTURE_ASPECT = 3f / 4f

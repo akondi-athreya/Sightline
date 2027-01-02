@@ -24,10 +24,12 @@ internal class BoxCut(private val box: DetectRect, private val seen: GrayImage) 
     private fun gray(picture: Bitmap, longSide: Int): GrayImage? {
         val pixels = IntArray(picture.width * picture.height)
         picture.getPixels(pixels, 0, picture.width, 0, 0, picture.width, picture.height)
-        val luma = ByteArray(pixels.size) {
-            val p = pixels[it]
-            ((299 * (p shr 16 and 255) + 587 * (p shr 8 and 255) + 114 * (p and 255)) / 1000).toByte()
-        }
-        return GrayImage.fromLuma(luma, picture.width, picture.height, 0, longSide)
+        return GrayImage.fromLuma(lumaOf(pixels), picture.width, picture.height, 0, longSide)
     }
+}
+
+/** How light each pixel is, the way a camera counts it. */
+internal fun lumaOf(pixels: IntArray) = ByteArray(pixels.size) {
+    val p = pixels[it]
+    ((299 * (p shr 16 and 255) + 587 * (p shr 8 and 255) + 114 * (p and 255)) / 1000).toByte()
 }

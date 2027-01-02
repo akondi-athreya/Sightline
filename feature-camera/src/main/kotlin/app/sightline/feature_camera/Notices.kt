@@ -14,6 +14,7 @@ internal fun Intro(onStart: () -> Unit, modifier: Modifier = Modifier) = Notice(
         "1. Point at something and hold still.",
         "2. Move the way the word says until the yellow box is in the white corners.",
         "3. I take the photo. You do nothing.",
+        "Hold the big button to find more photos in one.",
     ),
     button = "Let's go",
     onButton = onStart,

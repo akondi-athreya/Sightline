@@ -83,6 +83,13 @@ internal object Walk {
         }
     }
 
+    /** A finger that stays on [text] for [ms]. */
+    fun hold(text: String, ms: Long) {
+        waitFor(text)
+        val at = bounds(text)
+        drag(PointF(at.exactCenterX(), at.exactCenterY()), PointF(at.exactCenterX(), at.exactCenterY()), "60-holding", ms)
+    }
+
     fun swipeLeft() {
         val screen = context.resources.displayMetrics
         shell("input swipe ${screen.widthPixels * 8 / 10} ${screen.heightPixels / 2} ${screen.widthPixels * 2 / 10} ${screen.heightPixels / 2} 200")
@@ -90,7 +97,7 @@ internal object Walk {
     }
 
     /** A finger down at [from], over to [to], and off again after a picture called [name]. */
-    fun drag(from: PointF, to: PointF, name: String) {
+    fun drag(from: PointF, to: PointF, name: String, stays: Long = 0) {
         val down = SystemClock.uptimeMillis()
         fun send(action: Int, x: Float, y: Float) {
             val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
@@ -103,6 +110,7 @@ internal object Walk {
             SystemClock.sleep(25)
         }
         picture(name)
+        SystemClock.sleep(stays)
         send(MotionEvent.ACTION_UP, to.x, to.y)
         SystemClock.sleep(600)
     }

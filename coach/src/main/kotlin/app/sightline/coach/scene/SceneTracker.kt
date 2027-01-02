@@ -129,7 +129,7 @@ class SceneTracker {
             val near = subject
             if (near == null) {
                 if (far) key = Key(picture, total)
-            } else if (far || local.scale > 1.15f || local.scale < 0.87f) {
+            } else if (far || local.scale > 1.25f || local.scale < 0.8f) {
                 key = Key(picture.of(total.map(near, picture.image.width, picture.image.height)), total)
             }
         }

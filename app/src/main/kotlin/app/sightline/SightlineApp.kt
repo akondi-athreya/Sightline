@@ -1,12 +1,17 @@
 package app.sightline
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import android.util.Log
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -41,6 +46,9 @@ import app.sightline.camera.session.CaptureController
 import app.sightline.camera.session.CaptureResult
 import app.sightline.core_ui.hand.Hand
 import app.sightline.core_ui.hand.HandText
+import app.sightline.feature_camera.CloserWish
+import app.sightline.feature_camera.FramesScreen
+import app.sightline.feature_camera.FramesState
 import app.sightline.feature_camera.LoopDriver
 import app.sightline.feature_camera.MoreItem
 import app.sightline.feature_camera.ViewfinderScreen
@@ -61,6 +69,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private const val MESSAGE_MS = 4_000L
 
+/** How long "Find more" stays after a photo. */
+private const val FIND_MORE_MS = 9_000L
+private const val GOT_IT_MS = 1_200L
+
 /** A slow phone needs a second or two for a picture; a stuck camera must not lock the button. */
 private const val PICTURE_WAIT_MS = 4_000L
 
@@ -69,7 +81,7 @@ private val UriSaver: Saver<MutableState<Uri?>, String> = Saver(
     restore = { saved -> mutableStateOf(saved.takeIf(String::isNotEmpty)?.let(Uri::parse)) },
 )
 
-internal enum class SightlineDestination { Viewfinder, Library, Edit, Probe }
+internal enum class SightlineDestination { Viewfinder, Library, Edit, Frames, Probe }
 
 /**
  * The whole app: the camera, the photos and the editor.
@@ -87,6 +99,12 @@ fun SightlineApp(
     var editId by rememberSaveable { mutableStateOf<String?>(null) }
     var lastShotUri by rememberSaveable(saver = UriSaver) { mutableStateOf<Uri?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
+
+    // The frames found in the last photo. Lost when Android throws the app out, but the photo is not.
+    var frames by remember { mutableStateOf<FramesState?>(null) }
+    var fresh by remember { mutableStateOf<FramesState?>(null) }
+    var closer by remember { mutableStateOf<CloserWish?>(null) }
+    var widePath by rememberSaveable { mutableStateOf<String?>(null) }
 
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
@@ -117,13 +135,24 @@ fun SightlineApp(
         }
     }
 
+    LaunchedEffect(fresh) {
+        if (fresh != null) {
+            delay(FIND_MORE_MS)
+            fresh = null
+        }
+    }
+
     // Leaving the camera screen closes the camera, and a picture still on its way would be lost.
     val picturesComing = remember { MutableStateFlow(0) }
 
-    val onCapture: suspend (PhotoCut?) -> Boolean = { cut ->
+    suspend fun take(cut: PhotoCut?, forFrames: Boolean): Boolean {
+        fresh = null
         picturesComing.update { it + 1 }
         val camera = session
         camera?.pictureIsComing()
+        // Another lens, or the selfie side, can't be found again by the camera that walks closer.
+        val zoom = camera?.takeIf { it.activeLensFacing == CameraSelector.LENS_FACING_BACK && !it.isWide }?.zoomRatio?.value
+        val turned = camera?.photoTurns ?: 0
         val isIn = AtomicBoolean(false)
         val result = captureController.capture(cut) {
             if (isIn.compareAndSet(false, true)) {
@@ -131,7 +160,7 @@ fun SightlineApp(
                 camera?.pictureIsIn()
             }
         }
-        when (result) {
+        return when (result) {
             is CaptureResult.Success -> {
                 lastShotUri = result.uri
                 Trace.info(
@@ -146,6 +175,27 @@ fun SightlineApp(
                     else -> null
                 }
                 library.record(result)
+                val wish = closer
+                val whole = result.originalUri.path?.let(::File)
+                if (wish != null) {
+                    wish.state.tookCloser(wish.frame)
+                    scope.launch {
+                        // Long enough to read "Got it!".
+                        delay(GOT_IT_MS)
+                        if (closer === wish) {
+                            closer = null
+                            destination = SightlineDestination.Frames
+                        }
+                    }
+                } else if (whole != null) {
+                    val found = FramesState(whole, zoom, turned)
+                    if (forFrames) {
+                        frames = found
+                        destination = SightlineDestination.Frames
+                    } else {
+                        fresh = found
+                    }
+                }
                 true
             }
             is CaptureResult.Failure -> {
@@ -160,6 +210,24 @@ fun SightlineApp(
         }
     }
 
+    val takeWide = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
+        val photo = widePath?.let(::File)
+        widePath = null
+        if (photo != null) scope.launch {
+            val kept = withContext(libraryWorker) {
+                // Some camera apps say no and have written it all the same.
+                if (photo.length() > 0) library.keep(photo, PhoneGallery(context)) else null.also { photo.delete() }
+            }
+            Trace.info(Trace.AREA_UI, "wide.back", "taken=" + taken + " size=" + kept?.width + "x" + kept?.height)
+            if (kept != null) {
+                lastShotUri = Uri.fromFile(photo)
+                frames = FramesState(photo, null)
+                destination = SightlineDestination.Frames
+            } else if (taken) message = "That photo didn't save"
+        }
+    }
+    val hasCameraApp = remember(context) { Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(context.packageManager) != null }
+
     BackHandler(enabled = destination != SightlineDestination.Viewfinder) {
         destination = SightlineDestination.Viewfinder
     }
@@ -169,7 +237,31 @@ fun SightlineApp(
         screens.SaveableStateProvider(destination.name) {
             when (destination) {
                 SightlineDestination.Viewfinder -> ViewfinderScreen(
-                    onCapture = onCapture,
+                    onCapture = { cut -> take(cut, forFrames = false) },
+                    onCaptureForFrames = { take(null, forFrames = true) },
+                    onFindMore = fresh?.let { found ->
+                        {
+                            fresh = null
+                            frames = found
+                            destination = SightlineDestination.Frames
+                        }
+                    },
+                    onWide = if (!hasCameraApp) null else ({
+                        val photo = library.newPhotoFile()
+                        widePath = photo.path
+                        try {
+                            takeWide.launch(FileProvider.getUriForFile(context, context.packageName + ".fileprovider", photo))
+                            message = "Choose 0.6 in your phone's camera"
+                        } catch (_: ActivityNotFoundException) {
+                            widePath = null
+                            message = "No camera app to borrow"
+                        }
+                    }),
+                    closer = closer,
+                    onCloserDone = {
+                        closer = null
+                        destination = SightlineDestination.Frames
+                    },
                     onOpenLibrary = {
                         scope.launch {
                             withTimeoutOrNull(PICTURE_WAIT_MS) { picturesComing.first { it == 0 } }
@@ -184,6 +276,25 @@ fun SightlineApp(
                         else testItems(driver) + MoreItem("Camera facts") { destination = SightlineDestination.Probe }
                     },
                 )
+
+                SightlineDestination.Frames -> {
+                    val state = frames
+                    if (state == null) LaunchedEffect(Unit) { destination = SightlineDestination.Viewfinder } else FramesScreen(
+                        state = state,
+                        onKeep = { parts ->
+                            val kept = withContext(libraryWorker) { parts.mapNotNull { library.keepPart(state.photo, it, PhoneGallery(context)) } }
+                            kept.lastOrNull()?.let { lastShotUri = Uri.fromFile(File(it.originalPath)) }
+                            if (kept.size < parts.size) message = "Not all of them could be saved"
+                            else if (kept.any { it.galleryUri == null }) message = "Saved here, but not in your gallery"
+                            kept.size
+                        },
+                        onCloser = if (state.takenAtZoom == null) null else ({ wish ->
+                            closer = wish
+                            destination = SightlineDestination.Viewfinder
+                        }),
+                        onDone = { destination = SightlineDestination.Viewfinder },
+                    )
+                }
 
                 SightlineDestination.Edit -> {
                     val id = editId

@@ -1,15 +1,5 @@
-package app.sightline.spot
+package app.sightline.feature_camera
 
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.os.Looper
-import android.view.MotionEvent
-import android.view.View
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.compose.runtime.snapshots.Snapshot
-import java.io.File
-import java.time.Duration
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -17,16 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.Robolectric
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
-import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
 
-@RunWith(RobolectricTestRunner::class)
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w393dp-h851dp-440dpi")
 class FloorTest {
     /** What the weight sensor says when the top of the phone leans away from the user's face by so much: the camera looks down. */
     private fun lookingDown(degrees: Float): Hold {
@@ -92,46 +73,5 @@ class FloorTest {
         assertFalse(Lens.isSane(null))
         assertFalse(Lens.isSane(3f))
         assertFalse(Lens.isSane(0.35f))
-    }
-
-    @Test
-    fun `a tap draws the circle, or asks to tip the phone down to it`() {
-        val seen = tapped("spot", feet = 1.0f)
-        assertTrue("${seen.count(ORANGE)} orange points", seen.count(ORANGE, from = seen.height / 3, to = seen.height * 8 / 10) > 20)
-        assertEquals("it is on the screen already", 0, seen.count(YELLOW))
-        // The feet are close, so halfway to them is under the buttons.
-        assertTrue(tapped("spot-below", feet = 1.5f).count(YELLOW) > 20)
-    }
-
-    private fun Bitmap.count(color: Int, from: Int = 0, to: Int = height) =
-        (from until to step 2).sumOf { y -> (0 until width step 2).count { x -> getPixel(x, y) == color } }
-
-    /** The screen after a tap [feet] screen widths down. */
-    private fun tapped(name: String, feet: Float): Bitmap {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        activity.setContent {
-            SpotLayer(lookingDown(12f), { width -> Lens(width * 1.2f, width / 2, width * 0.95f) }, 0.525f, { 1f }) {}
-        }
-        val view = activity.findViewById<View>(android.R.id.content)
-        fun settle() = repeat(10) {
-            Snapshot.sendApplyNotifications()
-            Thread.sleep(5)
-            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
-        }
-        settle()
-        for ((action, at) in listOf(MotionEvent.ACTION_DOWN to 0L, MotionEvent.ACTION_UP to 40L)) {
-            view.dispatchTouchEvent(MotionEvent.obtain(0, at, action, view.width * 0.55f, view.width * feet, 0))
-        }
-        settle()
-        val shot = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
-        view.draw(Canvas(shot))
-        File("build/looks").mkdirs()
-        File("build/looks/$name.png").outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        return shot
-    }
-
-    private companion object {
-        const val ORANGE = 0xFFFF8A1F.toInt()
-        const val YELLOW = 0xFFFFD60A.toInt()
     }
 }

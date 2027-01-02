@@ -16,6 +16,11 @@ internal class Settings(context: Context) {
         get() = kept.getInt("flash", ImageCapture.FLASH_MODE_OFF).takeIf { it in FLASH_MODES } ?: ImageCapture.FLASH_MODE_OFF
         set(mode) = kept.edit().putInt("flash", mode).apply()
 
+    /** Show a circle on the floor where a photo would be better from. */
+    var standHere: Boolean
+        get() = kept.getBoolean("stand-here", true)
+        set(on) = kept.edit().putBoolean("stand-here", on).apply()
+
     /** Null is Auto. */
     var shape: FrameShape?
         get() = kept.getString("shape", null).let { name -> FrameShape.entries.firstOrNull { it.name == name } }

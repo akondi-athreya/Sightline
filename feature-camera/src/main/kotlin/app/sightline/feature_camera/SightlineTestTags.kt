@@ -11,5 +11,7 @@ object SightlineTestTags {
     const val MORE_PANEL = "sightline.viewfinder.more.panel"
     const val WORDS = "sightline.viewfinder.words"
     const val STATUS_PANEL = "sightline.viewfinder.status"
+    const val FIND_MORE = "sightline.viewfinder.findmore"
+    const val FRAMES = "sightline.frames"
     const val INTRO = "sightline.intro"
 }
