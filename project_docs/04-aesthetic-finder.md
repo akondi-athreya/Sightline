@@ -89,13 +89,27 @@ How the model was trained: [tools/aesthetic/picker](../tools/aesthetic/picker/RE
 ## Several frames in one photo
 
 `SeveralFrames` rates about 450 boxes within the whole photo, then looks at the best dozen as photos of their
-own. A frame has to reach `GOOD` = 1.2, which is stricter than the yellow box: most parts of a photo are not
+own. A frame has to reach `GOOD` = 1.0, which is stricter than the yellow box: most parts of a photo are not
 photos themselves. Measured on a computer with the picker's 105 good and 82 dull COCO photos:
 
 | model, limit | good photos with a frame | frames per good photo | dull photos with a frame |
 | --- | --- | --- | --- |
 | before, 0 | 59% | 0.88 | 10% |
 | now, 0.8 | 74% | 1.55 | 30% |
+| now, 1.0 | 68% | 1.22 | 16% |
 | now, 1.2 | 65% | 0.95 | 7% |
+
+The same for 278 photos of things at home (186 good, 92 dull: rooms, chairs, clutter, food, pets, flowers and
+small things from the picker's own test photos), because 1.2 found nothing in the owner's first three photos:
+
+| limit | good photos with a frame | frames per good photo | dull photos with a frame |
+| --- | --- | --- | --- |
+| 0.6 | 68% | 1.69 | 19% |
+| 0.8 | 64% | 1.44 | 15% |
+| 1.0 | 55% | 1.15 | 8% |
+| 1.2 (0.9.17) | 47% | 0.88 | 6% |
+
+1.0 is the middle way. The owner's three photos had 0.67 at best, so no sensible limit finds a frame there.
+A phone gives the same values as the computer (2.24 against 2.29 for the best frame of the same photo).
 
 Measure again whenever the model changes: the scale of worth moves with it.

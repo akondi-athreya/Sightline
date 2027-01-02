@@ -8,6 +8,8 @@ Every APK handed over, newest first. Version scheme: `0.MINOR.PATCH`
 
 - The "Wide" button is gone. Wide is in the rainbow, left of 1x, on phones that share their wide lens with apps.
 - More phones get that: also those that offer the wide lens through a second camera that zooms out by itself.
+- Hold the big button: it finds more frames in photos taken at home.
+- The speed in a report no longer counts the time you were away from the camera.
 
 ## 0.9.17 — 2027-01-02
 
